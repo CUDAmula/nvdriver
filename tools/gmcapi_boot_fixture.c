@@ -10,6 +10,7 @@
 #include "gpu/gsp/gsp_fw_heap.h"
 #include "gsp/gsp_fw_wpr_meta_v1.h"
 #include "libos_init_args.h"
+#include "diagnostics/gsp_oom_report.h"
 
 _Static_assert(sizeof(GspFwWprMetaV1) == 256, "WPR V1 size changed");
 _Static_assert(offsetof(GspFwWprMetaV1, sysmemAddrOfRadix3Elf) == 0x10, "WPR image");
@@ -87,9 +88,19 @@ int main(void)
     const unsigned perGbMb = (8 * GSP_FW_HEAP_PARAM_SIZE_PER_GB + (1 << 20) - 1) >> 20;
     const unsigned clientMb = (GSP_FW_HEAP_PARAM_CLIENT_ALLOC_SIZE + (1 << 20) - 1) >> 20;
     const unsigned baseMb = (GSP_FW_HEAP_PARAM_BASE_RM_SIZE_TU10X >> 20) + perGbMb + clientMb;
-    printf(",\"wpr_v1_bytes\":%zu,\"libos_bytes\":%zu,\"heap_mib\":[%u,%u]}\n",
+    printf(",\"wpr_v1_bytes\":%zu,\"libos_bytes\":%zu,\"heap_mib\":[%u,%u]",
            sizeof(GspFwWprMetaV1), sizeof(LibosMemoryRegionInitArgument),
            baseMb + (GSP_FW_HEAP_PARAM_OS_SIZE_LIBOS2 >> 20) + (GSP_FW_HEAP_PARAM_UCODE_RECLAIM_TU10X >> 20),
            baseMb + (GSP_FW_HEAP_PARAM_OS_SIZE_LIBOS3_BAREMETAL >> 20) + (GSP_FW_HEAP_PARAM_UCODE_RECLAIM_GA10X >> 20));
+    LibosMemoryRegionInitArgument oom = {0};
+    const char *id = GSP_OOM_REPORT_INIT_ARG_ID;
+    for (; *id; ++id) oom.id8 = (oom.id8 << 8) | (unsigned char)*id;
+    oom.pa = 0x1122334455667000ULL;
+    oom.size = GSP_OOM_REPORT_BUFFER_SIZE;
+    oom.kind = LIBOS_MEMORY_REGION_CONTIGUOUS;
+    oom.loc = LIBOS_MEMORY_REGION_LOC_SYSMEM;
+    printf(",\"oom_bytes\":%u,\"oom_libos_hex\":\"", GSP_OOM_REPORT_BUFFER_SIZE);
+    for (size_t i = 0; i < sizeof(oom); ++i) printf("%02x", ((unsigned char *)&oom)[i]);
+    printf("\"}\n");
     return 0;
 }

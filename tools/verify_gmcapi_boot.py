@@ -59,6 +59,7 @@ static inline size_t portStringLengthSafe(const char *s, size_t max) {
             raise ValueError(f"Missing Rust vector {name}")
         return [int(x.strip().replace("_", ""), 0) for x in match[1].split(",") if x.strip()]
     rmargs = bytes(rust_literal("src/nvidia/src/gpu/ga10x_gsp.rs", "NVIDIA_RMARGS_620"))
+    oom = bytes(rust_literal("src/nvidia/src/gpu/ga10x_gsp.rs", "NVIDIA_OOM_LIBOS_620"))
     static = rust_literal("src/nvidia/src/gpu/gmcapi.rs", "NVIDIA_BOOT_STATIC_WORDS")
     checks = {
         "rmargs_bytes": rmargs.hex() == actual["rmargs_hex"],
@@ -67,6 +68,7 @@ static inline size_t portStringLengthSafe(const char *s, size_t max) {
         "public_engine_ids": actual["engines"] == [1, 11, 52, 19, 63],
         "wpr_libos_layout": (actual["wpr_v1_bytes"], actual["libos_bytes"]) == (256, 32),
         "heap_sizes": actual["heap_mib"] == [112, 167],
+        "oom_libos_bytes": actual["oom_libos_hex"] == oom.hex() and actual["oom_bytes"] == 16384,
     }
     sources = [fixture, *[args.nvidia / p for p in (
         "src/nvidia/inc/kernel/gpu/gsp/gsp_init_args.h",
@@ -76,6 +78,7 @@ static inline size_t portStringLengthSafe(const char *s, size_t max) {
         "src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h",
         "src/nvidia/arch/nvalloc/common/inc/gsp/gsp_fw_wpr_meta_v1.h",
         "src/common/uproc/os/common/include/libos_init_args.h")]]
+    sources.append(args.nvidia / "src/nvidia/inc/kernel/diagnostics/gsp_oom_report.h")
     receipt = {"passed": all(checks.values()), "checks": checks, "reference": actual,
                "sources": [{"path": str(p.resolve()), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()} for p in sources],
                "scope": "Offline synthetic fixture; no firmware execution or GPU boot"}

@@ -1009,6 +1009,8 @@ impl Radix3 {
 
 pub const LIBOS_ARG_BYTES: usize = 0x20;
 pub const LIBOS_LOG_BYTES: u64 = 0x1_0000;
+/// R620 diagnostics/gsp_oom_report.h; absent from the R580 boot contract.
+pub const GSP_OOM_REPORT_BYTES: u64 = 0x4000;
 
 /// LibOS region names as `id8` (big-endian ASCII packed into a u64, as `LIBOS_MEMORY_REGION_ID8`).
 pub const fn libos_id8(name: &[u8]) -> u64 {
@@ -1902,6 +1904,24 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
 
 #[cfg(test)]
 mod tests {
+    const NVIDIA_OOM_LIBOS_620: [u8; 32] = [
+        0x54, 0x50, 0x52, 0x4d, 0x4f, 0x4f, 0, 0, 0, 0x70, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0,
+        0x40, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0,
+    ];
+
+    #[test]
+    fn oom_libos_620_matches_nvidia_header() {
+        let mut out = [0u8; 32];
+        super::write_libos_arg(
+            &mut out,
+            0,
+            super::libos_id8(b"OOMRPT"),
+            0x1122_3344_5566_7000,
+            super::GSP_OOM_REPORT_BYTES,
+        )
+        .unwrap();
+        assert_eq!(out, NVIDIA_OOM_LIBOS_620);
+    }
     extern crate std;
     use super::*;
     use std::vec;

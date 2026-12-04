@@ -496,6 +496,8 @@ pub(crate) struct Ga10xGsp {
     // Same DMA context/retirement boundary as RMARGS. Never free while firmware
     // can still write its monitor response, including failed-boot quarantine.
     rm_state_monitor: DmaBuf,
+    // R620 OOMRPT LibOS input, owned by this firmware DMA context until stop/drain.
+    oom_report: DmaBuf,
     shm: DmaBuf,
     /// Persistent 4 KiB coherent DMA page programmed into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
     /// (`0x100c10`/`0x100c40`) before GSP launch to prevent strict-IOMMU `IO_PAGE_FAULT`.
@@ -1430,7 +1432,7 @@ impl Ga10xGsp {
     fn libos_init(&mut self) -> Result<(), i32> {
         self.libos.alloc_into(&mut self.dma, GSP_PAGE)?;
         // kgspSetupLibosInitArgs: the logs of the LibOS version (`nv_firmware_get_task_log_infos`: LOGINTR is
-        // LibOS3 only), then RMARGS
+        // LibOS3 only), then RMARGS and, for R620, OOMRPT.
         let names: &[&[u8]] = if self.turing() {
             &[b"LOGINIT", b"LOGRM"]
         } else {
@@ -1466,6 +1468,33 @@ impl Ga10xGsp {
             GSP_PAGE,
         )
         .map_err(fw_errno)?;
+        if self.release.abi() == GspAbiVersion::R620 {
+            // kgspAllocBootArgsCommon / kgspSetupLibosInitArgs: zeroed,
+            // contiguous system memory. Turing's normal INIT argument table
+            // maps OOMRPT independently of the optional WPR partition fields.
+            // Preserve args in the first scratch page while clearing all 16 KiB.
+            self.oom_report
+                .alloc_into(&mut self.dma, fw::GSP_OOM_REPORT_BYTES)?;
+            let zeros = unsafe {
+                core::slice::from_raw_parts_mut(
+                    self.elem.add(GSP_PAGE as usize),
+                    fw::GSP_OOM_REPORT_BYTES as usize,
+                )
+            };
+            fw::zero(zeros);
+            self.oom_report.write(&mut self.dma, 0, zeros)?;
+            self.dma
+                .flush_backing(&self.oom_report.backing)
+                .map_err(|e| e.0)?;
+            fw::write_libos_arg(
+                args,
+                names.len() + 1,
+                fw::libos_id8(b"OOMRPT"),
+                self.oom_report.addr(),
+                fw::GSP_OOM_REPORT_BYTES,
+            )
+            .map_err(fw_errno)?;
+        }
         self.libos.write(&mut self.dma, 0, args)?;
         // the PTE array and the command queue header (the first 2 pages of the shared memory)
         let q = self.queues;

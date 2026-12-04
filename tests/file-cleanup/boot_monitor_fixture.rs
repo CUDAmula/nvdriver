@@ -56,6 +56,17 @@ impl DmaBuf {
     fn write(&self, dma: &mut LinuxDma, offset: u64, bytes: &[u8]) -> Result<(), i32> {
         dma.step()?;
         let mut s = dma.0.borrow_mut();
+        // Any publication of OOMRPT must follow complete zeroing and checked
+        // flush of its actual backing, even when a later boot operation fails.
+        for entry in bytes.chunks_exact(fw::LIBOS_ARG_BYTES) {
+            if fw::rd64(entry, 0).unwrap() == fw::libos_id8(b"OOMRPT") {
+                let pa = fw::rd64(entry, 8).unwrap();
+                assert_eq!(fw::rd64(entry, 16).unwrap(), fw::GSP_OOM_REPORT_BYTES);
+                assert_eq!(&entry[24..], &[1, 1, 0, 0, 0, 0, 0, 0]);
+                assert_eq!(s.pages[&pa], vec![0; fw::GSP_OOM_REPORT_BYTES as usize]);
+                assert!(s.flushed.contains(&pa));
+            }
+        }
         let page = s.pages.get_mut(&self.backing).unwrap();
         let offset = offset as usize;
         page[offset..offset + bytes.len()].copy_from_slice(bytes);
@@ -75,6 +86,7 @@ struct Ga10xGsp {
     shm: DmaBuf,
     rmargs: DmaBuf,
     rm_state_monitor: DmaBuf,
+    oom_report: DmaBuf,
     bindata_radix3: DmaBuf,
     bindata_len: u64,
     runtime_instance: u32,
@@ -112,6 +124,7 @@ fn run(abi: GspAbiVersion, turing: bool, fail: usize) -> usize {
         shm: DmaBuf::default(),
         rmargs: DmaBuf::default(),
         rm_state_monitor: DmaBuf::default(),
+        oom_report: DmaBuf::default(),
         bindata_radix3: DmaBuf {
             backing: 0x1234_0000,
         },
@@ -133,7 +146,43 @@ fn run(abi: GspAbiVersion, turing: bool, fail: usize) -> usize {
     } else {
         assert_eq!(result, Ok(()));
         let rm = &s.pages[&g.rmargs.addr()];
+        let args = &s.pages[&g.libos.addr()];
+        let names: &[&[u8]] = if turing {
+            &[b"LOGINIT", b"LOGRM"]
+        } else {
+            &[b"LOGINIT", b"LOGINTR", b"LOGRM"]
+        };
+        let mut expected = vec![0; GSP_PAGE as usize];
+        for (i, name) in names.iter().enumerate() {
+            fw::write_libos_arg(
+                &mut expected,
+                i,
+                fw::libos_id8(name),
+                g.logs[i].addr(),
+                fw::LIBOS_LOG_BYTES,
+            )
+            .unwrap();
+        }
+        fw::write_libos_arg(
+            &mut expected,
+            names.len(),
+            fw::libos_id8(b"RMARGS"),
+            g.rmargs.addr(),
+            GSP_PAGE,
+        )
+        .unwrap();
         if abi == GspAbiVersion::R620 {
+            assert_ne!(g.oom_report.addr(), 0);
+            assert_eq!(g.oom_report.addr() % GSP_PAGE, 0);
+            assert_eq!(s.pages[&g.oom_report.addr()], vec![0; 16384]);
+            fw::write_libos_arg(
+                &mut expected,
+                names.len() + 1,
+                fw::libos_id8(b"OOMRPT"),
+                g.oom_report.addr(),
+                16384,
+            )
+            .unwrap();
             assert_ne!(g.rm_state_monitor.addr(), 0);
             assert_eq!(fw::rd64(rm, 0x88).unwrap(), g.rm_state_monitor.addr());
             assert_eq!(fw::rd64(rm, 0x90).unwrap(), GSP_PAGE);
@@ -146,14 +195,22 @@ fn run(abi: GspAbiVersion, turing: bool, fail: usize) -> usize {
             assert_eq!(fw::rd64(rm, 0xa0).unwrap(), g.bindata_len);
         } else {
             assert_eq!(g.rm_state_monitor.addr(), 0);
+            assert_eq!(g.oom_report.addr(), 0);
         }
+        assert_eq!(*args, expected);
     }
     // Any successfully acquired backing remains in this context on every error.
     // No individual DMA free is exposed by this production path. fini's checked
     // whole-context closure is separately exercised by verify_ga10x_retirement.
-    for b in [&g.libos, &g.shm, &g.rmargs, &g.rm_state_monitor]
-        .into_iter()
-        .chain(g.logs.iter())
+    for b in [
+        &g.libos,
+        &g.shm,
+        &g.rmargs,
+        &g.rm_state_monitor,
+        &g.oom_report,
+    ]
+    .into_iter()
+    .chain(g.logs.iter())
     {
         if b.addr() != 0 {
             assert!(s.pages.contains_key(&b.addr()));
