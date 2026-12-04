@@ -49,6 +49,7 @@ struct Ga10xGpu {
     alloc_result: Option<Result<u32, (i32, bool)>>,
     device_result: Option<Result<u32, (i32, bool)>>,
     subdevice_result: Option<Result<u32, (i32, bool)>>,
+    retainer_result: Option<Result<u32, (i32, bool)>>,
     device_params: Vec<Vec<u8>>,
     dup_result: Option<Result<u32, (i32, bool)>>,
     alias_result: Option<Result<(), i32>>,
@@ -96,6 +97,13 @@ impl Ga10xGpu {
             assert_eq!(rd(params, 0), c);
             assert!(find_root(self.gpu_id, c).unwrap().pending);
             self.alloc_result.unwrap_or(Ok(0))
+        } else if class == 0xc574 {
+            assert_eq!(params.len(), 8);
+            assert_eq!((rd(params, 0), rd(params, 4)), (100, 103));
+            let m = find(c, o).unwrap();
+            assert!(m.pending && m.parent == p && m.owner == 0);
+            assert!(self.object_aliases.contains(&(c, o, 0xc574)));
+            self.retainer_result.unwrap_or(Ok(0))
         } else if class == 0x2080 {
             assert_eq!(params, &[0; 4]);
             let m = find(c, o).unwrap();
@@ -189,6 +197,33 @@ mod objs {
         g.alias_result.unwrap_or(Ok(()))?;
         g.object_aliases.push((c, h, class));
         Ok(())
+    }
+    pub struct RetainedChannel {
+        pub live: bool,
+        pub instance: u64,
+    }
+    pub fn channel_retain(
+        g: &mut Ga10xGpu,
+        sc: u32,
+        sh: u32,
+        c: u32,
+        p: u32,
+        h: u32,
+        group: bool,
+    ) -> Result<(), i32> {
+        assert_eq!((sc, sh), (100, 103));
+        assert_eq!(p, if group { 202 } else { 201 });
+        g.alias_result.unwrap_or(Ok(()))?;
+        g.object_aliases.push((c, h, 0xc574));
+        Ok(())
+    }
+    pub fn retained_channel(g: &Ga10xGpu, c: u32, h: u32) -> Option<RetainedChannel> {
+        g.object_aliases
+            .contains(&(c, h, 0xc574))
+            .then_some(RetainedChannel {
+                live: true,
+                instance: 0x30000,
+            })
     }
     const ENOSPC: i32 = -28;
     include!("vas_alias_production.inc");
@@ -458,6 +493,7 @@ fn object_free_cases() {
 }
 fn main() {
     group_duplicate_cases();
+    private_channel_retainer_cases();
     private_subdevice_cases();
     private_uvm_bridge_cases();
     for failure in [Err(-5), Ok(0x65), Ok(0x40)] {
@@ -1230,4 +1266,150 @@ fn group_duplicate_cases() {
         }
     }
     println!("Group/share duplicate bridge: host reservation before RPC, six staged outcomes, checked-free retention and prepublication capacity/identity errors passed");
+}
+
+fn private_channel_retainer_cases() {
+    fn setup(group: bool) -> Node {
+        let n = node();
+        fixture_client(200, 0, 0);
+        gpu(0).epoch = 10;
+        object(102, 101, 0xa06c);
+        object(103, 102, 0xc46f);
+        if group {
+            unsafe {
+                (*MIRRORS.0.get()).push(Mirror {
+                    used: true,
+                    pending: false,
+                    gpu: 0,
+                    owner: 0,
+                    client: 200,
+                    parent: 201,
+                    object: 202,
+                    class: 0xa06c,
+                });
+            }
+        }
+        reserve_room(2);
+        n
+    }
+    for group in [false, true] {
+        for outcome in [
+            Ok(0),
+            Ok(0x1f),
+            Err((-5, false)),
+            Err((-5, true)),
+            Err((-110, true)),
+            Ok(0x65),
+        ] {
+            let mut n = setup(group);
+            let parent = if group { 202 } else { 201 };
+            gpu(0).retainer_result = Some(outcome);
+            let st = private_uvm_alloc_channel_retainer(0, 10, 200, parent, 204, 100, 103);
+            assert_eq!(st, status(outcome.map_err(|(e, _)| e)));
+            assert_eq!(gpu(0).alloc_calls, 1);
+            let held = outcome == Ok(0) || is_ga10x_ambiguous_staged(outcome);
+            assert_eq!(find(200, 204).is_some(), held);
+            assert_eq!(gpu(0).object_aliases.contains(&(200, 204, 0xc574)), held);
+            assert_eq!(
+                private_uvm_retained_channel(0, 10, 200, 204).is_some(),
+                outcome == Ok(0)
+            );
+            if held {
+                gpu(0).result.0 = Some(Err(-5));
+                assert_ne!(
+                    private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, parent, 204, 0xc574, false),
+                    0
+                );
+                assert!(gpu(0).object_aliases.contains(&(200, 204, 0xc574)));
+                gpu(0).result.0 = Some(Ok(0));
+                assert_eq!(
+                    private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, parent, 204, 0xc574, false),
+                    0
+                );
+                assert!(gpu(0).object_aliases.is_empty());
+            }
+        }
+    }
+    for scenario in 0..11 {
+        let _n = setup(true);
+        let mut epoch = 10;
+        match scenario {
+            0 => epoch = 0,
+            1 => epoch = 11,
+            2 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 200 && m.object == 200)
+                    .unwrap()
+                    .owner = 7
+            }
+            3 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 200 && m.object == 202)
+                    .unwrap()
+                    .pending = true
+            }
+            4 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 100 && m.object == 103)
+                    .unwrap()
+                    .pending = true
+            }
+            5 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 100 && m.object == 103)
+                    .unwrap()
+                    .class = 0x9067
+            }
+            6 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 100 && m.object == 103)
+                    .unwrap()
+                    .gpu = 1
+            }
+            7 => gpu(0).available = false,
+            8 => gpu(0).alias_result = Some(Err(-22)),
+            9 => gpu(0).alias_result = Some(Err(-28)),
+            10 => unsafe { (*MIRRORS.0.get()).retain(|m| m.used) },
+            _ => unreachable!(),
+        }
+        assert_ne!(
+            private_uvm_alloc_channel_retainer(0, epoch, 200, 202, 204, 100, 103),
+            0
+        );
+        assert_eq!(gpu(0).alloc_calls, 0);
+        assert!(gpu(0).object_aliases.is_empty());
+    }
+    let mut n = setup(true);
+    assert_eq!(
+        private_uvm_alloc_channel_retainer(0, 10, 200, 202, 204, 100, 103),
+        0
+    );
+    let r = private_uvm_retained_channel(0, 10, 200, 204).unwrap();
+    assert!(r.live);
+    assert_eq!(r.instance, 0x30000);
+    assert!(private_uvm_retained_channel(0, 11, 200, 204).is_none());
+    let before = gpu(0).object_calls.len();
+    gpu(0).stopped = true;
+    gpu(0).available = false;
+    assert_eq!(
+        private_uvm_free_leaf(&mut n.gpu_nice, 0, 11, 200, 202, 204, 0xc574, true),
+        ST_INVALID_STATE
+    );
+    assert_eq!(
+        private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 202, 204, 0xc574, true),
+        0
+    );
+    assert_eq!(gpu(0).object_calls.len(), before);
+    let _n = setup(false);
+    assert_eq!(
+        private_uvm_duplicate_channel_object(0, 10, 200, 201, 202, 100, 102, 0xa06c),
+        0
+    );
+    assert_eq!(gpu(0).dup_flags, [1]);
+    println!("Private channel-retainer bridge: Device/TSG parents, six staged outcomes, host-before-firmware ownership, failed free, exact stop, stale runtime and eleven bad-admission/capacity cases passed");
 }

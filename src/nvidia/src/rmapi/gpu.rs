@@ -5582,6 +5582,29 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         params: &mut [u8],
         scope: &Scope,
     ) -> NvStatus {
+        if object.class == 0xc574 {
+            if *scope.caller != super::server::PRIVATE_CALLER {
+                return status::INSUFFICIENT_PERMISSIONS;
+            }
+            if params.len() != 8 {
+                return status::INVALID_ARGUMENT;
+            }
+            let Some(src) = self.classes.find(get(params, 0), get(params, 4)) else {
+                return status::OBJECT_NOT_FOUND;
+            };
+            let Some(parent) = self.classes.find(object.client, object.parent) else {
+                return status::INVALID_OBJECT_PARENT;
+            };
+            if src.kind != Kind::BinaryApi
+                || !crate::gpu::gsp_channel::is_gsp_channel_class(src.instance)
+            {
+                return status::INVALID_CLASS;
+            }
+            if src.gpu_id != parent.gpu_id {
+                return status::OTHER_DEVICE_FOUND;
+            }
+            return self.child(object, Kind::BinaryApi);
+        }
         // On a Turing–Blackwell GPU run by GSP-RM these live in GSP-RM (the kernel's gsp_route.rs makes them there,
         // or fails the allocation); nvdriver keeps a plain child for the handle: channel groups, context shares,
         // channels, compute/3D and copy objects, and events below them.

@@ -6264,3 +6264,130 @@ fn private_uvm_subdevice_hierarchy_is_checked_and_cache_owned() {
     );
     assert_eq!(node.server.release_private_client(private), status::OK);
 }
+
+#[test]
+fn private_uvm_channel_resources_require_private_ownership_and_source_access() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(tu116(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(70, true, 1);
+    let user = root(&mut node, &who);
+    let (st, dev) = alloc(&mut node, &who, user, CLASS_DEVICE, &device_block(user));
+    assert_eq!(st, 0);
+    let (st, group) = alloc(&mut node, &who, dev, 0xa06c, &[0; 0x200]);
+    assert_eq!(st, 0);
+    let (st, share) = alloc(&mut node, &who, group, 0x9067, &[0; 0x200]);
+    assert_eq!(st, 0);
+    let (st, channel) = alloc(&mut node, &who, group, 0xc46f, &[0; 0x200]);
+    assert_eq!(st, 0);
+    let mut params = [0u8; 8];
+    params[..4].copy_from_slice(&user.to_le_bytes());
+    params[4..].copy_from_slice(&channel.to_le_bytes());
+    // CAP_SYS_ADMIN is not kernel-client privilege.
+    assert_eq!(
+        alloc(&mut node, &who, group, 0xc574, &params).0,
+        status::INSUFFICIENT_PERMISSIONS.0
+    );
+    assert_eq!(
+        node.create_private_channel_retainer(&who, user, group, user, channel, 0xb300),
+        Err(status::INVALID_CLIENT)
+    );
+    let private = node.server.create_private_client().unwrap();
+    let device = node.create_private_device(private, 0xb300).unwrap();
+    assert!(node
+        .retain_private_channel_object(
+            &caller(71, false, 1),
+            private,
+            device,
+            user,
+            group,
+            0xb300,
+            0xa06c
+        )
+        .is_err());
+    assert_eq!(
+        node.retain_private_channel_object(&who, private, device, user, channel, 0xb300, 0xa06c),
+        Err(status::INVALID_CLASS)
+    );
+    let held_group = node
+        .retain_private_channel_object(&who, private, device, user, group, 0xb300, 0xa06c)
+        .unwrap();
+    assert_eq!(
+        node.retain_private_channel_object(&who, private, device, user, share, 0xb300, 0x9067),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    let held_share = node
+        .retain_private_channel_object(&who, private, held_group, user, share, 0xb300, 0x9067)
+        .unwrap();
+    assert!(node
+        .create_private_channel_retainer(
+            &caller(71, false, 1),
+            private,
+            held_group,
+            user,
+            channel,
+            0xb300
+        )
+        .is_err());
+    assert_eq!(
+        node.create_private_channel_retainer(&who, private, held_group, user, share, 0xb300),
+        Err(status::INVALID_CLASS)
+    );
+    assert_eq!(
+        node.create_private_channel_retainer(&who, private, held_group, user, channel, 0xb301),
+        Err(status::OTHER_DEVICE_FOUND)
+    );
+    let held = node
+        .create_private_channel_retainer(&who, private, held_group, user, channel, 0xb300)
+        .unwrap();
+    assert_eq!(node.classes.find(private, held).unwrap().instance, 0xc574);
+    assert_eq!(
+        node.release_private_channel_object_after_retirement(private, device, held_group, 0xa06c),
+        status::IN_USE
+    );
+    assert_eq!(
+        node.release_private_channel_object_after_retirement(private, device, held, 0xc574),
+        status::INVALID_OBJECT_PARENT
+    );
+    assert_eq!(node.close(who.owner), 1);
+    for (parent, handle, class) in [
+        (held_group, held, 0xc574),
+        (held_group, held_share, 0x9067),
+        (device, held_group, 0xa06c),
+    ] {
+        assert!(node.classes.find(private, handle).is_some());
+        assert_eq!(
+            node.release_private_channel_object_after_retirement(private, parent, handle, class),
+            status::OK
+        );
+    }
+    assert_eq!(
+        node.release_private_device_after_retirement(private, device),
+        status::OK
+    );
+    assert_eq!(node.server.release_private_client(private), status::OK);
+    // A public owner-zero client still cannot request kernel-only classes.
+    let mut node = Box::new(Node::new());
+    node.gpus.add(tu116(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let ordinary_zero = root(&mut node, &super::server::PRIVATE_CALLER);
+    let (st, zero_dev) = alloc(
+        &mut node,
+        &super::server::PRIVATE_CALLER,
+        ordinary_zero,
+        CLASS_DEVICE,
+        &device_block(ordinary_zero),
+    );
+    assert_eq!(st, 0);
+    assert_eq!(
+        alloc(
+            &mut node,
+            &super::server::PRIVATE_CALLER,
+            zero_dev,
+            0xc574,
+            &params
+        )
+        .0,
+        status::INSUFFICIENT_PERMISSIONS.0
+    );
+}

@@ -128,6 +128,7 @@ fn all_orders(prefix: &mut Vec<u32>, left: &mut Vec<u32>, count: &mut usize) {
     }
 }
 fn main() {
+    channel_retainer_cases();
     let mut count = 0;
     all_orders(&mut vec![], &mut vec![0, 1, 2, 3, 4, 5], &mut count);
     assert_eq!(count, 720);
@@ -209,4 +210,113 @@ fn main() {
         Err(EINVAL)
     );
     println!("Object ownership: 720 close orders; retained group/share/VEID/roots; numeric-handle reuse; alias-to-alias duplicates; exact-parent/capacity rejection; failed GR/Falcon invalidation and retry passed");
+}
+
+fn channel_retainer_cases() {
+    let mut g = populated();
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 202, 204, true),
+        Ok(())
+    );
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 202, 205, true),
+        Ok(())
+    );
+    assert_eq!(retained_channel(&g, 200, 204).unwrap().instance, 0x30000);
+    client_free(&mut g, 100);
+    assert!(g.mem.freed.is_empty() && g.sys.freed.is_empty() && g.roots.is_empty());
+    assert!(g.objs.chid_used(8));
+    assert!(!retained_channel(&g, 200, 204).unwrap().live);
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 202, 206, true),
+        Err(EINVAL)
+    );
+    let replacement = &mut g.objs.chan[1];
+    replacement.live = true;
+    replacement.client = 100;
+    replacement.handle = 103;
+    replacement.inst = 0x999000;
+    replacement.chid = 9;
+    assert_eq!(g.objs.chan(100, 103), Some(1));
+    assert_eq!(retained_channel(&g, 200, 204).unwrap().instance, 0x30000);
+    obj_free(&mut g, 200, 204);
+    assert!(g.mem.freed.is_empty());
+    obj_free(&mut g, 200, 202);
+    obj_free(&mut g, 200, 203);
+    assert!(g.sys.freed.is_empty());
+    obj_free(&mut g, 200, 205);
+    assert_eq!(g.mem.freed.len(), 5);
+    assert_eq!(g.sys.freed.len(), 2);
+    assert_eq!(g.roots, [0x4000]);
+    assert!(!g.objs.chid_used(8));
+    assert!(g.objs.chan[1].live);
+    let mut g = populated();
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 202, 204, true),
+        Ok(())
+    );
+    obj_free(&mut g, 200, 204);
+    assert!(g.mem.freed.is_empty());
+    assert!(g.objs.chan[0].live);
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 201, 204, false),
+        Ok(())
+    );
+    obj_free(&mut g, 200, 204);
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 999, 204, true),
+        Err(EINVAL)
+    );
+    g.objs.chid_set(8, false);
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 202, 204, true),
+        Err(EINVAL)
+    );
+    g.objs.chid_set(8, true);
+    g.objs.chan[0].inst = 0;
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 202, 204, true),
+        Err(EINVAL)
+    );
+    let mut g = gpu();
+    let c = &mut g.objs.chan[0];
+    c.live = true;
+    c.client = 100;
+    c.handle = 103;
+    c.inst = 0x30000;
+    c.chid = 8;
+    g.objs.chid_set(8, true);
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 201, 204, false),
+        Ok(())
+    );
+    client_free(&mut g, 100);
+    assert!(g.mem.freed.is_empty());
+    obj_free(&mut g, 200, 204);
+    assert_eq!(g.mem.freed, [(0x30000, 4096)]);
+    let mut g = populated();
+    channel_retain(&mut g, 100, 103, 200, 202, 204, true).unwrap();
+    g.mem.fail = true;
+    client_free(&mut g, 100);
+    client_free(&mut g, 200);
+    assert!(g.mem.freed.is_empty() && g.objs.chid_used(8));
+    g.mem.fail = false;
+    client_free(&mut g, 100);
+    assert_eq!(g.mem.freed.len(), 5);
+    let mut g = populated();
+    for i in 2..MAX_ALIASES {
+        g.objs.aliases[i] = ObjectAlias {
+            client: 300,
+            handle: 1000 + i as u32,
+            class: 0xa06c,
+            slot: 0,
+        };
+    }
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 202, 204, true),
+        Err(ENOSPC)
+    );
+    assert!(g.objs.chan[0].live && g.objs.chid_used(8) && g.mem.freed.is_empty());
+    assert!(retained_channel(&g, 200, 204).is_none());
+    println!("Channel retainer host ownership: multiple retainers, original-close/number reuse, live-channel alias release, group/standalone identity, CHID/instance validation, deferred failed cleanup and retry passed");
 }

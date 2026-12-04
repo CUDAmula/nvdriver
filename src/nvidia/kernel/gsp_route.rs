@@ -1847,6 +1847,137 @@ pub(crate) fn private_uvm_duplicate(
     duplicate_mirror(src, client, device, object, 1, 0)
 }
 
+/// Private retained group/context-share duplicate. Native source permission and
+/// destination reservation precede this call. Actual backing is reserved by the
+/// common duplicate transaction before the firmware sees the alias.
+pub(crate) fn private_uvm_duplicate_channel_object(
+    gpu: u32,
+    epoch: u64,
+    client: u32,
+    parent: u32,
+    object: u32,
+    src_client: u32,
+    src_object: u32,
+    class: u32,
+) -> u32 {
+    let parent_class = match class {
+        0xa06c => 0x80,
+        0x9067 => 0xa06c,
+        _ => return ST_INVALID_STATE,
+    };
+    if epoch == 0
+        || ga10x::mapping_epoch(gpu) != Some(epoch)
+        || object == 0
+        || object == client
+        || object == parent
+        || find(client, object).is_some()
+        || !find_root(gpu, client).is_some_and(|m| m.owner == 0 && !m.pending)
+        || !find(client, parent)
+            .is_some_and(|m| m.gpu == gpu && m.owner == 0 && m.class == parent_class && !m.pending)
+    {
+        return ST_INVALID_STATE;
+    }
+    let Some(src) =
+        find(src_client, src_object).filter(|m| m.gpu == gpu && m.class == class && !m.pending)
+    else {
+        return ST_INVALID_STATE;
+    };
+    duplicate_mirror(src, client, parent, object, 1, 0)
+}
+
+/// Dedicated channel-retainer publication; channels themselves cannot be DUPed.
+/// The native handle/failure record already exists. Keep host CHID/instance and
+/// canonical dependencies on every uncertain firmware outcome.
+#[inline(never)]
+pub(crate) fn private_uvm_alloc_channel_retainer(
+    gpu: u32,
+    epoch: u64,
+    client: u32,
+    parent: u32,
+    object: u32,
+    src_client: u32,
+    src_channel: u32,
+) -> u32 {
+    if epoch == 0
+        || ga10x::mapping_epoch(gpu) != Some(epoch)
+        || object == 0
+        || object == client
+        || object == parent
+        || find(client, object).is_some()
+        || client_pending(client)
+        || client_pending(src_client)
+        || !find_root(gpu, client).is_some_and(|m| m.owner == 0 && !m.pending)
+        || !find(src_client, src_channel)
+            .is_some_and(|m| m.gpu == gpu && !m.pending && is_gsp_channel_class(m.class))
+    {
+        return ST_INVALID_STATE;
+    }
+    let Some(par) = find(client, parent)
+        .filter(|m| m.gpu == gpu && m.owner == 0 && !m.pending && matches!(m.class, 0x80 | 0xa06c))
+    else {
+        return ST_INVALID_STATE;
+    };
+    let Some(g) = ga10x::get(gpu) else {
+        return ST_INVALID_STATE;
+    };
+    let m = Mirror {
+        used: true,
+        pending: true,
+        gpu,
+        owner: 0,
+        client,
+        parent,
+        object,
+        class: 0xc574,
+    };
+    if !add(m) {
+        return ST_NO_MEMORY;
+    }
+    if let Err(e) = objs::channel_retain(
+        g,
+        src_client,
+        src_channel,
+        client,
+        parent,
+        object,
+        par.class == 0xa06c,
+    ) {
+        finish_reservation(m, false);
+        return if e == crate::ga10x_gsp::EINVAL {
+            ST_INVALID_ARGUMENT
+        } else {
+            ST_NO_MEMORY
+        };
+    }
+    let mut params = [0u8; 8];
+    wr(&mut params, 0, src_client);
+    wr(&mut params, 4, src_channel);
+    let result = g.rm_alloc_staged(client, parent, object, 0xc574, &mut params);
+    if !is_ga10x_ambiguous_staged(result) {
+        finish_reservation(m, result == Ok(0));
+        if result != Ok(0) {
+            objs::obj_free(g, client, object);
+        }
+    }
+    status(result.map_err(|(e, _)| e))
+}
+
+pub(crate) fn private_uvm_retained_channel(
+    gpu: u32,
+    epoch: u64,
+    client: u32,
+    handle: u32,
+) -> Option<objs::RetainedChannel> {
+    if epoch == 0
+        || ga10x::flush_epoch(gpu) != Some(epoch)
+        || !find(client, handle)
+            .is_some_and(|m| m.gpu == gpu && m.owner == 0 && m.class == 0xc574 && !m.pending)
+    {
+        return None;
+    }
+    objs::retained_channel(ga10x::get(gpu)?, client, handle)
+}
+
 /// Creation-time observation under the RM lock, used by the private session to
 /// distinguish a never-published root from retained ready/pending ownership.
 pub(crate) fn private_uvm_root_pending(gpu: u32, client: u32) -> Option<bool> {
@@ -1887,7 +2018,7 @@ pub(crate) fn private_uvm_free_leaf(
     if epoch == 0
         || object == 0
         || object == client
-        || !matches!(class, 0x80 | 0x2080 | 0x90f1)
+        || !matches!(class, 0x80 | 0x2080 | 0x90f1 | 0xa06c | 0x9067 | 0xc574)
         || (class == 0x80 && parent != client)
         || (class != 0x80 && (parent == client || parent == object || parent == 0))
     {

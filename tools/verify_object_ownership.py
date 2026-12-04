@@ -13,11 +13,11 @@ def main():
     parts=[]
     for name in ['MAX_TSG','MAX_CHAN','MAX_SHARE','MAX_VAS','MAX_ALIASES','CHIDS','CHID_MIN']:
         parts.append(re.search(r'^const '+name+r':[^;]+;',code,re.M)[0])
-    for name in ['Tsg','Chan','Share','Vas','ObjectAlias']:
-        parts.append('#[derive(Clone, Copy)]\n'+re.search(r'^struct '+name+r' \{.*?^\}',code,re.M|re.S)[0])
+    for name in ['Tsg','Chan','Share','Vas','ObjectAlias','RetainedChannel']:
+        parts.append('#[derive(Clone, Copy)]\n'+re.search(r'^(?:pub\(crate\) )?struct '+name+r' \{.*?^\}',code,re.M|re.S)[0])
     parts.append(re.search(r'^pub\(crate\) struct Objects \{.*?^\}',code,re.M|re.S)[0])
     parts.append(re.search(r'^impl Objects \{.*?^\}',code,re.M|re.S)[0])
-    names=['object_dup','vas_dup','vas_release','release_unreferenced_root','chan_release','unmap_ctx_bufs','tsg_release','tsg_collect','release_gr_context','share_release','share_collect','alias_release','obj_free','client_free']
+    names=['channel_retain','retained_channel','chan_collect','object_dup','vas_dup','vas_release','release_unreferenced_root','chan_release','unmap_ctx_bufs','tsg_release','tsg_collect','release_gr_context','share_release','share_collect','alias_release','obj_free','client_free']
     for name in names:
         parts.append(re.search(r'^(?:pub\(crate\) )?fn '+name+r'\([^{}]*?\{.*?^\}',code,re.M|re.S)[0])
     reply=root/'src/nvidia/src/gpu/gsp_reply.rs'

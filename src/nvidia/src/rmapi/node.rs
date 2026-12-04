@@ -1004,6 +1004,159 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.release_private_leaf(client, handle)
     }
 
+    /// Native channel-resource alias. The kernel adapter separately validates
+    /// stable host group/share identity and reserves firmware backing before RPC.
+    #[allow(clippy::too_many_arguments)]
+    pub fn retain_private_channel_object(
+        &mut self,
+        caller: &Caller,
+        client: u32,
+        parent: u32,
+        src_client: u32,
+        src_handle: u32,
+        gpu_id: u32,
+        class: u32,
+    ) -> Result<u32, NvStatus> {
+        self.check_private_channel_parent(client, parent, gpu_id, class == 0x9067)?;
+        self.server.may_share(caller, src_client, src_handle)?;
+        let src = self
+            .classes
+            .find(src_client, src_handle)
+            .ok_or(status::OBJECT_NOT_FOUND)?;
+        if !matches!(class, 0xa06c | 0x9067) || src.kind != Kind::BinaryApi || src.instance != class
+        {
+            return Err(status::INVALID_CLASS);
+        }
+        if src.gpu_id != gpu_id {
+            return Err(status::OTHER_DEVICE_FOUND);
+        }
+        let mut top = [0u8; 28];
+        for (i, value) in [client, parent, 0, src_client, src_handle, 1, 0]
+            .iter()
+            .enumerate()
+        {
+            set_word(&mut top, 4 * i, *value);
+        }
+        let st = self.dup_object_to(caller, &mut top, true);
+        if st == status::OK {
+            Ok(word(&top, 8))
+        } else {
+            Err(st)
+        }
+    }
+
+    fn check_private_channel_parent(
+        &self,
+        client: u32,
+        parent: u32,
+        gpu_id: u32,
+        group: bool,
+    ) -> Result<(), NvStatus> {
+        if !self.server.is_private_client(client) {
+            return Err(status::INVALID_CLIENT);
+        }
+        let p = self
+            .classes
+            .find(client, parent)
+            .ok_or(status::INVALID_OBJECT_PARENT)?;
+        if if group {
+            p.kind != Kind::BinaryApi || p.instance != 0xa06c
+        } else {
+            p.kind != Kind::Device || p.parent != client
+        } {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
+        if p.gpu_id != gpu_id {
+            return Err(status::OTHER_DEVICE_FOUND);
+        }
+        Ok(())
+    }
+
+    /// Native placeholder for NVIDIA's kernel-only UVM_CHANNEL_RETAINER.
+    /// Source access is checked as the invoking caller, not the private owner.
+    /// This alone pins no GPU memory: the adapter must own its firmware outcome.
+    pub fn create_private_channel_retainer(
+        &mut self,
+        caller: &Caller,
+        client: u32,
+        parent: u32,
+        src_client: u32,
+        src_channel: u32,
+        gpu_id: u32,
+    ) -> Result<u32, NvStatus> {
+        let group = self
+            .classes
+            .find(client, parent)
+            .is_some_and(|p| p.kind == Kind::BinaryApi && p.instance == 0xa06c);
+        self.check_private_channel_parent(client, parent, gpu_id, group)?;
+        self.server.may_share(caller, src_client, src_channel)?;
+        let src = self
+            .classes
+            .find(src_client, src_channel)
+            .ok_or(status::OBJECT_NOT_FOUND)?;
+        if src.kind != Kind::BinaryApi
+            || !crate::gpu::gsp_channel::is_gsp_channel_class(src.instance)
+        {
+            return Err(status::INVALID_CLASS);
+        }
+        if src.gpu_id != gpu_id {
+            return Err(status::OTHER_DEVICE_FOUND);
+        }
+        let mut params = [0u8; 8];
+        set_word(&mut params, 0, src_client);
+        set_word(&mut params, 4, src_channel);
+        let mut request = Alloc {
+            root: client,
+            parent,
+            new: 0,
+            class: 0xc574,
+            flags: 0,
+        };
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        let st = self.server.alloc(
+            &server::PRIVATE_CALLER,
+            &mut request,
+            true,
+            &mut params,
+            &mut bound,
+        );
+        if st == status::OK {
+            Ok(request.new)
+        } else {
+            Err(st)
+        }
+    }
+
+    /// Called only after checked firmware free or exact-runtime stop. The private
+    /// hierarchy prevents device retirement while these records remain.
+    pub fn release_private_channel_object_after_retirement(
+        &mut self,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+    ) -> NvStatus {
+        if !self.server.is_private_client(client) {
+            return status::INVALID_CLIENT;
+        }
+        if !matches!(class, 0xa06c | 0x9067 | 0xc574)
+            || !self.classes.find(client, handle).is_some_and(|e| {
+                e.kind == Kind::BinaryApi && e.instance == class && e.parent == parent
+            })
+        {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        self.release_private_leaf(client, handle)
+    }
+
     /// Native half of nvGpuOpsDupAddressSpace. Source permissions use the actual
     /// invoking caller, independently of the private destination's owner zero.
     /// The kernel's eventual firmware DUP must use REJECT_KERNEL_DUP_PRIVILEGE.

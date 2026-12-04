@@ -29,7 +29,7 @@ const MAX_TSG: usize = 128;
 const MAX_CHAN: usize = 512;
 const MAX_SHARE: usize = 256;
 const MAX_VAS: usize = 64;
-const MAX_ALIASES: usize = 2 * MAX_CHAN;
+const MAX_ALIASES: usize = 3 * MAX_CHAN;
 const CHIDS: usize = 2048;
 const CHID_MIN: usize = 8;
 
@@ -616,6 +616,76 @@ pub(crate) fn object_dup(
     Ok(())
 }
 
+/// Host half of UVM_CHANNEL_RETAINER. The private firmware allocation must
+/// reserve this alias before publication and release it only after checked free.
+#[inline(never)]
+pub(crate) fn channel_retain(
+    g: &mut Ga10xGpu,
+    src_client: u32,
+    src_channel: u32,
+    client: u32,
+    parent: u32,
+    handle: u32,
+    parent_is_group: bool,
+) -> Result<(), i32> {
+    let slot = g.objs.chan(src_client, src_channel).ok_or(EINVAL)?;
+    let ch = g.objs.chan[slot];
+    if ch.inst == 0
+        || ch.chid as usize >= CHIDS
+        || !g.objs.chid_used(ch.chid as usize)
+        || handle == 0
+        || g.objs.alias(client, handle).is_some()
+        || (parent_is_group && g.objs.tsg(client, parent) != g.objs.chan_tsg(slot))
+        || (parent_is_group && ch.tsg_slot == 0)
+    {
+        return Err(EINVAL);
+    }
+    let i = g
+        .objs
+        .aliases
+        .iter()
+        .position(|a| a.handle == 0)
+        .ok_or(ENOSPC)?;
+    g.objs.aliases[i] = ObjectAlias {
+        client,
+        handle,
+        class: 0xc574,
+        slot,
+    };
+    Ok(())
+}
+
+/// The instance/CHID stay allocated while this private handle exists. An absent
+/// original channel means firmware already freed it, not that a reused user
+/// handle names the retained object. No user memory/notifier is accessed here.
+#[derive(Clone, Copy)]
+pub(crate) struct RetainedChannel {
+    pub client: u32,
+    pub channel: u32,
+    pub live: bool,
+    pub instance: u64,
+    pub chid: u32,
+    pub group_slot: Option<usize>,
+    pub share_slot: Option<usize>,
+}
+
+pub(crate) fn retained_channel(g: &Ga10xGpu, client: u32, handle: u32) -> Option<RetainedChannel> {
+    let a = g.objs.aliases[g.objs.alias(client, handle)?];
+    if a.class != 0xc574 {
+        return None;
+    }
+    let ch = g.objs.chan[a.slot];
+    Some(RetainedChannel {
+        client: ch.client,
+        channel: ch.handle,
+        live: ch.live,
+        instance: ch.inst,
+        chid: ch.chid,
+        group_slot: ch.tsg_slot.checked_sub(1),
+        share_slot: ch.share_slot.checked_sub(1),
+    })
+}
+
 /// A mapped context owns its page-table root even after the last VA handle closes.
 fn release_unreferenced_root(g: &mut Ga10xGpu, root: u64) {
     if root != 0
@@ -651,6 +721,13 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
     g.objs.chan[i].live = false;
+    chan_collect(g, i);
+}
+
+fn chan_collect(g: &mut Ga10xGpu, i: usize) {
+    if g.objs.chan[i].handle == 0 || g.objs.chan[i].live || g.objs.aliased(0xc574, i) {
+        return;
+    }
     let c = g.objs.chan[i];
     if c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 {
         if c.flcn_ctx_va != 0 && c.flcn_map_root != 0 {
@@ -822,6 +899,7 @@ fn alias_release(g: &mut Ga10xGpu, i: usize) {
     match a.class {
         0xa06c => tsg_collect(g, a.slot),
         0x9067 => share_collect(g, a.slot),
+        0xc574 => chan_collect(g, a.slot),
         _ => {}
     }
 }
