@@ -20,6 +20,7 @@ use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
+use nv_rs_core::gpu::gsp_runtime as runtime;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
@@ -69,7 +70,7 @@ static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 /// GR context buffers of a GA102 by `NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID` (GRAPHICS 0,
 /// GRAPHICS_PM 9, PATCH 0x10, BUNDLE_CB 0x11, PAGEPOOL_GLOBAL 0x12, ATTRIBUTE_CB 0x13, RTV_CB_GLOBAL 0x14,
 /// FECS_EVENT 0x17, PRIV_ACCESS_MAP 0x18), from GSP-RM.
-pub(crate) const GR_ENGINE_IDS: usize = 0x1a;
+pub(crate) const GR_ENGINE_IDS: usize = runtime::GR_CONTEXT_COUNT;
 
 /// One GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xGpu {
@@ -375,15 +376,16 @@ impl Ga10xGpu {
     #[inline(never)]
     fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-        match self.rm_control(c, s, cmd, params)? {
-            0 => Ok(()),
-            st => {
+        match self.rm_control_with_copyback(c, s, cmd, params)? {
+            (0, true) => Ok(()),
+            (0, false) if params.is_empty() => Ok(()),
+            (st, copied) => {
                 ga10x_gsp::error(
                     self.pci,
-                    b"internal control failed (command, status)\0",
+                    b"internal control failed (command, status, copied)\0",
                     u64::from(cmd),
                     u64::from(st),
-                    0,
+                    u64::from(copied),
                     0,
                 );
                 Err(EREMOTEIO)
@@ -841,8 +843,9 @@ impl Ga10xGpu {
     /// `0x20800a48` (`bPerSubctxHeaderSupported`) as in `kgraphicsLoadStaticInfo_KERNEL`. Then the global buffers.
     #[inline(never)]
     fn gr_buffer_info(&mut self) -> Result<(), i32> {
-        let mut p = crate::ga10x_mem::params(0xe80)?;
-        self.internal_control(0x2080_0a32, &mut p.get()[..0x680])?;
+        let layout = runtime::ControlLayout::for_abi(unsafe { &*self.gsp }.abi());
+        let mut p = crate::ga10x_mem::params(layout.gr_info_bytes)?;
+        self.internal_control(0x2080_0a32, &mut p.get()[..runtime::GR_CONTEXT_INFO_BYTES])?;
         {
             let b = p.get();
             for i in 0..GR_ENGINE_IDS {
@@ -851,18 +854,18 @@ impl Ga10xGpu {
             }
         }
         {
-            let b = &mut p.get()[..0xe80];
+            let b = &mut p.get()[..layout.gr_info_bytes];
             fw::zero(b);
             let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-            if self.rm_control(c, s, 0x2080_0a2a, b)? == 0 {
-                self.gr_max_subctx = fw::rd32(b, 0x164).unwrap_or(0);
+            if self.rm_control_with_copyback(c, s, 0x2080_0a2a, b)? == (0, true) {
+                self.gr_max_subctx = fw::rd32(b, runtime::GR_MAX_SUBCONTEXT_DATA).unwrap_or(0);
             }
         }
         {
-            let b = &mut p.get()[..8];
+            let b = &mut p.get()[..runtime::GR_PDB_PROPERTIES_BYTES];
             fw::zero(b);
             let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-            if self.rm_control(c, s, 0x2080_0a48, b)? == 0 {
+            if self.rm_control_with_copyback(c, s, 0x2080_0a48, b)? == (0, true) {
                 self.gr_per_subctx_header = fw::rd8(b, 0).unwrap_or(0) != 0;
             }
         }
@@ -902,31 +905,38 @@ impl Ga10xGpu {
     }
 
     /// `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE` (0x20801112): baseIndex, numEntries, bMore, then 32 entries of
-    /// { engineData[16] (RM_ENGINE_TYPE 2, RUNLIST 3), pbdmaIds[2], pbdmaFaultIds[2], numPbdmas, engineName[16] }.
+    /// { engineData[16 on R580, 18 on R620] (RM_ENGINE_TYPE 2, RUNLIST 3),
+    /// pbdmaIds[2], pbdmaFaultIds[2], numPbdmas, engineName[16] }.
     #[inline(never)]
     fn device_info(&mut self) -> Result<(), i32> {
-        const LEN: usize = 0xc + 32 * 100;
-        let mut p = crate::ga10x_mem::params(LEN)?;
+        let layout = runtime::ControlLayout::for_abi(unsafe { &*self.gsp }.abi());
+        let len = layout.fifo_bytes();
+        let mut p = crate::ga10x_mem::params(len)?;
         let mut base = 0u32;
-        for _ in 0..4 {
+        for _ in 0..runtime::FIFO_MAX_DEVICES / runtime::FIFO_PAGE_ENTRIES {
             let b = p.get();
             fw::zero(b);
             fw::wr32(b, 0, base).map_err(|_| EINVAL)?;
-            self.internal_control(0x2080_1112, &mut b[..LEN])?;
-            let n = fw::rd32(b, 4).unwrap_or(0).min(32);
-            for i in 0..n as usize {
-                let e = 0xc + 100 * i;
-                let t = fw::rd32(b, e + 8).unwrap_or(u32::MAX) as usize;
-                let rl = fw::rd32(b, e + 12).unwrap_or(0);
+            self.internal_control(0x2080_1112, &mut b[..len])?;
+            let page = layout.fifo_page(b).map_err(|_| EIO)?;
+            if page.next_base != base + runtime::FIFO_PAGE_ENTRIES {
+                return Err(EIO);
+            }
+            for i in 0..page.count {
+                let (t, rl) = page.engine_runlist(i).map_err(|_| EIO)?;
+                let t = t as usize;
                 if t < self.runlist.len() {
+                    if rl > u32::from(u8::MAX) {
+                        return Err(EIO);
+                    }
                     self.runlist[t] = rl as u8;
                     self.runlist_valid[t] = true;
                 }
             }
-            if fw::rd8(b, 8).unwrap_or(0) == 0 {
+            if !page.more {
                 break;
             }
-            base += n;
+            base = page.next_base;
         }
         ga10x_gsp::note(
             self.pci,

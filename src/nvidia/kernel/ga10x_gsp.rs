@@ -2159,8 +2159,8 @@ impl Ga10xGsp {
                 self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0)
             }
             function::EVENT_GSP_LOCKDOWN_NOTICE => {
-                if n >= 4 {
-                    self.in_lockdown = fw::rd32(p, 0).unwrap_or(0) != 0;
+                if let Ok(lockdown) = nv_rs_core::gpu::gsp_runtime::decode_lockdown(p) {
+                    self.in_lockdown = lockdown;
                     self.note(
                         b"GSP-RM: lockdown notice (lockdown)\0",
                         u64::from(self.in_lockdown),
