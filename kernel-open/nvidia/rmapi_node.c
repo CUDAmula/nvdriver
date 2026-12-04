@@ -38,6 +38,7 @@
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <linux/vmalloc.h>
+#include "file_cleanup.h"
 #ifdef CONFIG_X86
 #include <asm/cpufeature.h>
 #include <asm/processor.h>
@@ -166,6 +167,7 @@ extern size_t nv_rs_gpu_nice_copy_custom_comms(void *node, u8 *out, size_t cap);
 /* One lock for the whole node: it stands in for the original's RM API lock. User copies
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
+static struct nv_rs_file_cleanup_queue nv_rs_rmapi_cleanup_queue;
 /* The UVM node (uvm_node.c) and the GA10x code (src/nvidia/kernel/ga10x.rs) take this lock too where they change GPU
  * state: the object tables, GSP-RM's RPC channel, video memory through the BAR0 window. Order: this lock, then the UVM
  * lock. This lock is held across pin_user_pages (mmap_lock) and the UVM lock is taken under mmap_lock (the UVM .mmap
@@ -477,6 +479,11 @@ struct nv_rs_rmapi_file {
     wait_queue_head_t wait;
     /* bit 0 = a dataless OS event was posted to this file (nv_rs_rmapi_file_post) */
     unsigned long events;
+    /* Final fput may finish before firmware cleanup. Preserve this address as
+     * the owner identity, and commit each cleanup stage at most once. */
+    bool owner_closed;
+    bool gpu_released;
+    struct nv_rs_file_cleanup cleanup;
 };
 struct nv_rs_rmapi_gpu_node {
     struct miscdevice misc;
@@ -521,6 +528,9 @@ static unsigned long nv_rs_rmapi_userd_last_pgoff;
 static const struct file_operations nv_rs_rmapi_operations;
 static const struct file_operations nv_rs_rmapi_gpu_operations;
 
+static int nv_rs_rmapi_close_context(void *opaque);
+static void nv_rs_rmapi_destroy_context(void *opaque);
+
 static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
 {
     struct nv_rs_rmapi_file *context = kzalloc(sizeof(*context), GFP_KERNEL);
@@ -531,6 +541,8 @@ static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
     context->file = file;
     INIT_LIST_HEAD(&context->userd_link);
     init_waitqueue_head(&context->wait);
+    nv_rs_file_cleanup_init(&context->cleanup, &nv_rs_rmapi_cleanup_queue,
+                           context, nv_rs_rmapi_close_context, nv_rs_rmapi_destroy_context);
     return context;
 }
 
@@ -2576,7 +2588,7 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
     u64 io_phys, user_addr;
     u32 status = NV_RS_STATUS_INVALID_ARGUMENT;
 
-    if (!source || source->gpu != -1 || PAGE_SIZE != 4096 || !address || !cookie ||
+    if (!source || !source->file || source->gpu != -1 || PAGE_SIZE != 4096 || !address || !cookie ||
         !length || length > 0x200 - (offset & 0x1ff) ||
         (offset & PAGE_MASK) != 0x200000ULL + (u64)block * PAGE_SIZE)
         return status;
@@ -2942,28 +2954,43 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
     return nonseekable_open(inode, file);
 }
 
-static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
+static int nv_rs_rmapi_close_context(void *opaque)
 {
-    struct nv_rs_rmapi_file *context = file->private_data;
+    struct nv_rs_rmapi_file *context = opaque;
     struct nv_rs_rmapi_alloc *mapped_alloc;
-    (void)inode;
+    int result;
     mutex_lock(&nv_rs_rmapi_lock);
-    nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
-    if (context->gpu >= 0 &&
-        nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
-        nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
-    /* The final file reference implies no VMA, but a revoker may still be zapping. */
-    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
-    mutex_lock(&nv_rs_rmapi_userd_lock);
-    list_del_init(&context->userd_link);
-    mutex_unlock(&nv_rs_rmapi_userd_lock);
-    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
+    if (!context->owner_closed) {
+        result = nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
+        if (result < 0)
+            goto retry;
+        context->owner_closed = true;
+    }
+    if (!context->gpu_released) {
+        if (context->gpu >= 0 &&
+            nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation)) {
+            result = nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, context->gpu);
+            if (result < 0)
+                goto retry;
+        }
+        context->gpu_released = true;
+    }
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     mapped_alloc = nv_rs_file_map_remove(context->owner);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (mapped_alloc)
         nv_rs_rmapi_alloc_put(mapped_alloc);
     mutex_unlock(&nv_rs_rmapi_lock);
+    return 0;
+retry:
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return result;
+}
+
+static void nv_rs_rmapi_destroy_context(void *opaque)
+{
+    struct nv_rs_rmapi_file *context = opaque;
+    /* fput may enter this driver again: never do it under the RM mutex. */
     if (context->control)
         fput(context->control);
     if (context->userd_control)
@@ -2972,7 +2999,26 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     /* Return pooled system pages to the OS after client teardown (both control-fd
      * and per-GPU device-fd closes run through here), outside nv_rs_rmapi_lock. */
     nv_rs_rmapi_trim_page_pools_on_client_close();
-    return 0;
+}
+
+static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
+{
+    struct nv_rs_rmapi_file *context = file->private_data;
+    (void)inode;
+    file->private_data = NULL;
+    if (!context)
+        return 0;
+    mutex_lock(&nv_rs_rmapi_lock);
+    /* Final fput implies no VMA. Join any revoker before detaching the context
+     * from the dead VFS file; deferred callbacks retain only the owner/context. */
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    list_del_init(&context->userd_link);
+    context->file = NULL;
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return nv_rs_file_cleanup_retire(&context->cleanup);
 }
 
 /* nv_is_gpu_accessible of the original's open layer: the device nodes the calling process
@@ -4062,6 +4108,12 @@ int nv_rs_rmapi_node_init(void)
         kvfree(state);
         return result;
     }
+    result = nv_rs_file_cleanup_queue_init(&nv_rs_rmapi_cleanup_queue);
+    if (result) {
+        nv_rs_rmapi_close(state, U64_MAX);
+        kvfree(state);
+        return result;
+    }
     {
         unsigned long flags;
         spin_lock_irqsave(&nv_rs_gpu_nice_sched_lock, flags);
@@ -4094,6 +4146,8 @@ int nv_rs_rmapi_node_init(void)
     result = misc_register(&nv_rs_rmapi_device);
     if (result) {
         nv_rs_rmapi_state = NULL;
+        nv_rs_file_cleanup_queue_destroy(&nv_rs_rmapi_cleanup_queue);
+        nv_rs_rmapi_close(state, U64_MAX);
         kvfree(state);
     } else {
         nv_rs_proc_init();
@@ -4135,6 +4189,9 @@ void nv_rs_rmapi_node_exit(void)
     nv_rs_proc_exit();
     cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
     misc_deregister(&nv_rs_rmapi_device);
+    /* Deferred contexts pin the module until successful destruction. Join the
+     * final worker before any native registry or Rust state can be destroyed. */
+    nv_rs_file_cleanup_queue_destroy(&nv_rs_rmapi_cleanup_queue);
     cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
     /* Every file is released by now, and with it every client and its memory objects: the
      * Rust registry is empty and no record exists. Anything else is a leak: report and drain. */

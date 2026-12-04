@@ -166,6 +166,17 @@ impl GpuTable {
         gpu.opens = next_opens;
         Ok(())
     }
+    /// Read-only final-close preflight. Firmware cleanup may fail; the final
+    /// reference and attachment must remain live until the caller can commit
+    /// `release`. A non-final close needs no firmware/native detach.
+    pub fn last_release_gpu(&self, minor: u32) -> Option<u32> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.minor_number == minor && gpu.opens == 1)
+            .map(|gpu| gpu.card.gpu_id)
+    }
+
     /// A file of the device node was released. Returns the GPU id when it was the last
     /// one: the GPU is detached and the caller frees the devices bound to it.
     pub fn release(&mut self, minor: u32) -> Option<u32> {
@@ -530,9 +541,21 @@ mod tests {
         };
         assert_eq!(table.add(make(0xb3, 0)), Ok(0));
         assert_eq!(table.add(make(0x1a, 0)), Err(EBUSY));
+        assert_eq!(table.last_release_gpu(0), None);
         assert_eq!(table.release(0), None);
         assert_eq!(table.open(0), Ok(()));
+        assert_eq!(table.last_release_gpu(0), Some(0xb300));
+        // A failed firmware preflight can inspect repeatedly without losing
+        // the final open/attachment; another opener makes this non-final.
+        assert_eq!(table.last_release_gpu(0), Some(0xb300));
+        assert!(table.attached(0).is_some());
+        assert_eq!(table.open(0), Ok(()));
+        assert_eq!(table.last_release_gpu(0), None);
+        assert_eq!(table.release(0), None);
+        assert_eq!(table.last_release_gpu(0), Some(0xb300));
         assert_eq!(table.release(0), Some(0xb300));
+        assert_eq!(table.last_release_gpu(0), None);
+        assert_eq!(table.last_release_gpu(u32::MAX), None);
         assert_eq!(table.release(0), None);
     }
 }

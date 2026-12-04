@@ -3685,7 +3685,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             return 0;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        crate::gsp_route::close(&mut (*node).gpu_nice, owner);
+        if crate::gsp_route::close(&mut (*node).gpu_nice, owner).is_err() {
+            return crate::ga10x_gsp::EBUSY;
+        }
         #[cfg(not(nv_rs_edu_guest))]
         {
             (&*node).server.for_each_client_of_owner(owner, |client| {
@@ -3986,6 +3988,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
     unsafe {
         if !valid(node) {
             return EINVAL;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(gpu_id) = (&*node).gpus.last_release_gpu(minor) {
+            if crate::gsp_route::prepare_gpu_close(&mut (*node).gpu_nice, gpu_id).is_err() {
+                return crate::ga10x_gsp::EBUSY;
+            }
         }
         #[cfg(not(nv_rs_edu_guest))]
         let freed = (&mut *node).gpu_release_full(

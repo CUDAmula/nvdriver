@@ -466,6 +466,15 @@ pub(crate) fn pre(
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
         let (client, object) = (rd(top, 0), rd(top, 8));
+        // Match Server::free's owner gate before any firmware side effect.
+        // Root cleanup must finish before native memory/export destruction.
+        if object == client && node.server.client_owner(client) == Some(owner) {
+            if let Err(st) = free_client(&mut node.gpu_nice, client) {
+                wr(top, 12, st);
+                return Some(0);
+            }
+            return None;
+        }
         if object != client && find(client, object).is_none() {
             if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object) {
                 wr(top, 12, st);
@@ -1597,7 +1606,9 @@ pub(crate) fn post(
             }
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             if object == root {
-                free_client(&mut node.gpu_nice, root);
+                // Authorized root frees were completed by pre(), before the
+                // native owner/export/memory tree could be destroyed.
+                return;
             } else if let Some(m) = find(root, object) {
                 match ga10x::get(m.gpu) {
                     Some(g) => {
@@ -2369,7 +2380,7 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
     subdevice_of(client, gpu)
 }
 #[inline(never)]
-fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
+fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) -> Result<(), u32> {
     let roots: [Option<u32>; 8] = {
         let mut r = [None; 8];
         let mut n = 0;
@@ -2382,22 +2393,41 @@ fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
         r
     };
     for gpu in roots.into_iter().flatten() {
-        if let Some(g) = ga10x::get(gpu) {
-            let r = g.rm_free(client, 0, client);
-            trace(
-                b"free client (client, gpu, status)\0",
-                client,
-                gpu,
-                err(r),
-                0,
-            );
-            if r == Ok(0) {
-                objs::client_free(g, client);
-            }
-        }
-        drop_client(gpu, client);
+        free_client_on_gpu(gpu_nice, client, gpu)?;
     }
     gpu_nice.remove_client(client);
+    Ok(())
+}
+
+/// Keep the root mirror and backing on every unconfirmed free, including when
+/// the runtime is unavailable. A later retry must still know what it owns.
+#[inline(never)]
+fn free_client_on_gpu(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    client: u32,
+    gpu: u32,
+) -> Result<(), u32> {
+    let g = ga10x::get(gpu).ok_or(ST_INVALID_STATE)?;
+    let r = g.rm_free(client, 0, client);
+    trace(
+        b"free client (client, gpu, status)\0",
+        client,
+        gpu,
+        err(r),
+        0,
+    );
+    if r != Ok(0) {
+        return Err(status(r));
+    }
+    for m in table()
+        .iter()
+        .filter(|m| m.used && m.client == client && m.gpu == gpu)
+    {
+        gpu_nice.remove_object(client, m.object);
+    }
+    objs::client_free(g, client);
+    drop_client(gpu, client);
+    Ok(())
 }
 
 #[inline(never)]
@@ -2564,14 +2594,38 @@ pub(crate) fn apply_gpu_nice_sync(
 
 /// A file was released: its clients go, in GSP-RM too.
 #[inline(never)]
-pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
+pub(crate) fn close(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    owner: u64,
+) -> Result<(), u32> {
     while let Some(c) = table()
         .iter()
         .find(|e| e.used && e.class == CLASS_ROOT && e.owner == owner)
         .map(|e| e.client)
     {
-        free_client(gpu_nice, c);
+        // Success removes at least this root. Failure ends this attempt instead
+        // of spinning on an intentionally retained mirror.
+        free_client(gpu_nice, c)?;
     }
+    Ok(())
+}
+
+/// The last device-file reference is about to detach native trees. Free the
+/// firmware roots on this GPU first, preserving other GPUs of the same clients.
+/// The caller must not decrement its final native open count on failure.
+#[inline(never)]
+pub(crate) fn prepare_gpu_close(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    gpu: u32,
+) -> Result<(), u32> {
+    while let Some(client) = table()
+        .iter()
+        .find(|m| m.used && m.class == CLASS_ROOT && m.gpu == gpu)
+        .map(|m| m.client)
+    {
+        free_client_on_gpu(gpu_nice, client, gpu)?;
+    }
+    Ok(())
 }
 
 /// nvdriver destroyed objects of `gpu` on its own (the last device-file close: `gpu_release_with`): their GSP-RM
