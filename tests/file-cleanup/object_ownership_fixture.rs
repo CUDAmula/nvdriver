@@ -399,7 +399,33 @@ fn publication_cases() {
     assert_eq!(g.roots, [0x4000]);
     println!("Actual GR/Falcon allocation: partial maps, rollback/invalidate/fb-flush failures, blocked replacement, staged promotion outcomes and checked final cleanup passed");
 }
+fn channel_source_cases() {
+    let mut g = populated();
+    g.objs.chan[0].space_id = 99;
+    let source = channel_source(&g, 100, 103).unwrap();
+    assert_eq!(
+        (source.space_id, source.group, source.share),
+        (99, 101, 102)
+    );
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 202, 205, true),
+        Ok(())
+    );
+    obj_free(&mut g, 100, 103);
+    assert!(channel_source(&g, 100, 103).is_none());
+    assert_eq!(retained_channel(&g, 200, 205).unwrap().space_id, 99);
+    let mut g = populated();
+    g.objs.chan[0].space_id = 99;
+    g.objs.share[0].live = false;
+    assert!(channel_source(&g, 100, 103).is_none());
+    g.objs.chan[0].share_slot = 0;
+    g.objs.chan[0].tsg_slot = 0;
+    assert_eq!(channel_source(&g, 100, 103).unwrap().group, 0);
+    g.objs.chan[0].space_id = 0;
+    assert!(channel_source(&g, 100, 103).is_none());
+}
 fn main() {
+    channel_source_cases();
     publication_cases();
     channel_retainer_cases();
     let mut count = 0;

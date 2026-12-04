@@ -15,7 +15,10 @@ use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr};
 mod kernel_vec;
 #[path = "uvm_private.rs"]
 mod private;
+use private as private_uvm;
 use private::Session;
+const ST_INVALID_ARGUMENT: u32 = status::INVALID_ARGUMENT.0;
+include!("channel_identity.inc");
 type Node = ControlNode<0, 0, Host>;
 struct Host;
 struct Slots<T>(Vec<Option<T>>);
@@ -64,6 +67,13 @@ impl<T> VecStorage<T> for Values<T> {
 struct World {
     mirrors: HashMap<(u32, u32, u32), (u32, u32, bool)>,
     sources: Vec<(u32, u32, u32)>,
+    channel_sources: HashMap<(u32, u32, u32), gsp_route::Source>,
+    channel_pins: HashMap<(u32, u32, u32), (u32, u32, gsp_route::Source)>,
+    channel_calls: usize,
+    channel_fail_at: Option<usize>,
+    channel_pending: bool,
+    channel_source_live: bool,
+
     device_result: u32,
     root_pending: bool,
     device_pending: bool,
@@ -153,6 +163,96 @@ mod ga10x {
 }
 mod gsp_route {
     use super::*;
+    #[derive(Clone, Copy)]
+    pub struct Source {
+        pub space_id: u64,
+        pub instance: u64,
+        pub chid: u32,
+        pub group: u32,
+        pub share: u32,
+    }
+    pub struct Retained {
+        pub space_id: u64,
+        pub instance: u64,
+        pub chid: u32,
+        pub client: u32,
+        pub channel: u32,
+        pub live: bool,
+    }
+    pub fn private_uvm_channel_source(g: u32, e: u64, c: u32, h: u32) -> Option<Source> {
+        if ga10x::mapping_epoch(g) != Some(e) {
+            return None;
+        }
+        WORLD.with(|w| w.borrow().channel_sources.get(&(g, c, h)).copied())
+    }
+    pub fn private_uvm_duplicate_channel_object(
+        g: u32,
+        e: u64,
+        c: u32,
+        p: u32,
+        h: u32,
+        _sc: u32,
+        _sh: u32,
+        k: u32,
+    ) -> u32 {
+        channel_allocate(g, e, c, p, h, k)
+    }
+    fn channel_allocate(g: u32, e: u64, c: u32, p: u32, h: u32, k: u32) -> u32 {
+        assert_eq!(ga10x::mapping_epoch(g), Some(e));
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.channel_calls += 1;
+            w.calls.push(match k {
+                0xa06c => "channel-group",
+                0x9067 => "channel-share",
+                _ => "channel-retainer",
+            });
+            let fail = w.channel_fail_at == Some(w.channel_calls);
+            if !fail || w.channel_pending {
+                w.mirrors.insert((g, c, h), (p, k, fail));
+            }
+            if fail {
+                status::INVALID_STATE.0
+            } else {
+                0
+            }
+        })
+    }
+    pub fn private_uvm_alloc_channel_retainer(
+        g: u32,
+        e: u64,
+        c: u32,
+        p: u32,
+        h: u32,
+        sc: u32,
+        sh: u32,
+    ) -> u32 {
+        let src = private_uvm_channel_source(g, e, sc, sh).unwrap();
+        let st = channel_allocate(g, e, c, p, h, 0xc574);
+        if private_uvm_object_pending(g, c, p, h, 0xc574).is_some() {
+            WORLD.with(|w| {
+                w.borrow_mut().channel_pins.insert((g, c, h), (sc, sh, src));
+            });
+        }
+        st
+    }
+    pub fn private_uvm_retained_channel(g: u32, e: u64, c: u32, h: u32) -> Option<Retained> {
+        if ga10x::flush_epoch(g) != Some(e) {
+            return None;
+        }
+        WORLD.with(|w| {
+            let w = w.borrow();
+            let (sc, sh, s) = *w.channel_pins.get(&(g, c, h))?;
+            Some(Retained {
+                space_id: s.space_id,
+                instance: s.instance,
+                chid: s.chid,
+                client: sc,
+                channel: sh,
+                live: w.channel_source_live,
+            })
+        })
+    }
     pub fn private_uvm_source_ready(g: u32, e: u64, c: u32, h: u32) -> bool {
         ga10x::mapping_epoch(g) == Some(e)
             && WORLD.with(|w| w.borrow().sources.contains(&(g, c, h)))
@@ -239,12 +339,16 @@ mod gsp_route {
             w.calls.push(match k {
                 0x80 => "free-device",
                 0x2080 => "free-subdevice",
+                0xa06c => "free-group",
+                0x9067 => "free-share",
+                0xc574 => "free-retainer",
                 _ => "free-va",
             });
             if w.fail_free && !stop {
                 return status::INVALID_STATE.0;
             }
             let found = w.mirrors.remove(&(g, c, h));
+            w.channel_pins.remove(&(g, c, h));
             if !stop {
                 assert_eq!(found.map(|m| (m.0, m.1)), Some((p, k)));
             }
@@ -301,6 +405,27 @@ fn setup() -> (Box<Node>, Caller, u32, u32) {
     WORLD.with(|w| w.borrow_mut().sources.push((GPU, c, h)));
     (n, user, c, h)
 }
+fn setup_gsp() -> (Box<Node>, Caller, u32, u32) {
+    WORLD.with(|w| {
+        assert!(w.borrow().heap.is_empty());
+        *w.borrow_mut() = World::default();
+    });
+    let mut n = Box::new(Node::new());
+    n.gpus.add(tu116(0)).unwrap();
+    n.gpu_open(0).unwrap();
+    n.gpu_open(0).unwrap();
+    let mut user = caller(7, false, 1);
+    user.pid = 42;
+    let c = root(&mut n, &user);
+    let (st, d) = alloc(&mut n, &user, c, CLASS_DEVICE, &device_block(c));
+    assert_eq!(st, 0);
+    let mut p = [0; 56];
+    p[4..8].copy_from_slice(&nv_rs_core::rmapi::vaspace::FLAG_EXTERNALLY_OWNED.to_le_bytes());
+    let (st, h) = alloc(&mut n, &user, d, 0x90f1, &p);
+    assert_eq!(st, 0);
+    WORLD.with(|w| w.borrow_mut().sources.push((GPU, c, h)));
+    (n, user, c, h)
+}
 fn epoch() -> u64 {
     u64::from(GPU) + 10
 }
@@ -336,7 +461,257 @@ impl nv_rs_core::rmapi::server::Objects for Child {
         status::OK
     }
 }
+fn channel_fixture_setup(grouped: bool) -> (Box<Node>, Caller, u32, u32, u32) {
+    let (mut n, user, c, h) = setup_gsp();
+    let d = n.classes.find(c, h).unwrap().parent;
+    let (group, share) = if grouped {
+        let (st, g) = alloc(&mut n, &user, d, 0xa06c, &[0; 0x200]);
+        assert_eq!(st, 0);
+        let (st, s) = alloc(&mut n, &user, g, 0x9067, &[0; 0x200]);
+        assert_eq!(st, 0);
+        (g, s)
+    } else {
+        (0, 0)
+    };
+    let parent = if grouped { group } else { d };
+    let (st, ch) = alloc(&mut n, &user, parent, 0xc46f, &[0; 0x200]);
+    assert_eq!(st, 0);
+    let id = n.classes.external_space_identity(c, h, GPU).unwrap();
+    assert_eq!(channel_external_identity(&n, c, h, GPU), Ok(id));
+    assert_eq!(channel_external_identity(&n, c, d, GPU), Ok(0));
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        w.channel_source_live = true;
+        w.channel_sources.insert(
+            (GPU, c, ch),
+            gsp_route::Source {
+                space_id: id,
+                instance: 0x40000,
+                chid: 9,
+                group,
+                share,
+            },
+        );
+    });
+    (n, user, c, h, ch)
+}
+fn channel_session_cases() {
+    for grouped in [false, true] {
+        let (mut n, user, c, h, ch) = channel_fixture_setup(grouped);
+        let mut s = Session::new();
+        let mut held = None;
+        assert_eq!(
+            s.retain(&mut n, &user, c, h, GPU, epoch(), &mut held),
+            status::OK
+        );
+        let token = s
+            .retain_channel(&mut n, &user, held.as_ref().unwrap(), 7, 8, c, ch)
+            .unwrap();
+        let identity = s.channel_identity(&n, 7, 8, token, false).unwrap();
+        assert_eq!((identity.instance, identity.chid), (0x40000, 9));
+        assert!(s.channel_identity(&n, 99, 8, token, false).is_err());
+        assert!(s.channel_identity(&n, 7, 99, token, false).is_err());
+        assert_eq!(s.release(&mut n, &mut held, false), status::IN_USE);
+        assert_eq!(n.close(user.owner), 1);
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.channel_sources.clear();
+            w.channel_source_live = false;
+        });
+        assert!(!s.channel_identity(&n, 7, 8, token, false).unwrap().live);
+        WORLD.with(|w| w.borrow_mut().fail_free = true);
+        assert_eq!(
+            s.release_channel(&mut n, 7, 8, token, false),
+            status::INVALID_STATE
+        );
+        assert!(s.channel_identity(&n, 7, 8, token, false).is_err());
+        assert_eq!(s.release(&mut n, &mut held, false), status::INVALID_STATE);
+        WORLD.with(|w| w.borrow_mut().fail_free = false);
+        assert_eq!(s.release_channel(&mut n, 7, 8, token, false), status::OK);
+        assert_eq!(
+            s.release_channel(&mut n, 7, 8, token, false),
+            status::INVALID_OBJECT_HANDLE
+        );
+        let cs = calls();
+        let at = cs.iter().rposition(|c| *c == "free-retainer").unwrap();
+        if grouped {
+            assert_eq!(&cs[at..], ["free-retainer", "free-share", "free-group"]);
+        }
+        assert_eq!(s.release(&mut n, &mut held, false), status::OK);
+        finish(&mut s, &mut n);
+    }
+    for fail_at in 1..=3 {
+        for pending in [false, true] {
+            let (mut n, user, c, h, ch) = channel_fixture_setup(true);
+            let mut s = Session::new();
+            let mut held = None;
+            assert_eq!(
+                s.retain(&mut n, &user, c, h, GPU, epoch(), &mut held),
+                status::OK
+            );
+            WORLD.with(|w| {
+                let mut w = w.borrow_mut();
+                w.channel_fail_at = Some(fail_at);
+                w.channel_pending = pending;
+                w.fail_free = true;
+            });
+            assert!(s
+                .retain_channel(&mut n, &user, held.as_ref().unwrap(), 7, 8, c, ch)
+                .is_err());
+            // No portable token was returned. The retained VA still owns cleanup.
+            WORLD.with(|w| {
+                let mut w = w.borrow_mut();
+                w.fail_free = false;
+                w.channel_fail_at = None;
+            });
+            assert_eq!(s.release(&mut n, &mut held, false), status::OK);
+            finish(&mut s, &mut n);
+        }
+    }
+    // Wrong VA, owner and runtime fail without channel publication.
+    let (mut n, user, c, h, ch) = channel_fixture_setup(true);
+    let mut s = Session::new();
+    let mut held = None;
+    assert_eq!(
+        s.retain(&mut n, &user, c, h, GPU, epoch(), &mut held),
+        status::OK
+    );
+    WORLD.with(|w| {
+        w.borrow_mut()
+            .channel_sources
+            .get_mut(&(GPU, c, ch))
+            .unwrap()
+            .space_id += 1
+    });
+    assert!(s
+        .retain_channel(&mut n, &user, held.as_ref().unwrap(), 7, 8, c, ch)
+        .is_err());
+    assert_eq!(WORLD.with(|w| w.borrow().channel_calls), 0);
+    assert_eq!(s.release(&mut n, &mut held, false), status::OK);
+    finish(&mut s, &mut n);
+    // A native-only child delays final cleanup after confirmed firmware free.
+    let (mut n, user, c, h, ch) = channel_fixture_setup(true);
+    let mut s = Session::new();
+    let mut held = None;
+    assert_eq!(
+        s.retain(&mut n, &user, c, h, GPU, epoch(), &mut held),
+        status::OK
+    );
+    let token = s
+        .retain_channel(&mut n, &user, held.as_ref().unwrap(), 7, 8, c, ch)
+        .unwrap();
+    let id = s.channel_identity(&n, 7, 8, token, false).unwrap();
+    let mut req = nv_rs_core::rmapi::server::Alloc {
+        root: id.client,
+        parent: id.retainer,
+        new: 0,
+        class: 2,
+        flags: 0,
+    };
+    assert_eq!(
+        n.server
+            .alloc(&PRIVATE_CALLER, &mut req, true, &mut [0; 32], &mut Child),
+        status::OK
+    );
+    assert_eq!(
+        s.release_channel(&mut n, 7, 8, token, false),
+        status::IN_USE
+    );
+    let frees = calls().iter().filter(|c| **c == "free-retainer").count();
+    assert_eq!(
+        n.server
+            .free(&PRIVATE_CALLER, id.client, req.new, &mut Child)
+            .status,
+        status::OK
+    );
+    assert_eq!(s.release_channel(&mut n, 7, 8, token, false), status::OK);
+    assert_eq!(
+        calls().iter().filter(|c| **c == "free-retainer").count(),
+        frees
+    );
+    let newer = s
+        .retain_channel(&mut n, &user, held.as_ref().unwrap(), 7, 8, c, ch)
+        .unwrap();
+    assert!(newer > token);
+    assert!(s.channel_identity(&n, 7, 8, token, false).is_err());
+    assert_eq!(s.release_channel(&mut n, 7, 8, newer, false), status::OK);
+    assert_eq!(s.release(&mut n, &mut held, false), status::OK);
+    finish(&mut s, &mut n);
+    // Failure to reserve durable storage happens before channel publication.
+    let (mut n, user, c, h, ch) = channel_fixture_setup(false);
+    let mut s = Session::new();
+    let mut held = None;
+    assert_eq!(
+        s.retain(&mut n, &user, c, h, GPU, epoch(), &mut held),
+        status::OK
+    );
+    WORLD.with(|w| w.borrow_mut().oom = true);
+    assert_eq!(
+        s.retain_channel(&mut n, &user, held.as_ref().unwrap(), 7, 8, c, ch),
+        Err(status::NO_MEMORY)
+    );
+    assert_eq!(WORLD.with(|w| w.borrow().channel_calls), 0);
+    WORLD.with(|w| w.borrow_mut().oom = false);
+    assert_eq!(s.release(&mut n, &mut held, false), status::OK);
+    finish(&mut s, &mut n);
+    // An exact stopped runtime may retire abandoned channel records with the VA;
+    // a different epoch must not be mistaken for that proof.
+    let (mut n, user, c, h, ch) = channel_fixture_setup(true);
+    let mut s = Session::new();
+    let mut held = None;
+    assert_eq!(
+        s.retain(&mut n, &user, c, h, GPU, epoch(), &mut held),
+        status::OK
+    );
+    let token = s
+        .retain_channel(&mut n, &user, held.as_ref().unwrap(), 7, 8, c, ch)
+        .unwrap();
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        w.stopped = true;
+        w.epoch_delta = 1;
+    });
+    assert_eq!(
+        s.release_channel(&mut n, 7, 8, token, true),
+        status::INVALID_STATE
+    );
+    WORLD.with(|w| w.borrow_mut().epoch_delta = 0);
+    assert_eq!(s.release(&mut n, &mut held, true), status::OK);
+    finish(&mut s, &mut n);
+    // Actual global kernel adapters preserve caller construction and record scope.
+    let (mut n, user, c, h, ch) = channel_fixture_setup(false);
+    let mut held = None;
+    unsafe {
+        RMAPI_NODE_PTR = &mut *n;
+    }
+    assert_eq!(
+        unsafe { uvm_retain_private_space(7, c, h, GPU, epoch(), &mut held) },
+        status::OK
+    );
+    let token =
+        unsafe { uvm_retain_private_channel(held.as_ref().unwrap(), 7, 8, 7, c, ch) }.unwrap();
+    assert_eq!(
+        unsafe { uvm_private_channel_identity(7, 8, token, false) }
+            .unwrap()
+            .instance,
+        0x40000
+    );
+    assert!(!unsafe { uvm_release_private_channel(9, 8, token, false) });
+    assert!(unsafe { uvm_release_private_channel(7, 8, token, false) });
+    assert!(unsafe { uvm_release_private_space(&mut held, false) });
+    assert!(unsafe { uvm_retire_private_gpu(GPU, epoch(), false) });
+    assert_eq!(
+        unsafe { (&mut *ptr::addr_of_mut!(PRIVATE_UVM)).finish(&mut n) },
+        status::OK
+    );
+    unsafe {
+        RMAPI_NODE_PTR = ptr::null_mut();
+    }
+    let _ = user;
+    println!("Private channel Session: Device/TSG parents, source close, owner/tree guards, failed publication/free, child-first retry and failed registration ownership passed");
+}
 fn main() {
+    channel_session_cases();
     let who = unsafe { uvm_rm_caller(7) };
     assert_eq!(
         (who.owner, who.pid, who.admin, who.gpu_access),

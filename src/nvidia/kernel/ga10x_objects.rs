@@ -125,6 +125,8 @@ struct Chan {
     engine: u32,
     /// Bound `FERMI_VASPACE_A` handle (from `hContextShare`, `hVASpace`, parent TSG, or `DEV_DEFAULT_VAS`).
     vas: u32,
+    /// Immutable native external VA identity captured before publication; zero for internal VA.
+    space_id: u64,
     /// Stable canonical context-share slot plus one.
     share_slot: usize,
     chid: u32,
@@ -664,6 +666,7 @@ pub(crate) struct RetainedChannel {
     pub channel: u32,
     pub live: bool,
     pub instance: u64,
+    pub space_id: u64,
     pub chid: u32,
     pub group_slot: Option<usize>,
     pub share_slot: Option<usize>,
@@ -680,9 +683,59 @@ pub(crate) fn retained_channel(g: &Ga10xGpu, client: u32, handle: u32) -> Option
         channel: ch.handle,
         live: ch.live,
         instance: ch.inst,
+        space_id: ch.space_id,
         chid: ch.chid,
         group_slot: ch.tsg_slot.checked_sub(1),
         share_slot: ch.share_slot.checked_sub(1),
+    })
+}
+
+/// Original live source metadata, used only while RM lock prevents close/reuse.
+/// Returned handles must still exist in firmware for private DUP. Subsequent
+/// lookup uses the c574 alias and canonical slot, never these application numbers.
+#[derive(Clone, Copy)]
+pub(crate) struct ChannelSource {
+    pub space_id: u64,
+    pub instance: u64,
+    pub chid: u32,
+    pub group: u32,
+    pub share: u32,
+}
+
+pub(crate) fn channel_source(g: &Ga10xGpu, client: u32, handle: u32) -> Option<ChannelSource> {
+    let i = g.objs.chan(client, handle)?;
+    let c = g.objs.chan[i];
+    if c.inst == 0
+        || c.space_id == 0
+        || c.chid as usize >= CHIDS
+        || !g.objs.chid_used(c.chid as usize)
+    {
+        return None;
+    }
+    let group = if let Some(t) = g.objs.chan_tsg(i) {
+        let t = g.objs.tsg[t];
+        if !t.live || t.client != client {
+            return None;
+        }
+        t.handle
+    } else {
+        0
+    };
+    let share = if let Some(s) = c.share_slot.checked_sub(1) {
+        let s = g.objs.share[s];
+        if !s.live || s.client != client || group == 0 {
+            return None;
+        }
+        s.handle
+    } else {
+        0
+    };
+    Some(ChannelSource {
+        space_id: c.space_id,
+        instance: c.inst,
+        chid: c.chid,
+        group,
+        share,
     })
 }
 
@@ -775,6 +828,7 @@ fn chan_collect(g: &mut Ga10xGpu, i: usize) {
     c.share_slot = 0;
     c.engine = 0;
     c.vas = 0;
+    c.space_id = 0;
     c.own_mthd = 0;
     c.own_mthd_size = 0;
     c.flcn_ctx_pa = 0;
@@ -1109,6 +1163,7 @@ pub(crate) fn channel_alloc(
     err_vram: bool,
     err_mem: u32,
     err_off: u64,
+    external_identity: &mut dyn FnMut(u32) -> Result<u64, u32>,
 ) -> Result<u32, i32> {
     if err_pa != 0 && err_size < 32 {
         return Ok(0x1f); // NV_ERR_INVALID_ARGUMENT: notifier backing too small for slot 1 (32 B)
@@ -1157,6 +1212,22 @@ pub(crate) fn channel_alloc(
         fw::wr32(p, 0x1c, gsp_vas).map_err(|_| EINVAL)?;
         chan_vas_key = parent;
     }
+    let h_ctxshare = fw::rd32(user, 0x18).unwrap_or(0);
+    let share_slot = g.objs.share(client, h_ctxshare);
+    let share_vas = share_slot.map_or(0, |s| g.objs.share[s].vas);
+    let chan_vas = if share_vas != 0 {
+        share_vas
+    } else if chan_vas_key != 0 {
+        chan_vas_key
+    } else if let Some(t) = tsg_idx {
+        g.objs.tsg[t].vas
+    } else {
+        0
+    };
+    let space_id = match external_identity(chan_vas) {
+        Ok(id) => id,
+        Err(st) => return Ok(st),
+    };
     let (mthd_pa, mthd_size, own_mthd, phys_tsg, chan_engine) = match tsg_idx {
         Some(t) => {
             let tsg = g.objs.tsg[t];
@@ -1213,18 +1284,6 @@ pub(crate) fn channel_alloc(
     .map_err(e)?;
     fw::wr32(p, layout.process, unsafe { nv_rs_os_tgid() }).map_err(e)?;
     {
-        let h_ctxshare = fw::rd32(user, 0x18).unwrap_or(0);
-        let share_slot = g.objs.share(client, h_ctxshare);
-        let share_vas = share_slot.map_or(0, |s| g.objs.share[s].vas);
-        let chan_vas = if share_vas != 0 {
-            share_vas
-        } else if chan_vas_key != 0 {
-            chan_vas_key
-        } else if let Some(t) = tsg_idx {
-            g.objs.tsg[t].vas
-        } else {
-            0
-        };
         let c = &mut g.objs.chan[slot];
         c.live = true;
         c.tsg_slot = tsg_idx.map_or(0, |t| t + 1);
@@ -1235,6 +1294,7 @@ pub(crate) fn channel_alloc(
         c.tsg = if tsg_idx.is_some() { parent } else { 0 };
         c.engine = chan_engine;
         c.vas = chan_vas;
+        c.space_id = space_id;
         c.chid = chid;
         c.inst = inst;
         c.own_mthd = own_mthd;

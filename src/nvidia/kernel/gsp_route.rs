@@ -1962,6 +1962,22 @@ pub(crate) fn private_uvm_alloc_channel_retainer(
     status(result.map_err(|(e, _)| e))
 }
 
+pub(crate) fn private_uvm_channel_source(
+    gpu: u32,
+    epoch: u64,
+    client: u32,
+    handle: u32,
+) -> Option<objs::ChannelSource> {
+    if epoch == 0 || ga10x::mapping_epoch(gpu) != Some(epoch) || client_pending(client) {
+        return None;
+    }
+    let m = find(client, handle)?;
+    if m.gpu != gpu || m.pending || !is_gsp_channel_class(m.class) {
+        return None;
+    }
+    objs::channel_source(ga10x::get(gpu)?, client, handle)
+}
+
 pub(crate) fn private_uvm_retained_channel(
     gpu: u32,
     epoch: u64,
@@ -2598,10 +2614,45 @@ fn channel(
         err_pa as u32,
         (err_pa >> 32) as u32,
     );
+    let gpu = g.gpu_id;
+    let mut identity = |vas| channel_external_identity(node, client, vas, gpu);
     objs::channel_alloc(
-        g, client, parent, object, class, p, userd_pa, err_pa, err_token, err_size, err_vram,
-        err_mem, err_off,
+        g,
+        client,
+        parent,
+        object,
+        class,
+        p,
+        userd_pa,
+        err_pa,
+        err_token,
+        err_size,
+        err_vram,
+        err_mem,
+        err_off,
+        &mut identity,
     )
+}
+
+/// Device-default/internal spaces use zero; external spaces must resolve exactly.
+fn channel_external_identity(node: &Node, client: u32, vas: u32, gpu: u32) -> Result<u64, u32> {
+    if vas == 0 {
+        return Ok(0);
+    }
+    if node
+        .classes
+        .find(client, vas)
+        .is_some_and(|e| e.kind == nv_rs_core::rmapi::gpu::Kind::Device && e.gpu_id == gpu)
+    {
+        return Ok(0);
+    }
+    let space = node.classes.space(client, vas).ok_or(ST_INVALID_ARGUMENT)?;
+    if !space.externally_owned {
+        return Ok(0);
+    }
+    node.classes
+        .external_space_identity(client, vas, gpu)
+        .map_err(|st| st.0)
 }
 
 fn rd64(b: &[u8], o: usize) -> u64 {

@@ -124,6 +124,15 @@ fn reset() {
     }
 }
 fn main() {
+    assert_eq!(PRAMIN, VENDOR[6]);
+    reset();
+    WORLD.with(|w| w.borrow_mut().reads = [u32::MAX].into());
+    assert_eq!(unsafe { (&*ptr::addr_of!(GPU)).mem.fb_flush() }, Ok(()));
+    assert_eq!(events(), [format!("read:{:x}", VENDOR[6])]);
+    reset();
+    WORLD.with(|w| w.borrow_mut().fault = Some((VENDOR[6], 1)));
+    assert_eq!(unsafe { (&*ptr::addr_of!(GPU)).mem.fb_flush() }, Err(EIO));
+
     reset();
     WORLD.with(|w| w.borrow_mut().missing = true);
     assert!(!KernelOs.flush_gpu_cache(2));

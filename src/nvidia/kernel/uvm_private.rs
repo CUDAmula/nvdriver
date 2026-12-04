@@ -24,9 +24,54 @@ struct Device {
     root_retired: bool,
 }
 
+#[derive(Clone, Copy)]
+struct ChannelLeaf {
+    handle: u32,
+    parent: u32,
+    class: u32,
+    firmware_retired: bool,
+}
+impl ChannelLeaf {
+    const EMPTY: Self = Self {
+        handle: 0,
+        parent: 0,
+        class: 0,
+        firmware_retired: true,
+    };
+}
+#[derive(Clone, Copy)]
+struct HeldChannel {
+    token: u64,
+    owner: u64,
+    tree: u64,
+    space: HeldSpace,
+    ready: bool,
+    source_client: u32,
+    source_channel: u32,
+    instance: u64,
+    chid: u32,
+    leaves: [ChannelLeaf; 3],
+}
+#[derive(Clone, Copy)]
+pub(crate) struct ChannelIdentity {
+    pub gpu: u32,
+    pub epoch: u64,
+    pub client: u32,
+    pub subdevice: u32,
+    pub retainer: u32,
+    pub source_client: u32,
+    pub source_channel: u32,
+    pub instance: u64,
+    pub chid: u32,
+    pub space_id: u64,
+    pub live: bool,
+}
+
 pub(crate) struct Session {
     client: u32,
     devices: KernelVec<Option<Device>>,
+    channels: KernelVec<Option<HeldChannel>>,
+    next_channel: u64,
 }
 
 impl Session {
@@ -34,11 +79,16 @@ impl Session {
         Self {
             client: 0,
             devices: KernelVec::new(),
+            channels: KernelVec::new(),
+            next_channel: 1,
         }
     }
 
     fn release_empty_client(&mut self, node: &mut Node) -> NvStatus {
-        if self.client == 0 || self.devices.iter().any(Option::is_some) {
+        if self.client == 0
+            || self.devices.iter().any(Option::is_some)
+            || self.channels.iter().any(Option::is_some)
+        {
             return status::OK;
         }
         let st = node.server.release_private_client(self.client);
@@ -285,6 +335,311 @@ impl Session {
         Ok((h.client, h.handle, identity))
     }
 
+    /// Reserve durable ownership before the first native DUP or firmware RPC.
+    /// A failure may leave a non-ready record; the VA owner retries its cleanup.
+    pub(crate) fn retain_channel(
+        &mut self,
+        node: &mut Node,
+        caller: &Caller,
+        held: &HeldSpace,
+        owner: u64,
+        tree: u64,
+        src_client: u32,
+        src_channel: u32,
+    ) -> Result<u64, NvStatus> {
+        let h = held.native;
+        if owner == 0 || tree == 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let (_, _, identity) = self.resolve(node, held, h.gpu_id, held.epoch, false)?;
+        node.server.may_share(caller, src_client, src_channel)?;
+        let source =
+            gsp_route::private_uvm_channel_source(h.gpu_id, held.epoch, src_client, src_channel)
+                .ok_or(status::INVALID_STATE)?;
+        if source.space_id != identity {
+            return Err(status::INVALID_CHANNEL);
+        }
+        let next = self.next_channel.checked_add(1).ok_or(status::NO_MEMORY)?;
+        let position = if let Some(i) = self.channels.iter().position(Option::is_none) {
+            i
+        } else {
+            self.channels.push(None).ok_or(status::NO_MEMORY)?
+        };
+        let token = self.next_channel;
+        self.next_channel = next; // Never recycle a token, including failed attempts.
+        self.channels.as_mut_slice()[position] = Some(HeldChannel {
+            token,
+            owner,
+            tree,
+            space: *held,
+            ready: false,
+            source_client: src_client,
+            source_channel: src_channel,
+            instance: source.instance,
+            chid: source.chid,
+            leaves: [ChannelLeaf::EMPTY; 3],
+        });
+        let result =
+            self.acquire_channel_leaves(node, caller, position, source.group, source.share);
+        if let Err(st) = result {
+            // Cleanup is checked, and failure leaves the record and exact flags.
+            let _ = self.retire_channel(node, position, false);
+            return Err(st);
+        }
+        self.channels.as_mut_slice()[position]
+            .as_mut()
+            .unwrap()
+            .ready = true;
+        Ok(token)
+    }
+
+    fn acquire_channel_leaves(
+        &mut self,
+        node: &mut Node,
+        caller: &Caller,
+        index: usize,
+        group: u32,
+        share: u32,
+    ) -> Result<(), NvStatus> {
+        let state = self.channels.as_mut_slice()[index].as_mut().unwrap();
+        let h = state.space.native;
+        let mut parent = h.device;
+        for (slot, source, class) in [
+            (0, group, 0xa06c),
+            (1, share, 0x9067),
+            (2, state.source_channel, 0xc574),
+        ] {
+            if source == 0 {
+                continue;
+            }
+            let handle = if class == 0xc574 {
+                node.create_private_channel_retainer(
+                    caller,
+                    h.client,
+                    parent,
+                    state.source_client,
+                    source,
+                    h.gpu_id,
+                )?
+            } else {
+                node.retain_private_channel_object(
+                    caller,
+                    h.client,
+                    parent,
+                    state.source_client,
+                    source,
+                    h.gpu_id,
+                    class,
+                )?
+            };
+            // Native ownership and failure state precede publication.
+            state.leaves[slot] = ChannelLeaf {
+                handle,
+                parent,
+                class,
+                firmware_retired: false,
+            };
+            let st = NvStatus(if class == 0xc574 {
+                gsp_route::private_uvm_alloc_channel_retainer(
+                    h.gpu_id,
+                    state.space.epoch,
+                    h.client,
+                    parent,
+                    handle,
+                    state.source_client,
+                    source,
+                )
+            } else {
+                gsp_route::private_uvm_duplicate_channel_object(
+                    h.gpu_id,
+                    state.space.epoch,
+                    h.client,
+                    parent,
+                    handle,
+                    state.source_client,
+                    source,
+                    class,
+                )
+            });
+            state.leaves[slot].firmware_retired =
+                gsp_route::private_uvm_object_pending(h.gpu_id, h.client, parent, handle, class)
+                    .is_none();
+            if st != status::OK {
+                return Err(st);
+            }
+            if class == 0xa06c {
+                parent = handle;
+            }
+        }
+        // The actual host pin must name the original canonical instance, even
+        // if application numbers are subsequently reused.
+        let retained = gsp_route::private_uvm_retained_channel(
+            h.gpu_id,
+            state.space.epoch,
+            h.client,
+            state.leaves[2].handle,
+        )
+        .ok_or(status::INVALID_STATE)?;
+        if retained.instance != state.instance
+            || retained.chid != state.chid
+            || retained.space_id != node.private_space_identity(&h)?
+        {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(())
+    }
+
+    /// Resolves a ready private record, never a numeric application handle.
+    pub(crate) fn channel_identity(
+        &self,
+        node: &Node,
+        owner: u64,
+        tree: u64,
+        token: u64,
+        retiring: bool,
+    ) -> Result<ChannelIdentity, NvStatus> {
+        let c = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|c| c.token == token && c.owner == owner && c.tree == tree)
+            .ok_or(status::INVALID_OBJECT_HANDLE)?;
+        let h = c.space.native;
+        if !c.ready {
+            return Err(status::INVALID_STATE);
+        }
+        let (_, _, space_id) = self.resolve(node, &c.space, h.gpu_id, c.space.epoch, retiring)?;
+        let leaf = c.leaves[2];
+        if leaf.handle == 0 || leaf.firmware_retired {
+            return Err(status::INVALID_STATE);
+        }
+        let retained =
+            gsp_route::private_uvm_retained_channel(h.gpu_id, c.space.epoch, h.client, leaf.handle)
+                .ok_or(status::INVALID_STATE)?;
+        if retained.instance != c.instance
+            || retained.chid != c.chid
+            || retained.space_id != space_id
+        {
+            return Err(status::INVALID_STATE);
+        }
+        let d = self
+            .devices
+            .iter()
+            .flatten()
+            .find(|d| d.handle == h.device && d.gpu == h.gpu_id && d.epoch == c.space.epoch)
+            .ok_or(status::INVALID_STATE)?;
+        Ok(ChannelIdentity {
+            gpu: h.gpu_id,
+            epoch: c.space.epoch,
+            client: h.client,
+            subdevice: d.subdevice,
+            retainer: leaf.handle,
+            source_client: retained.client,
+            source_channel: retained.channel,
+            instance: c.instance,
+            chid: c.chid,
+            space_id,
+            live: retained.live,
+        })
+    }
+
+    /// Caller must first retire retained descriptors and mapped/bound resources.
+    /// Native frees can fail independently after firmware frees; flags survive.
+    pub(crate) fn release_channel(
+        &mut self,
+        node: &mut Node,
+        owner: u64,
+        tree: u64,
+        token: u64,
+        stopped: bool,
+    ) -> NvStatus {
+        let Some(i) = self.channels.iter().position(|c| {
+            c.is_some_and(|c| c.token == token && c.owner == owner && c.tree == tree)
+        }) else {
+            return status::INVALID_OBJECT_HANDLE;
+        };
+        self.retire_channel(node, i, stopped)
+    }
+
+    fn retire_channel(&mut self, node: &mut Node, index: usize, stopped: bool) -> NvStatus {
+        let c = self.channels.as_mut_slice()[index].as_mut().unwrap();
+        let h = c.space.native;
+        if h.client != self.client
+            || c.space.epoch == 0
+            || (if stopped {
+                !ga10x::stopped_epoch_matches(h.gpu_id, c.space.epoch)
+            } else {
+                ga10x::flush_epoch(h.gpu_id) != Some(c.space.epoch)
+            })
+        {
+            return status::INVALID_STATE;
+        }
+        c.ready = false;
+        // Retainer, context share, then group: exact child-before-parent order.
+        for i in [2, 1, 0] {
+            let leaf = &mut c.leaves[i];
+            if leaf.handle == 0 {
+                continue;
+            }
+            if !leaf.firmware_retired {
+                let st = NvStatus(gsp_route::private_uvm_free_leaf(
+                    &mut node.gpu_nice,
+                    h.gpu_id,
+                    c.space.epoch,
+                    h.client,
+                    leaf.parent,
+                    leaf.handle,
+                    leaf.class,
+                    stopped,
+                ));
+                if st != status::OK {
+                    return st;
+                }
+                leaf.firmware_retired = true;
+            }
+            let st = node.release_private_channel_object_after_retirement(
+                h.client,
+                leaf.parent,
+                leaf.handle,
+                leaf.class,
+            );
+            if st != status::OK {
+                return st;
+            }
+            *leaf = ChannelLeaf::EMPTY;
+        }
+        self.channels.as_mut_slice()[index] = None;
+        status::OK
+    }
+
+    fn retire_space_channels(
+        &mut self,
+        node: &mut Node,
+        held: &HeldSpace,
+        stopped: bool,
+    ) -> NvStatus {
+        let h = held.native;
+        for i in 0..self.channels.len() {
+            let Some(c) = self.channels.as_slice()[i] else {
+                continue;
+            };
+            if c.space.native.client != h.client
+                || c.space.native.handle != h.handle
+                || c.space.epoch != held.epoch
+            {
+                continue;
+            }
+            if c.ready && !stopped {
+                return status::IN_USE;
+            }
+            let st = self.retire_channel(node, i, stopped);
+            if st != status::OK {
+                return st;
+            }
+        }
+        status::OK
+    }
+
     /// Caller has retired directory walks, cache, TLB and backing pins (or has
     /// exact whole-runtime stop evidence). Successful firmware free is durable
     /// before native free, which can fail independently and must remain retryable.
@@ -313,6 +668,10 @@ impl Session {
         }
         if !stopped && node.classes.page_directory(h.client, h.handle).is_some() {
             return status::IN_USE;
+        }
+        let st = self.retire_space_channels(node, state, stopped);
+        if st != status::OK {
+            return st;
         }
         if !state.firmware_retired {
             let st = NvStatus(gsp_route::private_uvm_free_leaf(
@@ -448,12 +807,13 @@ impl Session {
 
     /// Called after all runtime stops, before the RM node itself is destroyed.
     pub(crate) fn finish(&mut self, node: &mut Node) -> NvStatus {
-        if self.devices.iter().any(Option::is_some) {
+        if self.devices.iter().any(Option::is_some) || self.channels.iter().any(Option::is_some) {
             return status::IN_USE;
         }
         let st = self.release_empty_client(node);
         if st == status::OK {
             self.devices.clear_and_free();
+            self.channels.clear_and_free();
         }
         st
     }

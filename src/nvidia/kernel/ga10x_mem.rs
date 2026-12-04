@@ -24,6 +24,7 @@ use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
+    fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
@@ -341,6 +342,19 @@ impl Ga10xMem {
         } else {
             self.cache_operation(UFLUSH_L2_FLUSH_DIRTY)?;
             self.cache_operation(VF_L2_SYSMEM_INVALIDATE)
+        }
+    }
+
+    /// R620 kbusFlushSingle_GV100, BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW.
+    /// This backend writes context/page-table memory through an already selected
+    /// PRAMIN window. Reading that window completes those writes before PROMOTE.
+    /// This reads memory data: all-ones is valid, unlike a lost register read.
+    pub fn fb_flush(&self) -> Result<(), i32> {
+        let mut data = 0u32;
+        if unsafe { nv_rs_pci_read32_irq(self.regs.0, u64::from(PRAMIN), &mut data) } != 0 {
+            Err(EIO)
+        } else {
+            Ok(())
         }
     }
 

@@ -198,6 +198,12 @@ mod objs {
         g.object_aliases.push((c, h, class));
         Ok(())
     }
+    pub struct ChannelSource {
+        pub space_id: u64,
+    }
+    pub fn channel_source(_: &Ga10xGpu, c: u32, h: u32) -> Option<ChannelSource> {
+        (c == 100 && h == 103).then_some(ChannelSource { space_id: 9 })
+    }
     pub struct RetainedChannel {
         pub live: bool,
         pub instance: u64,
@@ -491,7 +497,34 @@ fn object_free_cases() {
     assert!(n.classes.objects.is_empty());
     assert!(gpu(0).calls.is_empty());
 }
+fn private_channel_source_cases() {
+    let _ = node();
+    gpu(0).epoch = 10;
+    object(103, 101, 0xc46f);
+    assert_eq!(
+        private_uvm_channel_source(0, 10, 100, 103)
+            .unwrap()
+            .space_id,
+        9
+    );
+    for (gpu, epoch, client, handle) in [
+        (1, 10, 100, 103),
+        (0, 11, 100, 103),
+        (0, 0, 100, 103),
+        (0, 10, 100, 999),
+        (0, 10, 101, 103),
+    ] {
+        assert!(private_uvm_channel_source(gpu, epoch, client, handle).is_none());
+    }
+    table()
+        .iter_mut()
+        .find(|m| m.used && m.client == 100 && m.object == 103)
+        .unwrap()
+        .pending = true;
+    assert!(private_uvm_channel_source(0, 10, 100, 103).is_none());
+}
 fn main() {
+    private_channel_source_cases();
     group_duplicate_cases();
     private_channel_retainer_cases();
     private_subdevice_cases();

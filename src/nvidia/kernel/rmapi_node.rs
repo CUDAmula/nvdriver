@@ -826,6 +826,52 @@ pub(crate) unsafe fn uvm_retire_private_gpu(gpu: u32, epoch: u64, stopped: bool)
     }
 }
 
+/// Channel record allocation uses the same FD-derived caller as VA duplication.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_retain_private_channel(
+    held: &PrivateUvmSpace,
+    owner: u64,
+    tree: u64,
+    control_fd: i32,
+    client: u32,
+    channel: u32,
+) -> Result<u64, nv_rs_abi::NvStatus> {
+    let node =
+        unsafe { RMAPI_NODE_PTR.as_mut() }.ok_or(nv_rs_core::rmapi::status::INVALID_STATE)?;
+    let caller = unsafe { uvm_rm_caller(control_fd) };
+    unsafe {
+        (&mut *ptr::addr_of_mut!(PRIVATE_UVM))
+            .retain_channel(node, &caller, held, owner, tree, client, channel)
+    }
+}
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_private_channel_identity(
+    owner: u64,
+    tree: u64,
+    token: u64,
+    retiring: bool,
+) -> Result<private_uvm::ChannelIdentity, nv_rs_abi::NvStatus> {
+    let node =
+        unsafe { RMAPI_NODE_PTR.as_ref() }.ok_or(nv_rs_core::rmapi::status::INVALID_STATE)?;
+    unsafe { (&*ptr::addr_of!(PRIVATE_UVM)).channel_identity(node, owner, tree, token, retiring) }
+}
+/// Descriptors/mappings must already be retired, or the exact runtime stopped.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_release_private_channel(
+    owner: u64,
+    tree: u64,
+    token: u64,
+    stopped: bool,
+) -> bool {
+    let Some(node) = (unsafe { RMAPI_NODE_PTR.as_mut() }) else {
+        return false;
+    };
+    unsafe {
+        (&mut *ptr::addr_of_mut!(PRIVATE_UVM)).release_channel(node, owner, tree, token, stopped)
+            == nv_rs_core::rmapi::status::OK
+    }
+}
+
 /// R620 selects cache maintenance at map on Turing, at unmap on Ampere/Ada.
 /// This covers non-coherent x86 sysmem; peer mappings currently force uncached.
 #[cfg(not(nv_rs_edu_guest))]
