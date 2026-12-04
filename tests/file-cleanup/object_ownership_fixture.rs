@@ -2,15 +2,122 @@
 #![allow(dead_code)]
 const EINVAL: i32 = -22;
 const ENOSPC: i32 = -28;
+const ENOMEM: i32 = -12;
+const ST_INVALID_STATE: u32 = 0x40;
+const ST_NO_MEMORY: u32 = 0x51;
+const ST_OUT_OF_RANGE: u32 = 0x5b;
+const KERNEL_CTX_TSG_VA_BASE: u64 = 0xf100000000;
+const KERNEL_CTX_VA_START: u64 = 0xf000000000;
+mod ga10x_gsp {
+    pub fn note(_: usize, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
+    pub fn error(_: usize, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
+}
+mod ga10x_mem {
+    pub struct Params(Vec<u8>);
+    impl Params {
+        pub fn get(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+    pub fn params(n: usize) -> Result<Params, i32> {
+        Ok(Params(vec![0; n]))
+    }
+}
+mod fw {
+    pub fn wr8(b: &mut [u8], o: usize, v: u8) -> Result<(), ()> {
+        *b.get_mut(o).ok_or(())? = v;
+        Ok(())
+    }
+    pub fn wr16(b: &mut [u8], o: usize, v: u16) -> Result<(), ()> {
+        b.get_mut(o..o + 2)
+            .ok_or(())?
+            .copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+    pub fn wr32(b: &mut [u8], o: usize, v: u32) -> Result<(), ()> {
+        b.get_mut(o..o + 4)
+            .ok_or(())?
+            .copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+    pub fn wr64(b: &mut [u8], o: usize, v: u64) -> Result<(), ()> {
+        b.get_mut(o..o + 8)
+            .ok_or(())?
+            .copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+    pub fn rd32(b: &[u8], o: usize) -> Result<u32, ()> {
+        Ok(u32::from_le_bytes(
+            b.get(o..o + 4).ok_or(())?.try_into().unwrap(),
+        ))
+    }
+    pub fn align_up(v: u64, a: u64) -> u64 {
+        (v + a - 1) & !(a - 1)
+    }
+    pub fn media_eng_desc(e: u32) -> Option<u32> {
+        (e == 9).then_some(1)
+    }
+}
+#[derive(Default)]
+struct Info {
+    client: u32,
+    subdevice: u32,
+}
+struct Golden {
+    held: bool,
+}
+fn golden(_: &mut Ga10xGpu) -> Result<(), i32> {
+    panic!("golden capture outside this fixture")
+}
 include!("object_ownership_production.inc");
 #[derive(Default)]
 struct Memory {
+    info: Info,
+    next: u64,
+    map_calls: usize,
+    map_fail_at: Option<usize>,
+    invalidate_fail_at: Option<usize>,
+    fb_fail: bool,
+
     freed: Vec<(u64, u64)>,
     unmapped: Vec<(u64, u64)>,
     flushed: Vec<u64>,
     fail: bool,
 }
 impl Memory {
+    fn alloc(&mut self, n: u64, _: u64) -> Option<u64> {
+        let p = 0x1000000 + self.next;
+        self.next += n;
+        Some(p)
+    }
+    fn map4k_flags(
+        &mut self,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: bool,
+        _: u32,
+        _: bool,
+        _: bool,
+    ) -> Result<(), i32> {
+        self.map_calls += 1;
+        if self.map_fail_at == Some(self.map_calls) {
+            Err(-12)
+        } else {
+            Ok(())
+        }
+    }
+    fn map4k(&mut self, r: u64, v: u64, p: u64, sys: bool) -> Result<(), i32> {
+        self.map4k_flags(r, v, p, sys, 0, true, false)
+    }
+    fn fb_flush(&mut self) -> Result<(), i32> {
+        if self.fb_fail {
+            Err(-110)
+        } else {
+            Ok(())
+        }
+    }
+
     fn free(&mut self, p: u64, n: u64) {
         if p != 0 {
             assert!(!self.freed.iter().any(|x| x.0 == p), "double free {p:x}");
@@ -22,7 +129,7 @@ impl Memory {
     }
     fn tlb_invalidate(&mut self, r: u64) -> Result<(), i32> {
         self.flushed.push(r);
-        if self.fail {
+        if self.fail || self.invalidate_fail_at == Some(self.flushed.len()) {
             Err(-110)
         } else {
             Ok(())
@@ -34,10 +141,42 @@ struct Ga10xGpu {
     mem: Memory,
     sys: Memory,
     roots: Vec<u64>,
+    pci: usize,
+    golden_done: bool,
+    golden_held: Golden,
+    gr_global_pa: [u64; 12],
+    gr_global_size: [u64; 12],
+    gr_global_init: bool,
+    rpc: Option<Result<u32, (i32, bool)>>,
+    promotions: usize,
+    allocations: usize,
 }
 fn free_space(g: &mut Ga10xGpu, r: u64) {
     assert!(!g.roots.contains(&r), "double root free");
     g.roots.push(r);
+}
+impl Ga10xGpu {
+    fn ctx_sizes(&self) -> [u64; 3] {
+        [8192; 3]
+    }
+    fn rm_control_staged(
+        &mut self,
+        _: u32,
+        _: u32,
+        cmd: u32,
+        _: &mut [u8],
+    ) -> Result<u32, (i32, bool)> {
+        assert_eq!(cmd, 0x2080012b);
+        self.promotions += 1;
+        self.rpc.unwrap_or(Ok(0))
+    }
+    fn rm_control(&mut self, _: u32, _: u32, _: u32, _: &mut [u8]) -> Result<u32, i32> {
+        panic!("context size was preloaded")
+    }
+    fn rm_alloc(&mut self, _: u32, _: u32, _: u32, _: u32, _: &mut [u8]) -> Result<u32, i32> {
+        self.allocations += 1;
+        Ok(0)
+    }
 }
 fn gpu() -> Ga10xGpu {
     Ga10xGpu {
@@ -45,6 +184,15 @@ fn gpu() -> Ga10xGpu {
         mem: Memory::default(),
         sys: Memory::default(),
         roots: vec![],
+        pci: 0,
+        golden_done: true,
+        golden_held: Golden { held: false },
+        gr_global_pa: [0; 12],
+        gr_global_size: [0; 12],
+        gr_global_init: false,
+        rpc: None,
+        promotions: 0,
+        allocations: 0,
     }
 }
 fn populated() -> Ga10xGpu {
@@ -127,7 +275,132 @@ fn all_orders(prefix: &mut Vec<u32>, left: &mut Vec<u32>, count: &mut usize) {
         left.insert(i, a);
     }
 }
+fn publication_gpu(media: bool) -> Ga10xGpu {
+    let mut g = gpu();
+    let ch = &mut g.objs.chan[0];
+    ch.live = true;
+    ch.client = 100;
+    ch.handle = 101;
+    ch.vas = 102;
+    ch.chid = 8;
+    ch.inst = 0x30000;
+    ch.engine = if media { 9 } else { 1 };
+    ch.tsg_slot = 1;
+    ch.tsg = 105;
+    let t = &mut g.objs.tsg[0];
+    t.live = true;
+    t.client = 100;
+    t.handle = 105;
+    g.objs.chid_set(8, true);
+    g.objs.vas[0] = Vas {
+        client: 100,
+        handle: 102,
+        gsp_handle: 102,
+        root: 0x4000,
+    };
+    g.objs.flcn_loaded = true;
+    g.objs.flcn_count = 1;
+    g.objs.flcn_desc[0] = 1;
+    g.objs.flcn_ctx_size[0] = 8192;
+    g
+}
+fn publish(g: &mut Ga10xGpu, media: bool) -> Result<u32, i32> {
+    if media {
+        media_object_alloc(g, 100, 103, 101, 104, 0xc6b0, &mut [])
+    } else {
+        gr_object_alloc(g, 100, 103, 101, 104, 0xc6c0, &mut [])
+    }
+}
+fn promotion(g: &Ga10xGpu, media: bool) -> PromotionState {
+    if media {
+        g.objs.chan[0].flcn_promotion
+    } else {
+        g.objs.tsg[g.objs.chan_tsg(0).unwrap()].ctx_promotion
+    }
+}
+fn publication_cases() {
+    for media in [false, true] {
+        // First/partial PTE failure: checked rollback frees only after successful invalidate.
+        for fail_at in [1, 2] {
+            for fail_retirement in [false, true] {
+                let mut g = publication_gpu(media);
+                g.mem.map_fail_at = Some(fail_at);
+                g.mem.fail = fail_retirement;
+                assert_eq!(publish(&mut g, media), Err(-12));
+                assert_eq!(g.promotions, 0);
+                assert_eq!(g.allocations, 0);
+                assert_eq!(
+                    promotion(&g, media),
+                    if fail_retirement {
+                        PromotionState::Held
+                    } else {
+                        PromotionState::Empty
+                    }
+                );
+                assert_eq!(g.mem.freed.is_empty(), fail_retirement);
+                if fail_retirement {
+                    let allocated = g.mem.next;
+                    assert_eq!(publish(&mut g, media), Ok(ST_INVALID_STATE));
+                    assert_eq!(g.mem.next, allocated);
+                }
+                g.mem.fail = false;
+                client_free(&mut g, 100);
+                assert_eq!(g.roots, [0x4000]);
+                assert_eq!(g.objs.chan[0].handle, 0);
+            }
+        }
+        // Successful PTE stores followed by failed invalidate must not promote.
+        let mut g = publication_gpu(media);
+        g.mem.fail = true;
+        assert_eq!(publish(&mut g, media), Err(-110));
+        assert_eq!(g.promotions, 0);
+        assert_eq!(promotion(&g, media), PromotionState::Held);
+        assert!(g.mem.freed.is_empty());
+        g.mem.fail = false;
+        client_free(&mut g, 100);
+        assert_eq!(g.roots, [0x4000]);
+        // Failed unpublished RPC followed by failed rollback also remains Held.
+        let mut g = publication_gpu(media);
+        g.rpc = Some(Err((-12, false)));
+        g.mem.invalidate_fail_at = Some(2);
+        assert_eq!(publish(&mut g, media), Err(-12));
+        assert_eq!(g.promotions, 1);
+        assert_eq!(promotion(&g, media), PromotionState::Held);
+        assert!(g.mem.freed.is_empty());
+        g.mem.invalidate_fail_at = None;
+        client_free(&mut g, 100);
+        assert_eq!(g.roots, [0x4000]);
+        for reply in [Ok(0), Ok(0x1f), Ok(0x65), Err((-5, true))] {
+            let mut g = publication_gpu(media);
+            g.rpc = Some(reply);
+            assert_eq!(publish(&mut g, media), reply.map_err(|(e, _)| e));
+            assert_eq!(
+                promotion(&g, media),
+                if reply == Ok(0) {
+                    PromotionState::Ready
+                } else {
+                    PromotionState::Held
+                }
+            );
+            assert!(g.mem.freed.is_empty());
+            assert_eq!(g.allocations, usize::from(reply == Ok(0)));
+            client_free(&mut g, 100);
+            assert_eq!(g.roots, [0x4000]);
+        }
+    }
+    let mut g = publication_gpu(false);
+    g.mem.fb_fail = true;
+    assert_eq!(publish(&mut g, false), Err(-110));
+    assert_eq!(g.promotions, 0);
+    assert_eq!(promotion(&g, false), PromotionState::Held);
+    assert!(g.mem.freed.is_empty());
+    g.mem.fb_fail = false;
+    client_free(&mut g, 100);
+    assert_eq!(g.roots, [0x4000]);
+    println!("Actual GR/Falcon allocation: partial maps, rollback/invalidate/fb-flush failures, blocked replacement, staged promotion outcomes and checked final cleanup passed");
+}
 fn main() {
+    publication_cases();
     channel_retainer_cases();
     let mut count = 0;
     all_orders(&mut vec![], &mut vec![0, 1, 2, 3, 4, 5], &mut count);

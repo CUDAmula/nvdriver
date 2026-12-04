@@ -717,6 +717,35 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
     release_unreferenced_root(g, root);
 }
 
+/// Release only context backing; a failed invalidate keeps its allocation and
+/// root owned and marks the channel ineligible for another promotion attempt.
+fn release_flcn_context(g: &mut Ga10xGpu, i: usize) -> bool {
+    let c = g.objs.chan[i];
+    if c.flcn_ctx_pa == 0 {
+        return true;
+    }
+    g.objs.chan[i].flcn_promotion = PromotionState::Held;
+    if c.flcn_ctx_va != 0 && c.flcn_map_root != 0 {
+        let mut off = 0u64;
+        while off < c.flcn_ctx_size {
+            g.mem.unmap4k(c.flcn_map_root, c.flcn_ctx_va + off);
+            off += 0x1000;
+        }
+        if g.mem.tlb_invalidate(c.flcn_map_root).is_err() {
+            return false;
+        }
+    }
+    g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
+    let ch = &mut g.objs.chan[i];
+    ch.flcn_ctx_pa = 0;
+    ch.flcn_ctx_va = 0;
+    ch.flcn_map_root = 0;
+    ch.flcn_ctx_size = 0;
+    ch.flcn_promotion = PromotionState::Empty;
+    release_unreferenced_root(g, c.flcn_map_root);
+    true
+}
+
 // ---- channel groups, context shares, channels ----
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
@@ -728,20 +757,10 @@ fn chan_collect(g: &mut Ga10xGpu, i: usize) {
     if g.objs.chan[i].handle == 0 || g.objs.chan[i].live || g.objs.aliased(0xc574, i) {
         return;
     }
-    let c = g.objs.chan[i];
-    if c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 {
-        if c.flcn_ctx_va != 0 && c.flcn_map_root != 0 {
-            let mut off = 0u64;
-            while off < c.flcn_ctx_size {
-                g.mem.unmap4k(c.flcn_map_root, c.flcn_ctx_va + off);
-                off += 0x1000;
-            }
-            if g.mem.tlb_invalidate(c.flcn_map_root).is_err() {
-                return; // Retire the entire slot and dependencies until verified DMA stop/retry.
-            }
-        }
-        g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
+    if !release_flcn_context(g, i) {
+        return;
     }
+    let c = g.objs.chan[i];
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
@@ -841,6 +860,7 @@ fn tsg_collect(g: &mut Ga10xGpu, i: usize) {
 /// Called only for an unpublished promotion or after confirmed parent cleanup.
 /// Held (uncertain) and Ready backing have the same lifetime requirement.
 fn release_gr_context(g: &mut Ga10xGpu, i: usize) -> bool {
+    g.objs.tsg[i].ctx_promotion = PromotionState::Held;
     let ctx = g.objs.tsg[i].ctx;
     let ctx_size = g.objs.tsg[i].ctx_size;
     let ctx_map_root = g.objs.tsg[i].ctx_map_root;
@@ -1715,6 +1735,11 @@ pub(crate) fn gr_object_alloc(
         fw::wr32(p, 0x00, 1).map_err(e)?; // engineType GR0
         fw::wr32(p, 0x0c, client).map_err(e)?; // hChanClient
         fw::wr32(p, 0x10, parent).map_err(e)?; // hObject: the channel
+
+        // Durable ownership precedes the first PTE and firmware publication.
+        g.objs.tsg[t].ctx = pa;
+        g.objs.tsg[t].ctx_size = ctx;
+        g.objs.tsg[t].ctx_promotion = PromotionState::Held;
         let mut n = 0usize;
         let mut mapped_root = 0u64;
         let mut mapped_va = [0u64; 3];
@@ -1728,6 +1753,7 @@ pub(crate) fn gr_object_alloc(
             const STRIDE: u64 = 0x0200_0000;
             const TSG_STRIDE: u64 = 0x0600_0000;
             mapped_root = root;
+            g.objs.tsg[t].ctx_map_root = root;
             for (slot_idx, &id) in IDS.iter().enumerate() {
                 let (buf_pa, buf_sz, sys, init_buf) = match id {
                     0 => (pa[0], ctx[0], false, true),
@@ -1772,22 +1798,17 @@ pub(crate) fn gr_object_alloc(
                     // GR context buffers privileged (`NV_MMU_VER2_PTE_PRIVILEGE_TRUE`), and mark
                     // `PRIV_ACCESS_MAP` (7) / `UNRESTRICTED_PRIV_ACCESS_MAP` (9) read-only as well.
                     let read_only = matches!(id, 7 | 9);
-                    if let Err(err) = map_ctx_buf(g, root, va, buf_pa, buf_sz, sys, true, read_only)
-                    {
-                        if id < 3 {
-                            // Unmap any partial pages of the failing buffer + previously mapped per-TSG buffers.
-                            mapped_va[id as usize] = va;
-                            mapped_len[id as usize] = buf_sz;
-                        }
-                        unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
-                        for k in 0..3 {
-                            g.mem.free(pa[k], ctx[k]);
-                        }
-                        return Err(err);
-                    }
                     if id < 3 {
+                        // Include the complete attempted range before any PTE write.
                         mapped_va[id as usize] = va;
                         mapped_len[id as usize] = buf_sz;
+                        g.objs.tsg[t].ctx_map_va = mapped_va;
+                        g.objs.tsg[t].ctx_map_len = mapped_len;
+                    }
+                    if let Err(err) = map_ctx_buf(g, root, va, buf_pa, buf_sz, sys, true, read_only)
+                    {
+                        let _ = release_gr_context(g, t);
+                        return Err(err);
                     }
                 }
                 let o = 0x30 + 0x20 * n;
@@ -1802,7 +1823,10 @@ pub(crate) fn gr_object_alloc(
                 fw::wr8(p, o + 0x1f, u8::from(!mapped)).map_err(e)?; // bNonmapped
                 n += 1;
             }
-            let _ = g.mem.tlb_invalidate(0);
+            // Do not publish backing before writes and translations complete.
+            // A failed completion leaves the durable record Held.
+            g.mem.fb_flush()?;
+            g.mem.tlb_invalidate(root)?;
         } else {
             // Externally owned UVM VA space (CUDA): initialize per-TSG buffers as bNonmapped.
             for k in 0..3 {
@@ -1962,20 +1986,23 @@ pub(crate) fn media_object_alloc(
         fw::wr64(p, 0x20, u64::from(ctx_size)).map_err(e)?;
         if vas_root != 0 {
             va = FLCN_CTX_VA_BASE + (u64::from(chid) * FLCN_CTX_VA_STRIDE);
+        }
+        let ch = &mut g.objs.chan[c];
+        ch.flcn_ctx_pa = pa;
+        ch.flcn_ctx_va = va;
+        ch.flcn_map_root = vas_root;
+        ch.flcn_ctx_size = sz;
+        ch.flcn_promotion = PromotionState::Held;
+        if vas_root != 0 {
             let mut off = 0u64;
             while off < sz {
                 if let Err(err) = g.mem.map4k(vas_root, va + off, pa + off, false) {
-                    let mut u = 0u64;
-                    while u < off {
-                        g.mem.unmap4k(vas_root, va + u);
-                        u += 0x1000;
-                    }
-                    g.mem.free(pa, sz);
+                    let _ = release_flcn_context(g, c);
                     return Err(err);
                 }
                 off += 0x1000;
             }
-            let _ = g.mem.tlb_invalidate(vas_root);
+            g.mem.tlb_invalidate(vas_root)?;
             fw::wr64(p, 0x18, va).map_err(e)?;
             fw::wr32(p, 0x28, 0).map_err(e)?;
         } else {
@@ -1987,31 +2014,11 @@ pub(crate) fn media_object_alloc(
             fw::wr8(p, 0x4e, 1).map_err(e)?;
             fw::wr8(p, 0x4f, 1).map_err(e)?;
         }
-        // Retain the buffer on the parent before exposing it to firmware.
-        let ch = &mut g.objs.chan[c];
-        ch.flcn_ctx_pa = pa;
-        ch.flcn_ctx_va = va;
-        ch.flcn_map_root = vas_root;
-        ch.flcn_ctx_size = sz;
-        ch.flcn_promotion = PromotionState::Held;
         let st = g.rm_control_staged(client, subdevice, 0x2080_012b, p);
         g.objs.chan[c].flcn_promotion = PromotionState::after(st);
         if st != Ok(0) {
             if g.objs.chan[c].flcn_promotion == PromotionState::Empty {
-                if vas_root != 0 {
-                    let mut off = 0u64;
-                    while off < sz {
-                        g.mem.unmap4k(vas_root, va + off);
-                        off += 0x1000;
-                    }
-                    let _ = g.mem.tlb_invalidate(vas_root);
-                }
-                g.mem.free(pa, sz);
-                let ch = &mut g.objs.chan[c];
-                ch.flcn_ctx_pa = 0;
-                ch.flcn_ctx_va = 0;
-                ch.flcn_map_root = 0;
-                ch.flcn_ctx_size = 0;
+                let _ = release_flcn_context(g, c);
             }
             return st.map_err(|(e, _)| e);
         }
