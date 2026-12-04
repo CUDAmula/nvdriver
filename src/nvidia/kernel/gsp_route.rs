@@ -1773,6 +1773,14 @@ pub(crate) fn private_uvm_duplicate(
     duplicate_mirror(src, client, device, object, 1, 0)
 }
 
+/// Creation-time observation under the RM lock, used by the private session to
+/// distinguish a never-published root from retained ready/pending ownership.
+pub(crate) fn private_uvm_root_pending(gpu: u32, client: u32) -> Option<bool> {
+    find_root(gpu, client)
+        .filter(|m| m.owner == 0)
+        .map(|m| m.pending)
+}
+
 /// Query only this private object. A pending sibling closes new admission but
 /// must not erase the cleanup record for an already retained alias.
 pub(crate) fn private_uvm_object_pending(

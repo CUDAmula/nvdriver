@@ -103,6 +103,9 @@ struct SysmemPageTree {
     token: u64,
     /// Native RM identity shared across duplicate VA-space handles.
     rm_space_id: u64,
+    private_space: Option<rmapi_node::PrivateUvmSpace>,
+    /// Directory/cache/TLB/pins are retired; only alias cleanup may remain.
+    directory_retired: bool,
     owner: usize,
     gpu_id: u32,
     epoch: u64,
@@ -124,6 +127,8 @@ impl SysmemPageTree {
             hold: TreeHold::Normal,
             token: 0,
             rm_space_id: 0,
+            private_space: None,
+            directory_retired: false,
             owner: 0,
             gpu_id: 0,
             epoch: 0,
@@ -253,6 +258,8 @@ impl SysmemPageTree {
             self.dev = ptr::null_mut();
         }
         self.token = 0;
+        self.rm_space_id = 0;
+        self.directory_retired = false;
         self.gpu_id = 0;
         self.root_phys = 0;
         self.active = false;
@@ -261,7 +268,27 @@ impl SysmemPageTree {
     }
 
     fn can_map(&self) -> bool {
-        unsafe { rmapi_node::uvm_gpu_epoch(self.gpu_id) == Ok(self.epoch) }
+        !self.directory_retired
+            && unsafe { rmapi_node::uvm_gpu_epoch(self.gpu_id) == Ok(self.epoch) }
+    }
+
+    fn rm_handle(&self, retiring: bool) -> Result<(u32, u32), NvStatus> {
+        if self.epoch != 0 {
+            let held = self.private_space.as_ref().ok_or(status::INVALID_STATE)?;
+            let (client, handle, identity) = unsafe {
+                rmapi_node::uvm_private_space_handle(held, self.gpu_id, self.epoch, retiring)
+            }?;
+            if identity != self.rm_space_id {
+                return Err(status::INVALID_STATE);
+            }
+            return Ok((client, handle));
+        }
+        let (client, handle) = ((self.token >> 32) as u32, self.token as u32);
+        let (identity, _) = unsafe { rmapi_node::uvm_external_space(self.gpu_id, client, handle) }?;
+        if identity != self.rm_space_id {
+            return Err(status::INVALID_STATE);
+        }
+        Ok((client, handle))
     }
 
     fn source_epoch_matches(&self) -> bool {
@@ -1360,8 +1387,32 @@ impl Backend for KernelUvmBackend {
         if bound {
             return Ok(Err(status::INVALID_DEVICE));
         }
-        if let Err(st) = alloc_tree(token, gpu_id, rm_space_id) {
-            return Ok(Err(st));
+        let tree = match alloc_tree(token, gpu_id, rm_space_id) {
+            Ok(tree) => tree,
+            Err(st) => return Ok(Err(st)),
+        };
+        if epoch != 0 {
+            let st = unsafe {
+                rmapi_node::uvm_retain_private_space(
+                    rm.control_fd,
+                    rm.client,
+                    rm.object,
+                    gpu_id,
+                    epoch,
+                    &mut tree.private_space,
+                )
+            };
+            if st != status::OK {
+                if tree.private_space.is_some() {
+                    // Keep the original owner until file release disowns it.
+                    // Otherwise semaphore/registration cleanup would miss it.
+                    tree.hold = TreeHold::Kept;
+                    tree.token = 0;
+                } else {
+                    tree.destroy();
+                }
+                return Ok(Err(st));
+            }
         }
         Ok(Ok(token))
     }
@@ -1373,13 +1424,10 @@ impl Backend for KernelUvmBackend {
         if tree.root_phys == 0 || !tree.can_map() {
             return Ok(status::INVALID_STATE);
         }
-        let client = (gpu_va_space >> 32) as u32;
-        let handle = gpu_va_space as u32;
-        if !unsafe { rmapi_node::uvm_external_space(tree.gpu_id, client, handle) }
-            .is_ok_and(|(identity, _)| identity == tree.rm_space_id)
-        {
-            return Ok(status::INVALID_STATE);
-        }
+        let (client, handle) = match tree.rm_handle(false) {
+            Ok(pair) => pair,
+            Err(st) => return Ok(st),
+        };
         Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) })
     }
 
@@ -1390,31 +1438,30 @@ impl Backend for KernelUvmBackend {
         if !tree.source_epoch_matches() {
             return Err(Unavailable("page tree belongs to a different GPU runtime"));
         }
-        let client = (gpu_va_space >> 32) as u32;
-        let handle = gpu_va_space as u32;
-        if !unsafe { rmapi_node::uvm_external_space(tree.gpu_id, client, handle) }
-            .is_ok_and(|(identity, _)| identity == tree.rm_space_id)
-        {
-            return Err(Unavailable(
-                "page tree no longer names its original RM address space",
-            ));
-        }
-        if !tree.retire_external_cache() {
-            return Err(Unavailable("page-tree cache retirement failed"));
-        }
-        let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
-        // When UNSET fails on any build (not only GA10x), GPU channels or deferred
-        // `vma_closed` drains may still rely on this tree to flush pending translations
-        // before freeing host backing pages — keep the tree (leak, never UAF/reuse).
-        if st != status::OK {
-            return Err(Unavailable("page-directory unset was not confirmed"));
+        if !tree.directory_retired {
+            let (client, handle) = tree
+                .rm_handle(true)
+                .map_err(|_| Unavailable("retained RM address space is unavailable"))?;
+            if !tree.retire_external_cache() {
+                return Err(Unavailable("page-tree cache retirement failed"));
+            }
+            let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
+            if st != status::OK {
+                return Err(Unavailable("page-directory unset was not confirmed"));
+            }
+            if let Some(tree) = find_tree_mut(gpu_va_space) {
+                if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                    return Err(Unavailable("page-tree retirement invalidate failed"));
+                }
+                if !tree.release_external_backing() {
+                    return Err(Unavailable("page-tree allocation release failed"));
+                }
+                tree.directory_retired = true;
+            }
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
-                return Err(Unavailable("page-tree retirement invalidate failed"));
-            }
-            if !tree.release_external_backing() {
-                return Err(Unavailable("page-tree allocation release failed"));
+            if !unsafe { rmapi_node::uvm_release_private_space(&mut tree.private_space, false) } {
+                return Err(Unavailable("private RM alias retirement failed"));
             }
             tree.destroy();
         }
@@ -2585,7 +2632,11 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_locked(
         }
         if tree.gpu_id == gpu_id && tree.epoch == epoch {
             if stopped {
-                if tree.release_external_backing() {
+                if tree.release_external_backing()
+                    && unsafe {
+                        rmapi_node::uvm_release_private_space(&mut tree.private_space, true)
+                    }
+                {
                     tree.destroy();
                 } else {
                     result = -16;
@@ -2604,6 +2655,10 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_locked(
                 result = -16;
             }
         }
+    }
+    if stopped && result == 0 && !unsafe { rmapi_node::uvm_retire_private_gpu(gpu_id, epoch, true) }
+    {
+        result = -16;
     }
     if stopped && result == 0 {
         let registrations = unsafe { &mut *ptr::addr_of_mut!(GPU_REGISTRATIONS) };
@@ -2642,7 +2697,10 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         for tree in trees.iter_mut() {
             if tree.active {
-                if !tree.retire_external_cache() || !tree.release_external_backing() {
+                if !tree.retire_external_cache()
+                    || !tree.release_external_backing()
+                    || !rmapi_node::uvm_release_private_space(&mut tree.private_space, false)
+                {
                     return;
                 }
                 tree.destroy();

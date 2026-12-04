@@ -36,6 +36,14 @@ const CLOSE_MEMORY_PENDING: i32 = -11; // -EAGAIN
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
 
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "uvm_private.rs"]
+mod private_uvm;
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) use private_uvm::HeldSpace as PrivateUvmSpace;
+#[cfg(not(nv_rs_edu_guest))]
+static mut PRIVATE_UVM: private_uvm::Session = private_uvm::Session::new();
+
 /// Leaf mutex guard for kernel-side reads and writes of `GLOBAL_VERSION_STORE`.
 pub(crate) struct VersionLockGuard;
 
@@ -661,6 +669,9 @@ pub(crate) unsafe fn uvm_release_native_gpu(minor: u8, gpu_id: u32, epoch: u64) 
     {
         return false;
     }
+    if !unsafe { uvm_retire_private_gpu(gpu_id, epoch, false) } {
+        return false;
+    }
     unsafe { nv_rs_rmapi_gpu_release(node, u32::from(minor)) >= 0 }
 }
 
@@ -672,13 +683,15 @@ pub(crate) unsafe fn uvm_release_native_gpu_after_stop(minor: u8, gpu_id: u32, e
     if !crate::ga10x::stopped_epoch_matches(gpu_id, epoch) {
         return false;
     }
-    let Some(node) = (unsafe { RMAPI_NODE_PTR.as_mut() }) else {
-        return false;
-    };
-    if node.gpus.gpu_id_of_minor(u32::from(minor)) != Some(gpu_id) {
+    let node = unsafe { RMAPI_NODE_PTR };
+    if node.is_null() || unsafe { (&*node).gpus.gpu_id_of_minor(u32::from(minor)) } != Some(gpu_id)
+    {
         return false;
     }
-    let _ = node.gpus.release(u32::from(minor));
+    if !unsafe { uvm_retire_private_gpu(gpu_id, epoch, true) } {
+        return false;
+    }
+    let _ = unsafe { (&mut *node).gpus.release(u32::from(minor)) };
     true
 }
 
@@ -710,29 +723,12 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
     client: u32,
     handle: u32,
 ) -> nv_rs_abi::NvStatus {
-    unsafe extern "C" {
-        fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
-        fn nv_rs_os_tgid() -> u32;
-        fn nv_rs_os_capable_admin() -> bool;
-    }
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
             return nv_rs_core::rmapi::status::INVALID_STATE;
         }
-        // 0: not a control-node descriptor of this process. Kernel-internal clients are
-        // created with owner 0, so that must not compare equal to anything.
-        let owner = match nv_rs_rmapi_os_ctl_fd_owner(control_fd) {
-            0 => u64::MAX,
-            owner => owner,
-        };
-        let caller = Caller {
-            owner,
-            pid: nv_rs_os_tgid(),
-            admin: nv_rs_os_capable_admin(),
-            gpu_access: 0,
-            pinned: false,
-        };
+        let caller = uvm_rm_caller(control_fd);
         match (&*ptr).server.may_share(&caller, client, handle) {
             Ok(()) if crate::gsp_route::client_pending(client) => {
                 nv_rs_core::rmapi::status::INVALID_STATE
@@ -740,6 +736,93 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
             Ok(()) => nv_rs_core::rmapi::status::OK,
             Err(st) => st,
         }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn uvm_rm_caller(control_fd: i32) -> Caller {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+        fn nv_rs_os_tgid() -> u32;
+        fn nv_rs_os_capable_admin() -> bool;
+    }
+    unsafe {
+        // 0: not a control-node descriptor of this process. Kernel-internal clients are
+        // created with owner 0, so that must not compare equal to anything.
+        let owner = match nv_rs_rmapi_os_ctl_fd_owner(control_fd) {
+            0 => u64::MAX,
+            owner => owner,
+        };
+        Caller {
+            owner,
+            pid: nv_rs_os_tgid(),
+            admin: nv_rs_os_capable_admin(),
+            gpu_access: 0,
+            pinned: false,
+        }
+    }
+}
+
+/// The UVM tree has already reserved its failure storage and native GPU hold.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_retain_private_space(
+    control_fd: i32,
+    client: u32,
+    object: u32,
+    gpu: u32,
+    epoch: u64,
+    held: &mut Option<PrivateUvmSpace>,
+) -> nv_rs_abi::NvStatus {
+    let Some(node) = (unsafe { RMAPI_NODE_PTR.as_mut() }) else {
+        return nv_rs_core::rmapi::status::INVALID_STATE;
+    };
+    let caller = unsafe { uvm_rm_caller(control_fd) };
+    unsafe {
+        (&mut *ptr::addr_of_mut!(PRIVATE_UVM))
+            .retain(node, &caller, client, object, gpu, epoch, held)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_private_space_handle(
+    held: &PrivateUvmSpace,
+    gpu: u32,
+    epoch: u64,
+    retiring: bool,
+) -> Result<(u32, u32, u64), nv_rs_abi::NvStatus> {
+    let node =
+        unsafe { RMAPI_NODE_PTR.as_ref() }.ok_or(nv_rs_core::rmapi::status::INVALID_STATE)?;
+    unsafe { (&*ptr::addr_of!(PRIVATE_UVM)).resolve(node, held, gpu, epoch, retiring) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_release_private_space(
+    held: &mut Option<PrivateUvmSpace>,
+    stopped: bool,
+) -> bool {
+    if held.is_none() {
+        return true;
+    }
+    let Some(node) = (unsafe { RMAPI_NODE_PTR.as_mut() }) else {
+        return false;
+    };
+    unsafe {
+        (&mut *ptr::addr_of_mut!(PRIVATE_UVM)).release(node, held, stopped)
+            == nv_rs_core::rmapi::status::OK
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_retire_private_gpu(gpu: u32, epoch: u64, stopped: bool) -> bool {
+    if epoch == 0 {
+        return true;
+    }
+    let Some(node) = (unsafe { RMAPI_NODE_PTR.as_mut() }) else {
+        return false;
+    };
+    unsafe {
+        (&mut *ptr::addr_of_mut!(PRIVATE_UVM)).retire_gpu(node, gpu, epoch, stopped)
+            == nv_rs_core::rmapi::status::OK
     }
 }
 
@@ -3884,6 +3967,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 }
                 crate::gsp_bringup::teardown_all_gsp_sessions();
                 (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_and_free();
+                if (&mut *ptr::addr_of_mut!(PRIVATE_UVM)).finish(&mut *node)
+                    != nv_rs_core::rmapi::status::OK
+                {
+                    return crate::ga10x_gsp::EBUSY;
+                }
                 RMAPI_NODE_PTR = ptr::null_mut();
             }
             ptr::drop_in_place(node);

@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Execute the actual UVM private session against real native RM and scripted firmware."""
+import argparse,hashlib,json,os,subprocess,tempfile
+from pathlib import Path
+from verify_tlb_retirement import extract
+
+def main():
+ ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--output',type=Path,required=True);ap.add_argument('--rustc',default=os.environ.get('RUSTC','rustc'));a=ap.parse_args();r=Path(__file__).resolve().parent.parent
+ out=subprocess.check_output(['cargo','build','-p','nv-rs-core','--lib','--message-format=json'],cwd=r,text=True);libs={}
+ for line in out.splitlines():
+  v=json.loads(line)
+  if v.get('reason')=='compiler-artifact':
+   for f in v.get('filenames',[]):
+    if f.endswith('.rlib'):libs[v['target']['name']]=Path(f)
+ sources=[Path(__file__).resolve(),r/'tests/file-cleanup/private_session_fixture.rs',r/'src/nvidia/kernel/uvm_private.rs',r/'src/nvidia/kernel/kernel_vec.rs',r/'src/nvidia/src/rmapi/gpu_tests.rs',r/'src/nvidia/kernel/rmapi_node.rs',r/'src/nvidia/src/rmapi/node.rs',r/'src/nvidia/src/rmapi/server.rs']
+ helpers=sources[4].read_text();rm=sources[5].read_text()
+ with tempfile.TemporaryDirectory(prefix='private-session-') as td:
+  td=Path(td)
+  for source in sources[1:4]:(td/source.name).write_bytes(source.read_bytes())
+  (td/'native_helpers.inc').write_text('\n'.join(extract(helpers,n) for n in ['word','caller','escape_call','v100','root','alloc','device_block']))
+  (td/'caller.inc').write_text('\n'.join(extract(rm,n) for n in ['uvm_rm_caller','uvm_retain_private_space','uvm_private_space_handle','uvm_release_private_space','uvm_retire_private_gpu']))
+  cmd=[a.rustc,'--edition=2024','-D','warnings',str(td/'private_session_fixture.rs'),'-o',str(td/'fixture')]
+  for n in ['nv_rs_core','nv_rs_abi']:cmd+=['--extern',n+'='+str(libs[n])]
+  for p in sorted({str(p.parent) for p in libs.values()}):cmd+=['-L','dependency='+p]
+  subprocess.run(cmd,check=True);output=subprocess.check_output([str(td/'fixture')],text=True)
+ a.output.write_text(json.dumps(dict(passed=True,output=output.strip(),scope='Complete production Session/HeldSpace/Device and KernelVec, actual native ControlNode/Server/classes/private APIs, actual RM caller construction. Firmware/epoch/allocator failure boundaries scripted. No physical DMA, channel quiescence or staged directory protocol proof.',sources=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest(),bytes=p.stat().st_size) for p in sources]),indent=2)+'\n');print(output,end='')
+if __name__=='__main__':main()

@@ -43,6 +43,11 @@ struct World {
     epoch_delta: u64,
     retiring: Option<u32>,
     spaces: HashMap<(u32, u32), (u32, u64, bool)>,
+    next_private: u32,
+    private_dup_fail: bool,
+    private_dup_pending: bool,
+    private_free_fail: bool,
+    private_retire_fail: bool,
 }
 thread_local! { static WORLD:RefCell<World>=RefCell::new(World::default()); }
 fn event(e: &'static str) {
@@ -206,6 +211,93 @@ static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
 static mut CURRENT_TREE: *mut SysmemPageTree = ptr::null_mut();
 mod rmapi_node {
     use super::*;
+    #[derive(Clone, Copy)]
+    pub struct PrivateUvmSpace {
+        pub client: u32,
+        pub handle: u32,
+        pub gpu: u32,
+        pub epoch: u64,
+        pub identity: u64,
+    }
+    pub unsafe fn uvm_retain_private_space(
+        _: i32,
+        c: u32,
+        h: u32,
+        gpu: u32,
+        epoch: u64,
+        held: &mut Option<PrivateUvmSpace>,
+    ) -> NvStatus {
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            let (_, identity, _) = w.spaces[&(c, h)];
+            w.next_private += 1;
+            let handle = w.next_private;
+            let client = u32::MAX - 1;
+            if !w.private_dup_fail || w.private_dup_pending {
+                w.spaces.insert((client, handle), (gpu, identity, false));
+                *held = Some(PrivateUvmSpace {
+                    client,
+                    handle,
+                    gpu,
+                    epoch,
+                    identity,
+                });
+            }
+            if w.private_dup_fail {
+                status::INVALID_STATE
+            } else {
+                status::OK
+            }
+        })
+    }
+    pub unsafe fn uvm_private_space_handle(
+        h: &PrivateUvmSpace,
+        gpu: u32,
+        epoch: u64,
+        retiring: bool,
+    ) -> Result<(u32, u32, u64), NvStatus> {
+        if h.gpu != gpu
+            || h.epoch != epoch
+            || (if retiring {
+                ga10x::flush_epoch(gpu)
+            } else {
+                ga10x::mapping_epoch(gpu)
+            }) != Some(epoch)
+        {
+            return Err(status::INVALID_STATE);
+        }
+        WORLD.with(|w| {
+            let w = w.borrow();
+            let (_, identity, _) = w
+                .spaces
+                .get(&(h.client, h.handle))
+                .ok_or(status::INVALID_STATE)?;
+            if *identity != h.identity {
+                return Err(status::INVALID_STATE);
+            }
+            Ok((h.client, h.handle, *identity))
+        })
+    }
+    pub unsafe fn uvm_release_private_space(
+        held: &mut Option<PrivateUvmSpace>,
+        stopped: bool,
+    ) -> bool {
+        if held.is_none() {
+            return true;
+        }
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            if w.private_free_fail && !stopped {
+                return false;
+            }
+            let h = held.take().unwrap();
+            w.spaces.remove(&(h.client, h.handle));
+            true
+        })
+    }
+    pub unsafe fn uvm_retire_private_gpu(_: u32, _: u64, _: bool) -> bool {
+        !WORLD.with(|w| w.borrow().private_retire_fail)
+    }
     include!("rm.inc");
     pub unsafe fn flush_gpu_tlb(_: u32, _: u64) -> bool {
         event("flush");
@@ -806,18 +898,16 @@ fn check_address_space_identity() {
         Backend.create_gpu_va_space(0, &bound),
         Ok(Err(status::INVALID_DEVICE))
     );
-    // Recycled user handles cannot revoke or overwrite the old tree's identity.
-    WORLD.with(|w| w.borrow_mut().spaces.get_mut(&(1, 100)).unwrap().1 = 999);
-    let before = events();
-    assert!(Backend.destroy_gpu_va_space(token).is_err());
-    assert_eq!(Backend.set_page_directory(token), Ok(status::INVALID_STATE));
-    assert_eq!(events(), before);
+    // Recycled application handles cannot replace the retained identity. The
+    // private alias remains usable and never changes the replacement's directory.
+    WORLD.with(|w| *w.borrow_mut().spaces.get_mut(&(1, 100)).unwrap() = (1, 999, false));
+    assert_eq!(Backend.set_page_directory(token), Ok(status::OK));
+    assert_eq!(
+        WORLD.with(|w| w.borrow().spaces[&(1, 100)]),
+        (1, 999, false)
+    );
     assert_eq!(global_find_tree(token).unwrap().root_phys, root);
-    WORLD.with(|w| {
-        let mut w = w.borrow_mut();
-        w.spaces.get_mut(&(1, 100)).unwrap().1 = 900;
-        w.flush_fail = true;
-    });
+    WORLD.with(|w| w.borrow_mut().flush_fail = true);
     assert!(Backend.destroy_gpu_va_space(token).is_err());
     // UNSET succeeded, but failed invalidate still owns the underlying space.
     unsafe {
@@ -1300,6 +1390,13 @@ fn check_external_cache() {
     // before a middle-split reservation or a live directory removal can happen.
     with_tree_on(false, 2, |tree, node| {
         tree.rm_space_id = 900;
+        tree.private_space = Some(rmapi_node::PrivateUvmSpace {
+            client: 0,
+            handle: 1,
+            gpu: 2,
+            epoch: 12,
+            identity: 900,
+        });
         WORLD.with(|w| {
             w.borrow_mut().spaces.insert((0, 1), (2, 900, true));
         });
@@ -1381,6 +1478,7 @@ fn check_external_cache() {
 }
 
 fn main() {
+    check_private_tree_ownership();
     check_native_cache_release();
     check_external_cache();
     check_vendor_location_policy();
@@ -1592,4 +1690,124 @@ fn main() {
         WORLD.with(|w| w.borrow_mut().retiring = None);
     });
     println!("external mapping production fixtures passed: pins, close-before-unmap, real 2M/4K walker, split, invalidate failure/retry, partial DMA/PT failure, allocation OOM, overlapping replacement, incoming graph/kept-tree retirement, runtime identity, registration retain/release/abandonment, RM VA-space aliases, peer disable, 16 actual NVIDIA location-policy cases, Turing map/Ampere unmap cache ordering, failed-cache retention, stopped-runtime cache bypass, and native final-pin/orphan cache-failure retention under allocation failure");
+}
+
+fn check_private_tree_ownership() {
+    for pending in [false, true] {
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            *w = World::default();
+            w.spaces.insert((1, 100), (1, 900, false));
+            w.private_dup_fail = true;
+            w.private_dup_pending = pending;
+        });
+        let mut node = Node {
+            gpus: MockGpus,
+            classes: Classes {
+                memory: memory::Table::new(),
+            },
+        };
+        unsafe {
+            RMAPI_NODE_PTR = &mut node;
+            CURRENT_UVM_FILE = 7;
+            CURRENT_TREE = ptr::null_mut();
+        }
+        assert_eq!(retain_gpu_registration(0, 1, 11), status::OK);
+        let mut rm = request();
+        rm.client = 1;
+        rm.object = 100;
+        assert_eq!(
+            Backend.create_gpu_va_space(0, &rm),
+            Ok(Err(status::INVALID_STATE))
+        );
+        let active = unsafe {
+            (&*ptr::addr_of!(PAGE_TREES))
+                .iter()
+                .filter(|t| t.active)
+                .count()
+        };
+        assert_eq!(active, usize::from(pending));
+        if pending {
+            let tree = unsafe {
+                (&*ptr::addr_of!(PAGE_TREES))
+                    .iter()
+                    .find(|t| t.active)
+                    .unwrap()
+            };
+            assert!(
+                tree.token == 0
+                    && tree.owner == 7
+                    && tree.hold == TreeHold::Kept
+                    && tree.private_space.is_some()
+            );
+            assert!(release_gpu_registration(0).is_err());
+            finish_file_gpu_registrations(7, true);
+            assert!(unsafe {
+                (&*ptr::addr_of!(GPU_REGISTRATIONS))
+                    .iter()
+                    .flatten()
+                    .all(|r| r.owner == KEPT_OWNER)
+            });
+        } else {
+            assert_eq!(release_gpu_registration(0), Ok(()));
+        }
+        assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(1, 11, true) }, 0);
+        unsafe {
+            (&mut *ptr::addr_of_mut!(PAGE_TREES)).clear_and_free();
+            (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).clear_and_free();
+            RMAPI_NODE_PTR = ptr::null_mut();
+        }
+        assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
+    }
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        *w = World::default();
+        w.spaces.insert((1, 100), (1, 900, false));
+    });
+    let mut node = Node {
+        gpus: MockGpus,
+        classes: Classes {
+            memory: memory::Table::new(),
+        },
+    };
+    unsafe {
+        RMAPI_NODE_PTR = &mut node;
+        CURRENT_UVM_FILE = 7;
+        CURRENT_TREE = ptr::null_mut();
+    }
+    assert_eq!(retain_gpu_registration(0, 1, 11), status::OK);
+    let mut rm = request();
+    rm.client = 1;
+    rm.object = 100;
+    let token = Backend.create_gpu_va_space(0, &rm).unwrap().unwrap();
+    assert_eq!(Backend.set_page_directory(token), Ok(status::OK));
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        w.spaces.remove(&(1, 100));
+        w.private_free_fail = true;
+        w.events.clear();
+    });
+    assert!(Backend.destroy_gpu_va_space(token).is_err());
+    let tree = global_find_tree(token).unwrap();
+    assert!(tree.directory_retired && tree.private_space.is_some() && !tree.can_map());
+    assert_eq!(Backend.set_page_directory(token), Ok(status::INVALID_STATE));
+    assert_eq!(events().iter().filter(|e| **e == "unset").count(), 1);
+    WORLD.with(|w| w.borrow_mut().private_free_fail = false);
+    assert_eq!(Backend.destroy_gpu_va_space(token), Ok(()));
+    assert_eq!(events().iter().filter(|e| **e == "unset").count(), 1);
+    // A failed cached-device cleanup preserves the native GPU count, even after
+    // every page tree is already gone. Verified stop can retry that remainder.
+    WORLD.with(|w| w.borrow_mut().private_retire_fail = true);
+    assert!(release_gpu_registration(0).is_err());
+    assert!(registered_gpu(1, 11).is_some());
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(1, 11, true) }, -16);
+    WORLD.with(|w| w.borrow_mut().private_retire_fail = false);
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(1, 11, true) }, 0);
+    unsafe {
+        (&mut *ptr::addr_of_mut!(PAGE_TREES)).clear_and_free();
+        (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).clear_and_free();
+        RMAPI_NODE_PTR = ptr::null_mut();
+    }
+    assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
+    println!("Private UVM tree integration: rejected/uncertain creation, retained original owner, kept GPU reference, original handle close, alias-free retry without repeated directory retirement and cache-release failure passed");
 }

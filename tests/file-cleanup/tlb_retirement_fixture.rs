@@ -194,6 +194,10 @@ unsafe extern "C" fn nv_rs_rmapi_node_unlock() {
 }
 mod rmapi_node {
     use super::*;
+    pub type PrivateUvmSpace = ();
+    pub unsafe fn uvm_release_private_space(_: &mut Option<PrivateUvmSpace>, _: bool) -> bool {
+        true
+    }
     pub unsafe fn uvm_release_native_gpu_after_stop(_: u8, _: u32, _: u64) -> bool {
         true // Native counts/epoch gating execute in the external/slot fixtures.
     }
@@ -302,12 +306,17 @@ mod uvm {
         owner: usize,
         token: u64,
         rm_space_id: u64,
+        private_space: Option<rmapi_node::PrivateUvmSpace>,
+        directory_retired: bool,
         hold: TreeHold,
         gpu_id: u32,
         root_phys: u64,
     }
     type NvStatus = u32;
     impl SysmemPageTree {
+        fn rm_handle(&self, _: bool) -> Result<(u32, u32), NvStatus> {
+            Ok(((self.token >> 32) as u32, self.token as u32))
+        }
         fn source_epoch_matches(&self) -> bool {
             true
         }
@@ -383,6 +392,8 @@ mod uvm {
             owner,
             token: gpu as u64,
             rm_space_id: 1,
+            private_space: None,
+            directory_retired: false,
             hold: TreeHold::Normal,
             gpu_id: gpu,
             root_phys: 0x1000,
