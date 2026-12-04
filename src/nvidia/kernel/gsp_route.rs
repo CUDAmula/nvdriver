@@ -3432,36 +3432,81 @@ pub(crate) fn ga10x_flush_all() -> Option<bool> {
 }
 
 /// The UVM page directory of an externally owned VA space of a GA10x GPU: SET_PAGE_DIRECTORY (root, its
-/// entries, aperture) or UNSET_PAGE_DIRECTORY in GSP-RM, on the device above the space. `None`: not one.
+/// entries, aperture) or UNSET_PAGE_DIRECTORY on the exact Device/Subdevice. Missing
+/// identity is an unpublished error; retirement keeps staged publication evidence.
 #[inline(never)]
 pub(crate) fn ga10x_page_directory(
+    gpu: u32,
     client: u32,
     vas: u32,
+    space_id: u64,
     root: Option<u64>,
     sysmem: bool,
-) -> Option<u32> {
-    let m = find(client, vas)?;
-    if m.class != 0x90f1 {
-        return None;
+) -> Result<u32, (i32, bool)> {
+    // A missing/pending mirror or runtime is a rejection before publication,
+    // never permission to take a native-only fallback on a GSP GPU.
+    let invalid = || Err((crate::ga10x_gsp::EINVAL, false));
+    let Some(m) = find(client, vas) else {
+        return invalid();
+    };
+    if space_id == 0
+        || m.gpu != gpu
+        || m.class != 0x90f1
+        || m.pending
+        || (root.is_some() && client_pending(client))
+    {
+        return invalid();
     }
-    let g = ga10x::get(m.gpu)?;
-    let device = match find(client, m.parent) {
-        Some(p) if p.class == 0x2080 => p.parent,
-        Some(p) => p.object,
-        None => return None,
+    let Some(device) = find(client, m.parent) else {
+        return invalid();
     };
-    let r = match root {
-        Some(r) => objs::set_page_directory(g, client, device, vas, r, sysmem),
-        None => objs::unset_page_directory(g, client, device, vas),
+    if device.gpu != gpu || device.class != 0x80 || device.pending || device.parent != client {
+        return invalid();
+    }
+    if (if root.is_some() {
+        ga10x::mapping_epoch(gpu)
+    } else {
+        ga10x::flush_epoch(gpu)
+    })
+    .is_none()
+    {
+        return invalid();
+    }
+    let Some(g) = ga10x::get(gpu) else {
+        return invalid();
     };
+    let Some(subdevice) = table()
+        .iter()
+        .find(|s| {
+            s.used
+                && !s.pending
+                && s.gpu == gpu
+                && s.client == client
+                && s.class == 0x2080
+                && s.parent == device.object
+        })
+        .map(|s| s.object)
+    else {
+        return invalid();
+    };
+    let r = objs::update_page_directory(
+        g,
+        client,
+        device.object,
+        subdevice,
+        vas,
+        space_id,
+        root,
+        sysmem,
+    );
     trace(
         b"page directory (VA space, set, root, status)\0",
         vas,
         u32::from(root.is_some()),
         (root.unwrap_or(0) >> 12) as u32,
-        err(r),
+        err(r.map_err(|(e, _)| e)),
     );
-    Some(status(r))
+    r
 }
 
 /// UVM_REGISTER_CHANNEL on a GA10x channel, out of line (keeps nvdriver's generic frame small): fills `out` with

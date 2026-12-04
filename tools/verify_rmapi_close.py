@@ -41,7 +41,7 @@ def main():
                   'pending_pre', 'ensure_client', 'alloc_device_mirror', 'post_alloc_failed',
                   'post_dup_object', 'duplicate_mirror', 'is_ga10x_ambiguous_staged',
                   'private_uvm_source_ready', 'private_uvm_alloc_device', 'private_uvm_alloc_subdevice', 'alloc_subdevice_mirror', 'private_uvm_duplicate',
-                  'private_uvm_duplicate_channel_object', 'private_uvm_alloc_channel_retainer', 'private_uvm_retained_channel', 'private_uvm_channel_source', 'private_uvm_stop_channel',
+                  'private_uvm_duplicate_channel_object', 'private_uvm_alloc_channel_retainer', 'private_uvm_retained_channel', 'private_uvm_channel_source', 'private_uvm_stop_channel', 'ga10x_page_directory',
                   'private_uvm_object_pending', 'private_uvm_root_pending', 'private_uvm_free_leaf', 'private_uvm_free_root',
                   'drop_subtree', 'drop_client', 'free_client', 'free_client_on_gpu',
                   'free_memory_users', 'prepare_object_free', 'free_mirrored_object',
@@ -61,8 +61,14 @@ def main():
     if not vas:
         raise ValueError('Missing production VA alias type')
     rust_parts.append(vas[0])
+    chan = re.search(r'^struct Chan \{.*?^\}', object_code, re.M | re.S)
+    if not chan: raise ValueError('Missing production channel record')
+    rust_parts.append('#[derive(Clone, Copy)]\n'+chan[0])
+    reply_code = (root/'src/nvidia/src/gpu/gsp_reply.rs').read_text()
+    promotion = re.search(r'^pub enum PromotionState \{.*?^\}',reply_code,re.M|re.S)
+    rust_parts.append('#[derive(Clone, Copy)]\n'+promotion[0])
     vas_parts = []
-    for name in ['vas_dup', 'vas_release', 'release_unreferenced_root']:
+    for name in ['vas_dup', 'vas_release', 'release_unreferenced_root', 'directory_channel_list','update_page_directory','set_page_directory','unset_page_directory']:
         match = re.search(r'^(?:pub\(crate\) )?fn ' + name + r'\([^{}]*?\{.*?^\}', object_code, re.M | re.S)
         if not match:
             raise ValueError('Missing production VA alias function: ' + name)

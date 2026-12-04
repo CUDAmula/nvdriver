@@ -2437,6 +2437,84 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
     }
 }
 
+/// Collect live channels of the exact captured native VA identity under RM lock.
+fn directory_channel_list(
+    g: &Ga10xGpu,
+    space_id: u64,
+    params: &mut [u8],
+    disable: bool,
+) -> Result<usize, (i32, bool)> {
+    if space_id == 0 || params.len() != 536 {
+        return Err((EINVAL, false));
+    }
+    fw::zero(params);
+    params[0] = u8::from(disable);
+    let mut count = 0;
+    for ch in g
+        .objs
+        .chan
+        .iter()
+        .filter(|ch| ch.live && ch.space_id == space_id)
+    {
+        if count == 64 {
+            return Err((ENOSPC, false));
+        }
+        fw::wr32(params, 24 + 4 * count, ch.client).map_err(|_| (EINVAL, false))?;
+        fw::wr32(params, 280 + 4 * count, ch.handle).map_err(|_| (EINVAL, false))?;
+        count += 1;
+    }
+    fw::wr32(params, 4, count as u32).map_err(|_| (EINVAL, false))?;
+    Ok(count)
+}
+
+/// Quiesce exact-VA channels, update the directory, then re-enable them. Failed
+/// re-enable conservatively retains publication/ownership for checked cleanup.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_page_directory(
+    g: &mut Ga10xGpu,
+    client: u32,
+    device: u32,
+    subdevice: u32,
+    vas: u32,
+    space_id: u64,
+    root: Option<u64>,
+    sysmem: bool,
+) -> Result<u32, (i32, bool)> {
+    // Heap-backed parameters avoid combining two 64-entry arrays with the
+    // existing kernel call frame. Allocation failure occurs before any RPC.
+    let mut storage = crate::ga10x_mem::params(536).map_err(|e| (e, false))?;
+    let params = &mut storage.get()[..536];
+    let count = directory_channel_list(g, space_id, params, true)?;
+    if count != 0 {
+        let disable = g.rm_control_staged(client, subdevice, 0x2080_110b, params);
+        if disable != Ok(0) {
+            // Partial disable is possible even on an explicit RM error.
+            // Regenerate inputs: successful control replies may replace them.
+            directory_channel_list(g, space_id, params, false).map_err(|(e, _)| (e, true))?;
+            let resume = g.rm_control_staged(client, subdevice, 0x2080_110b, params);
+            return if resume == Ok(0) {
+                // No SET/UNSET was sent. Preserve the RM status conservatively;
+                // transport errors retain publication information from disable.
+                disable
+            } else {
+                Err((-5, true))
+            };
+        }
+    }
+    let result = match root {
+        Some(r) => set_page_directory(g, client, device, vas, r, sysmem),
+        None => unset_page_directory(g, client, device, vas),
+    };
+    if count != 0 {
+        directory_channel_list(g, space_id, params, false).map_err(|(e, _)| (e, true))?;
+        if g.rm_control_staged(client, subdevice, 0x2080_110b, params) != Ok(0) {
+            return Err((-5, true));
+        }
+    }
+    result
+}
+
 /// `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY` (0x00801813 on the device: physAddress, numEntries, flags (APERTURE 1:0
 /// 0 = video memory, 1 = coherent system; ALL_CHANNELS 3), hVASpace, chId, subDeviceId (instance + 1), pasid; 0x20
 /// bytes; as NVIDIA's UVM: 4 PDE3 entries, or 2 PDE4 entries in MMU format version 3, flags 8, subDeviceId 1, pasid 0xffffffff).
@@ -2448,16 +2526,16 @@ pub(crate) fn set_page_directory(
     vas: u32,
     root: u64,
     sysmem: bool,
-) -> Result<u32, i32> {
+) -> Result<u32, (i32, bool)> {
     let mut p = [0u8; 0x20];
-    let e = |_| EINVAL;
+    let e = |_| (EINVAL, false);
     fw::wr64(&mut p, 0, root).map_err(e)?;
     fw::wr32(&mut p, 0x08, if g.mem.v3 { 2 } else { 4 }).map_err(e)?;
     fw::wr32(&mut p, 0x0c, (1 << 3) | u32::from(sysmem)).map_err(e)?;
     fw::wr32(&mut p, 0x10, vas).map_err(e)?;
     fw::wr32(&mut p, 0x18, 1).map_err(e)?;
     fw::wr32(&mut p, 0x1c, u32::MAX).map_err(e)?;
-    g.rm_control(client, device, 0x0080_1813, &mut p)
+    g.rm_control_staged(client, device, 0x0080_1813, &mut p)
 }
 
 /// `NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY` (0x00801814: hVASpace, subDeviceId).
@@ -2467,11 +2545,11 @@ pub(crate) fn unset_page_directory(
     client: u32,
     device: u32,
     vas: u32,
-) -> Result<u32, i32> {
+) -> Result<u32, (i32, bool)> {
     let mut p = [0u8; 8];
-    fw::wr32(&mut p, 0, vas).map_err(|_| EINVAL)?;
-    fw::wr32(&mut p, 4, 1).map_err(|_| EINVAL)?;
-    g.rm_control(client, device, 0x0080_1814, &mut p)
+    fw::wr32(&mut p, 0, vas).map_err(|_| (EINVAL, false))?;
+    fw::wr32(&mut p, 4, 1).map_err(|_| (EINVAL, false))?;
+    g.rm_control_staged(client, device, 0x0080_1814, &mut p)
 }
 
 /// `NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO` for the CPU clocks, as NVIDIA's kernel side

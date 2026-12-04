@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Execute the actual UVM private session against real native RM and scripted firmware."""
-import argparse,hashlib,json,os,subprocess,tempfile
+import argparse,hashlib,json,os,subprocess,tempfile,re
 from pathlib import Path
 from verify_tlb_retirement import extract
 
@@ -15,15 +15,16 @@ def main():
  sources=[Path(__file__).resolve(),r/'tests/file-cleanup/private_session_fixture.rs',r/'src/nvidia/kernel/uvm_private.rs',r/'src/nvidia/kernel/kernel_vec.rs',r/'src/nvidia/src/rmapi/gpu_tests.rs',r/'src/nvidia/kernel/rmapi_node.rs',r/'src/nvidia/src/rmapi/node.rs',r/'src/nvidia/src/rmapi/server.rs']
  sources.append(r/'src/nvidia/kernel/gsp_route.rs')
  helpers=sources[4].read_text();rm=sources[5].read_text()
+ rm=re.sub(r'#\[cfg\(nv_rs_edu_guest\)\]\npub\(crate\) unsafe fn set_vaspace_page_directory_full\([^{}]*\{.*?^\}\n','',rm,flags=re.M|re.S)
  with tempfile.TemporaryDirectory(prefix='private-session-') as td:
   td=Path(td)
   for source in sources[1:4]:(td/source.name).write_bytes(source.read_bytes())
   (td/'native_helpers.inc').write_text('\n'.join(extract(helpers,n) for n in ['word','caller','escape_call','v100','tu116','root','alloc','device_block']))
   (td/'channel_identity.inc').write_text(extract(sources[-1].read_text(),'channel_external_identity'))
-  (td/'caller.inc').write_text('\n'.join(extract(rm,n) for n in ['uvm_rm_caller','uvm_retain_private_space','uvm_private_space_handle','uvm_release_private_space','uvm_retire_private_gpu','uvm_retain_private_channel','uvm_private_channel_identity','uvm_release_private_channel','uvm_private_channel_tree','uvm_stop_private_channel']))
+  (td/'caller.inc').write_text('\n'.join(extract(rm,n) for n in ['uvm_rm_caller','uvm_retain_private_space','uvm_private_space_handle','uvm_release_private_space','uvm_retire_private_gpu','uvm_retain_private_channel','uvm_private_channel_identity','uvm_release_private_channel','uvm_private_channel_tree','uvm_stop_private_channel','set_vaspace_page_directory_full','directory_control_status']))
   cmd=[a.rustc,'--edition=2024','-D','warnings',str(td/'private_session_fixture.rs'),'-o',str(td/'fixture')]
   for n in ['nv_rs_core','nv_rs_abi']:cmd+=['--extern',n+'='+str(libs[n])]
   for p in sorted({str(p.parent) for p in libs.values()}):cmd+=['-L','dependency='+p]
   subprocess.run(cmd,check=True);output=subprocess.check_output([str(td/'fixture')],text=True)
- a.output.write_text(json.dumps(dict(passed=True,output=output.strip(),scope='Complete production Session/HeldSpace/Device and KernelVec, actual native ControlNode/Server/classes/private APIs, actual RM caller construction. Firmware/epoch/allocator failure boundaries scripted. No physical DMA, channel quiescence or staged directory protocol proof.',sources=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest(),bytes=p.stat().st_size) for p in sources]),indent=2)+'\n');print(output,end='')
+ a.output.write_text(json.dumps(dict(passed=True,output=output.strip(),scope='Complete production Session/HeldSpace/Device and KernelVec, actual native ControlNode/Server/classes/private APIs, actual RM caller construction. Firmware/epoch/allocator failure boundaries scripted. Actual staged native directory ownership is exercised; no physical DMA or firmware quiescence proof.',sources=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest(),bytes=p.stat().st_size) for p in sources]),indent=2)+'\n');print(output,end='')
 if __name__=='__main__':main()

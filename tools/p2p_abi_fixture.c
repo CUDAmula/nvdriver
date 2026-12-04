@@ -5,6 +5,9 @@
 #include "nvmisc.h"
 #include "ctrl/ctrl0000/ctrl0000system.h"
 #include "nvrm_registry.h"
+#include "ctrl/ctrl0080/ctrl0080dma.h"
+#include "ctrl/ctrl2080/ctrl2080fifo.h"
+#include "class/clc574.h"
 #define CAP(f) DRF_DEF(0000_CTRL_SYSTEM, _GET_P2P_CAPS, f, _TRUE)
 #define OFFSET(t, f) printf("\"" #f "\":%zu,", offsetof(t, f))
 int main(void) {
@@ -24,6 +27,25 @@ int main(void) {
            DRF_SHIFTMASK(NV_REG_STR_CL_FORCE_P2P_ATOMICS),
            DRF_DEF(_REG_STR_CL, _FORCE_P2P, _ATOMICS, _ENABLE),
            DRF_DEF(_REG_STR_CL, _FORCE_P2P, _ATOMICS, _DEFAULT));
+    printf("\"directory_set_bytes\":%zu,\"directory_unset_bytes\":%zu,\"disable_channels_bytes\":%zu,",
+           sizeof(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS), sizeof(NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS),
+           sizeof(NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS));
+    printf("\"set_cmd\":%u,\"unset_cmd\":%u,\"disable_cmd\":%u,\"disable_limit\":%u,",
+           NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
+           NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS, NV2080_CTRL_FIFO_DISABLE_CHANNELS_MAX_ENTRIES);
+    OFFSET(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS, numEntries);
+    OFFSET(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS, flags);
+    OFFSET(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS, hVASpace);
+    OFFSET(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS, chId);
+    OFFSET(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS, subDeviceId);
+    OFFSET(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS, pasid);
+    OFFSET(NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS, numChannels);
+    OFFSET(NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS, hClientList);
+    OFFSET(NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS, hChannelList);
+    printf("\"directory_sysmem_flags\":%u,\"retainer_class\":%u,\"retainer_params_bytes\":%zu,",
+           DRF_DEF(0080, _CTRL_DMA_SET_PAGE_DIRECTORY_FLAGS, _APERTURE, _SYSMEM_COH) |
+           DRF_DEF(0080, _CTRL_DMA_SET_PAGE_DIRECTORY_FLAGS, _ALL_CHANNELS, _TRUE),
+           UVM_CHANNEL_RETAINER, sizeof(NV_UVM_CHANNEL_RETAINER_ALLOC_PARAMS));
     printf("\"disabled\":%u,\"unsupported\":%u,\"not_ready\":%u}\n",
            NV0000_P2P_CAPS_STATUS_DISABLED_BY_REGKEY, NV0000_P2P_CAPS_STATUS_NOT_SUPPORTED,
            NV0000_P2P_CAPS_STATUS_NOT_READY);

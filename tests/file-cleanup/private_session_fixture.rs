@@ -65,6 +65,8 @@ impl<T> VecStorage<T> for Values<T> {
 }
 #[derive(Default)]
 struct World {
+    directory_result: Option<Result<u32, (i32, bool)>>,
+    directory_calls: usize,
     mirrors: HashMap<(u32, u32, u32), (u32, u32, bool)>,
     sources: Vec<(u32, u32, u32)>,
     channel_sources: HashMap<(u32, u32, u32), gsp_route::Source>,
@@ -145,6 +147,9 @@ static mut PRIVATE_UVM: Session = Session::new();
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 include!("caller.inc");
 mod ga10x {
+    pub fn gsp_enabled() -> bool {
+        true
+    }
     pub fn mapping_epoch(g: u32) -> Option<u64> {
         (!super::WORLD.with(|w| w.borrow().retiring))
             .then(|| flush_epoch(g))
@@ -165,6 +170,38 @@ mod ga10x {
 }
 mod gsp_route {
     use super::*;
+    pub fn ga10x_page_directory(
+        g: u32,
+        c: u32,
+        h: u32,
+        space_id: u64,
+        root: Option<u64>,
+        _: bool,
+    ) -> Result<u32, (i32, bool)> {
+        assert_eq!(g, GPU);
+        assert_eq!(
+            unsafe { (&*RMAPI_NODE_PTR).classes.external_space_identity(c, h, g) },
+            Ok(space_id)
+        );
+        // Real native directory ownership must precede firmware publication.
+        if let Some(root) = root {
+            assert_eq!(
+                unsafe {
+                    (&*RMAPI_NODE_PTR)
+                        .classes
+                        .page_directory(c, h)
+                        .unwrap()
+                        .address
+                },
+                root
+            );
+        }
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.directory_calls += 1;
+            w.directory_result.unwrap_or(Ok(0))
+        })
+    }
     #[derive(Clone, Copy)]
     pub struct Source {
         pub space_id: u64,
@@ -847,7 +884,85 @@ fn channel_stop_retry_cases() {
     finish(&mut s, &mut n);
     println!("Private Session stop progress: partial stop/evict, native and firmware free failures, repeated stop/release, exact epochs, missing retainer and stale token passed");
 }
+fn directory_ownership() {
+    for boot in [0x1660_00a1, 0x1740_00a1] {
+        for result in [
+            Ok(0),
+            Ok(0x1f),
+            Ok(0x65),
+            Err((-12, false)),
+            Err((-110, false)),
+            Err((-5, true)),
+            Err((-110, true)),
+        ] {
+            let (mut n, _, c, h) = setup();
+            n.gpus
+                .set_facts(GPU, GpuFacts::new(boot, 0x2486_10de, 0, 0xa1))
+                .unwrap();
+            unsafe {
+                RMAPI_NODE_PTR = &mut *n;
+            }
+            WORLD.with(|w| w.borrow_mut().directory_result = Some(result));
+            let st = unsafe { set_vaspace_page_directory_full(c, h, Some(0x80000), 4, true) };
+            assert_eq!(st.0, directory_control_status(result));
+            let owns = !matches!(result, Err((_, false)));
+            assert_eq!(n.classes.page_directory(c, h).is_some(), owns);
+            if owns {
+                // Neither retry nor replacement may overwrite uncertain ownership.
+                let count = WORLD.with(|w| w.borrow().directory_calls);
+                assert_eq!(
+                    unsafe { set_vaspace_page_directory_full(c, h, Some(0x90000), 4, true) },
+                    status::IN_USE
+                );
+                assert_eq!(WORLD.with(|w| w.borrow().directory_calls), count);
+                for unset in [Ok(0x1f), Ok(0x65), Err((-12, false)), Err((-5, true))] {
+                    WORLD.with(|w| w.borrow_mut().directory_result = Some(unset));
+                    assert_ne!(
+                        unsafe { set_vaspace_page_directory_full(c, h, None, 0, false) },
+                        status::OK
+                    );
+                    assert_eq!(n.classes.page_directory(c, h).unwrap().address, 0x80000);
+                }
+            }
+            WORLD.with(|w| w.borrow_mut().directory_result = Some(Ok(0)));
+            assert_eq!(
+                unsafe { set_vaspace_page_directory_full(c, h, None, 0, false) },
+                status::OK
+            );
+            assert!(n.classes.page_directory(c, h).is_none());
+            for (root, entries) in [(0, 4), (0x80001, 4), (0x80000, 0)] {
+                let count = WORLD.with(|w| w.borrow().directory_calls);
+                assert_eq!(
+                    unsafe { set_vaspace_page_directory_full(c, h, Some(root), entries, true) },
+                    status::INVALID_ARGUMENT
+                );
+                assert_eq!(WORLD.with(|w| w.borrow().directory_calls), count);
+            }
+            unsafe {
+                RMAPI_NODE_PTR = ptr::null_mut();
+            }
+        }
+    }
+    // Legacy native spaces preserve their no-firmware path.
+    let (mut n, _, c, h) = setup();
+    unsafe {
+        RMAPI_NODE_PTR = &mut *n;
+    }
+    assert_eq!(
+        unsafe { set_vaspace_page_directory_full(c, h, Some(0x80000), 512, true) },
+        status::OK
+    );
+    assert_eq!(
+        unsafe { set_vaspace_page_directory_full(c, h, None, 0, false) },
+        status::OK
+    );
+    assert_eq!(WORLD.with(|w| w.borrow().directory_calls), 0);
+    unsafe {
+        RMAPI_NODE_PTR = ptr::null_mut();
+    }
+}
 fn main() {
+    directory_ownership();
     channel_session_cases();
     channel_stop_retry_cases();
     let who = unsafe { uvm_rm_caller(7) };

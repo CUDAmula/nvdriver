@@ -532,13 +532,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         {
             Ok(addr) => {
                 if let Some((user_client, user_va_space)) = user_vas {
-                    let _ = crate::rmapi_node::set_vaspace_page_directory_full(
+                    let st = crate::rmapi_node::set_vaspace_page_directory_full(
                         user_client,
                         user_va_space,
                         Some(phys_address),
                         num_entries,
                         !vidmem_aperture,
                     );
+                    if st != NvStatus::OK {
+                        return st.0;
+                    }
                     if vidmem_aperture {
                         iface.set_vas_hw_pde3(va_space, phys_address);
                     }
@@ -579,13 +582,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         if let Some((user_client, user_va_space)) = iface.vas_user_handles(va_space) {
-            let _ = crate::rmapi_node::set_vaspace_page_directory_full(
+            let st = crate::rmapi_node::set_vaspace_page_directory_full(
                 user_client,
                 user_va_space,
                 None,
                 0,
                 false,
             );
+            if st != NvStatus::OK {
+                return st.0;
+            }
         }
         iface.unset_page_directory(va_space).0
     }
@@ -2867,7 +2873,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_encrypt(
             i += 1;
         }
         let mut tag = [0u8; 16];
-        aes256_gcm_crypt(&ctx.enc_key, &nonce, &[], input, output, len, true, &mut tag);
+        aes256_gcm_crypt(
+            &ctx.enc_key,
+            &nonce,
+            &[],
+            input,
+            output,
+            len,
+            true,
+            &mut tag,
+        );
         let mut j = 0usize;
         while j < 16 {
             ctx.last_tag[j] = tag[j];

@@ -2,6 +2,21 @@
 //! thread only; mirrors/backing are observed separately after every failure.
 #![allow(dead_code)]
 use std::cell::UnsafeCell;
+mod ga10x_mem {
+    pub struct Params(Vec<u8>);
+    impl Params {
+        pub fn get(&mut self) -> &mut [u8] {
+            &mut self.0
+        }
+    }
+    pub fn params(n: usize) -> Result<Params, i32> {
+        if let Some(e) = super::gpu(0).params_error {
+            return Err(e);
+        }
+        Ok(Params(vec![0; n]))
+    }
+}
+
 mod ga10x_gsp {
     pub const EINVAL: i32 = -22;
 }
@@ -46,6 +61,11 @@ mod nv_rs_core {
 struct Ga10xGpu {
     gpu_id: u32,
     objs: Objects,
+    mem: Mem,
+    params_error: Option<i32>,
+    directory_script: std::collections::VecDeque<Result<u32, (i32, bool)>>,
+    directory_result: Option<Result<u32, (i32, bool)>>,
+    directory_calls: Vec<(u32, u32, u32, Vec<u8>)>,
     alloc_result: Option<Result<u32, (i32, bool)>>,
     device_result: Option<Result<u32, (i32, bool)>>,
     subdevice_result: Option<Result<u32, (i32, bool)>>,
@@ -78,8 +98,12 @@ struct ResultStatus(Option<Result<u32, i32>>);
 #[derive(Default)]
 struct Objects {
     tsg: Vec<RootOwner>,
-    chan: Vec<RootOwner>,
+    chan: Vec<Chan>,
     vas: Vec<Vas>,
+}
+#[derive(Default)]
+struct Mem {
+    v3: bool,
 }
 struct RootOwner {
     handle: u32,
@@ -94,6 +118,16 @@ impl Ga10xGpu {
         cmd: u32,
         p: &mut [u8],
     ) -> Result<u32, (i32, bool)> {
+        if matches!(cmd, 0x2080110b | 0x801813 | 0x801814) {
+            self.directory_calls.push((c, o, cmd, p.to_vec()));
+            let result = self
+                .directory_script
+                .pop_front()
+                .unwrap_or_else(|| self.directory_result.unwrap_or(Ok(0)));
+            // Successful replies can overwrite the input; re-enable regenerates it.
+            p.fill(0xa5);
+            return result;
+        }
         self.control_calls.push((c, o, cmd, p.to_vec()));
         if self.control_replies.is_empty() {
             Ok(0)
@@ -202,7 +236,9 @@ mod ga10x {
     }
 }
 mod objs {
+    use super::fw;
     use super::{Ga10xGpu, Vas};
+    const EINVAL: i32 = -22;
     pub fn object_dup(
         g: &mut Ga10xGpu,
         class: u32,
@@ -337,6 +373,21 @@ impl Node {
     }
 }
 mod fw {
+    pub fn wr32(p: &mut [u8], at: usize, v: u32) -> Result<(), ()> {
+        p.get_mut(at..at + 4)
+            .ok_or(())?
+            .copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
+    pub fn zero(p: &mut [u8]) {
+        p.fill(0);
+    }
+    pub fn wr64(p: &mut [u8], at: usize, v: u64) -> Result<(), ()> {
+        p.get_mut(at..at + 8)
+            .ok_or(())?
+            .copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
     pub fn copy(out: &mut [u8], input: &[u8]) {
         out[..input.len()].copy_from_slice(input);
     }
@@ -663,7 +714,231 @@ fn find_mut_for_test(c: u32, h: u32) -> &'static mut Mirror {
         .find(|m| m.used && m.client == c && m.object == h)
         .unwrap()
 }
+fn directory_quiescence_cases() {
+    let channel = |c, h, identity| {
+        let mut ch: Chan = unsafe { std::mem::zeroed() };
+        ch.live = h != 0;
+        ch.client = c;
+        ch.handle = h;
+        ch.space_id = identity;
+        ch
+    };
+    for root in [Some(0x80000), None] {
+        reset();
+        fixture_client(100, 0, 7);
+        object(102, 101, 0x90f1);
+        object(103, 101, 0x2080);
+        gpu(0).objs.chan = vec![
+            channel(200, 201, 77),
+            channel(300, 301, 88),
+            channel(400, 401, 77),
+            channel(500, 0, 77),
+        ];
+        assert_eq!(ga10x_page_directory(0, 100, 102, 77, root, true), Ok(0));
+        let calls = &gpu(0).directory_calls;
+        assert_eq!(calls.len(), 3);
+        for (index, disabled) in [(0, 1), (2, 0)] {
+            let (c, h, cmd, p) = &calls[index];
+            assert_eq!((*c, *h, *cmd, p.len()), (100, 103, 0x2080110b, 536));
+            assert_eq!((p[0], rd(p, 4)), (disabled, 2));
+            assert_eq!(
+                (rd(p, 24), rd(p, 28), rd(p, 280), rd(p, 284)),
+                (200, 400, 201, 401)
+            );
+            assert!(p[8..24].iter().all(|b| *b == 0));
+        }
+    }
+    for root in [Some(0x80000), None] {
+        reset();
+        fixture_client(100, 0, 7);
+        object(102, 101, 0x90f1);
+        object(103, 101, 0x2080);
+        gpu(0).params_error = Some(-12);
+        assert_eq!(
+            ga10x_page_directory(0, 100, 102, 77, root, true),
+            Err((-12, false))
+        );
+        assert!(gpu(0).directory_calls.is_empty());
+    }
+    // Exactly 64 channels fit; 65 is rejected before any disable/SET RPC.
+    for n in [64, 65] {
+        reset();
+        fixture_client(100, 0, 7);
+        object(102, 101, 0x90f1);
+        object(103, 101, 0x2080);
+        gpu(0).objs.chan = (0..n).map(|i| channel(200, 201 + i, 77)).collect();
+        assert_eq!(
+            ga10x_page_directory(0, 100, 102, 77, Some(0x80000), true),
+            if n == 64 { Ok(0) } else { Err((-28, false)) }
+        );
+        assert_eq!(gpu(0).directory_calls.len(), if n == 64 { 3 } else { 0 });
+    }
+    for root in [Some(0x80000), None] {
+        for failure in [
+            Ok(0x1f),
+            Ok(0x65),
+            Err((-5, false)),
+            Err((-5, true)),
+            Err((-110, true)),
+        ] {
+            for phase in 0..3 {
+                reset();
+                fixture_client(100, 0, 7);
+                object(102, 101, 0x90f1);
+                object(103, 101, 0x2080);
+                gpu(0).objs.chan = vec![channel(200, 201, 77)];
+                gpu(0).directory_script = (0..3)
+                    .map(|i| if i == phase { failure } else { Ok(0) })
+                    .collect();
+                let result = ga10x_page_directory(0, 100, 102, 77, root, true);
+                assert_eq!(result, if phase == 2 { Err((-5, true)) } else { failure });
+                let calls = &gpu(0).directory_calls;
+                assert_eq!(calls.len(), if phase == 0 { 2 } else { 3 });
+                assert_eq!(calls.last().unwrap().2, 0x2080110b);
+                assert_eq!(calls.last().unwrap().3[0], 0);
+            }
+        }
+    }
+}
+fn directory_wire_cases() {
+    reset();
+    fixture_client(100, 0, 7);
+
+    object(102, 101, 0x90f1);
+    object(103, 101, 0x2080);
+    for v3 in [false, true] {
+        gpu(0).mem.v3 = v3;
+        for sysmem in [false, true] {
+            for result in [
+                Ok(0),
+                Ok(0x1f),
+                Ok(0x65),
+                Err((-12, false)),
+                Err((-5, true)),
+                Err((-110, true)),
+            ] {
+                gpu(0).directory_result = Some(result);
+                assert_eq!(
+                    ga10x_page_directory(0, 100, 102, 77, Some(0x12345678000), sysmem),
+                    result
+                );
+                let (c, h, cmd, p) = gpu(0).directory_calls.last().unwrap();
+                assert_eq!((*c, *h, *cmd, p.len()), (100, 101, 0x801813, 32));
+                assert_eq!(
+                    u64::from_le_bytes(p[0..8].try_into().unwrap()),
+                    0x12345678000
+                );
+                assert_eq!(rd(p, 8), if v3 { 2 } else { 4 });
+                assert_eq!(rd(p, 12), 8 | u32::from(sysmem));
+                assert_eq!(
+                    (rd(p, 16), rd(p, 20), rd(p, 24), rd(p, 28)),
+                    (102, 0, 1, u32::MAX)
+                );
+                assert_eq!(ga10x_page_directory(0, 100, 102, 77, None, sysmem), result);
+                let (c, h, cmd, p) = gpu(0).directory_calls.last().unwrap();
+                assert_eq!((*c, *h, *cmd, p.len()), (100, 101, 0x801814, 8));
+                assert_eq!((rd(p, 0), rd(p, 4)), (102, 1));
+            }
+        }
+    }
+    gpu(0).directory_result = Some(Ok(0));
+    for case in 0..8 {
+        reset();
+        fixture_client(100, 0, 7);
+        object(102, 101, 0x90f1);
+        object(103, 101, 0x2080);
+        match case {
+            0 => {
+                gpu(0).available = false;
+            }
+            1 => {
+                gpu(0).retiring = true;
+            }
+            2 => {
+                let i = table()
+                    .iter()
+                    .position(|m| m.used && m.object == 102)
+                    .unwrap();
+                table()[i].pending = true;
+            }
+            3 => {
+                let i = table()
+                    .iter()
+                    .position(|m| m.used && m.object == 101)
+                    .unwrap();
+                table()[i].pending = true;
+            }
+            4 => {
+                let i = table()
+                    .iter()
+                    .position(|m| m.used && m.object == 101)
+                    .unwrap();
+                table()[i].class = 0x2080;
+            }
+            5 => {
+                let i = table()
+                    .iter()
+                    .position(|m| m.used && m.object == 102)
+                    .unwrap();
+                table()[i].gpu = 1;
+            }
+            6 => {
+                let i = table()
+                    .iter()
+                    .position(|m| m.used && m.object == 102)
+                    .unwrap();
+                table()[i].class = 0x80;
+            }
+            _ => {
+                let i = table()
+                    .iter()
+                    .position(|m| m.used && m.object == 101)
+                    .unwrap();
+                table()[i].parent = 999;
+            }
+        }
+        assert_eq!(
+            ga10x_page_directory(0, 100, 102, 77, Some(0x80000), true),
+            Err((-22, false)),
+            "case {case}"
+        );
+        assert!(gpu(0).directory_calls.is_empty());
+        if case == 1 {
+            assert_eq!(ga10x_page_directory(0, 100, 102, 77, None, true), Ok(0));
+        }
+    }
+    reset();
+    assert_eq!(
+        ga10x_page_directory(0, 100, 999, 77, Some(0x80000), true),
+        Err((-22, false))
+    );
+    assert!(gpu(0).directory_calls.is_empty());
+    // Pending siblings close new admission, but cannot deadlock UNSET before
+    // Session retries an abandoned channel's private leaf retirement.
+    reset();
+    fixture_client(100, 0, 7);
+    object(102, 101, 0x90f1);
+    object(103, 101, 0x2080);
+    object(104, 101, 0xc574);
+    find_mut_for_test(100, 104).pending = true;
+    assert_eq!(
+        ga10x_page_directory(0, 100, 102, 77, Some(0x80000), true),
+        Err((-22, false))
+    );
+    assert!(gpu(0).directory_calls.is_empty());
+    assert_eq!(ga10x_page_directory(0, 100, 102, 77, None, true), Ok(0));
+    gpu(0).stopped = true;
+    let before = gpu(0).directory_calls.len();
+    assert_eq!(
+        ga10x_page_directory(0, 100, 102, 77, None, true),
+        Err((-22, false))
+    );
+    assert_eq!(gpu(0).directory_calls.len(), before);
+    println!("Directory protocol: exact-VA64/65 channels, v2/v3 wire ABI, disable/SET/UNSET/resume failures, pending-sibling cleanup and runtime retirement passed");
+}
 fn main() {
+    directory_quiescence_cases();
+    directory_wire_cases();
     private_channel_source_cases();
     private_channel_stop_cases();
     group_duplicate_cases();

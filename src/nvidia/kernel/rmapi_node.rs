@@ -1843,41 +1843,75 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     entries: u32,
     sysmem: bool,
 ) -> nv_rs_abi::NvStatus {
+    use nv_rs_core::{gpu::chip_arch::ArchFamily, rmapi::status};
     unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() {
-            return nv_rs_core::rmapi::status::INVALID_STATE;
+        let Some(node) = RMAPI_NODE_PTR.as_mut() else {
+            return status::INVALID_STATE;
+        };
+        let Some(entry) = node.classes.find(client, handle) else {
+            return status::INVALID_OBJECT_HANDLE;
+        };
+        let gpu = entry.gpu_id;
+        let space_id = match node.classes.external_space_identity(client, handle, gpu) {
+            Ok(identity) => identity,
+            Err(st) => return st,
+        };
+        let Some(facts) = node.gpus.facts(gpu) else {
+            return status::INVALID_DEVICE;
+        };
+        let Some(family) = ArchFamily::from_boot42_arch(facts.arch()[0] >> 4) else {
+            return status::INVALID_DEVICE;
+        };
+        let gsp = crate::ga10x::gsp_enabled() && family.uses_gsp_rm();
+        let previous = node.classes.page_directory(client, handle);
+        if let Some(root) = root_phys {
+            if entries == 0 || root == 0 || root & 0xfff != 0 {
+                return status::INVALID_ARGUMENT;
+            }
+            // Do not overwrite a ready or uncertain directory. Both own their
+            // backing until checked UNSET (or verified stop) retires it.
+            if previous.is_some() {
+                return status::IN_USE;
+            }
         }
         let dir = root_phys.map(|address| nv_rs_core::rmapi::channel::PageDir {
             address,
             entries,
             sysmem,
         });
-        // on a GA10x GPU GSP-RM binds channels to the directory: an UNSET there first (the tree stays while GSP-RM may
-        // still use it), a SET after the local commit
-        if root_phys.is_none() {
-            if let Some(st) = crate::gsp_route::ga10x_page_directory(client, handle, None, sysmem) {
-                if st != 0 {
-                    return nv_rs_abi::NvStatus(st);
-                }
+        if root_phys.is_none() && gsp {
+            // Only a checked success proves firmware stopped using the root.
+            let result =
+                crate::gsp_route::ga10x_page_directory(gpu, client, handle, space_id, None, sysmem);
+            if result != Ok(0) {
+                return nv_rs_abi::NvStatus(directory_control_status(result));
             }
         }
-        let previous = (&*ptr).classes.page_directory(client, handle);
-        let st = (&mut *ptr).classes.set_page_directory(client, handle, dir);
-        if st == nv_rs_core::rmapi::status::OK && root_phys.is_some() {
-            if let Some(gsp) =
-                crate::gsp_route::ga10x_page_directory(client, handle, root_phys, sysmem)
-            {
-                if gsp != 0 {
-                    // GSP-RM did not bind it: the space keeps what it had, and the caller sends no UNSET for it
-                    let _ = (&mut *ptr)
-                        .classes
-                        .set_page_directory(client, handle, previous);
-                }
-                return nv_rs_abi::NvStatus(gsp);
-            }
+        let st = node.classes.set_page_directory(client, handle, dir);
+        if st != status::OK || root_phys.is_none() || !gsp {
+            return st;
         }
-        st
+        // Publish native ownership before firmware can see the root. Even an
+        // explicit SET error can follow a partial commit; unlike a rejected
+        // allocation, it is not retirement evidence. Only unpublished errors
+        // permit immediate restoration. The durable UVM tree owns cleanup.
+        let result = crate::gsp_route::ga10x_page_directory(
+            gpu, client, handle, space_id, root_phys, sysmem,
+        );
+        if matches!(result, Err((_, false))) {
+            let _ = node.classes.set_page_directory(client, handle, previous);
+        }
+        nv_rs_abi::NvStatus(directory_control_status(result))
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn directory_control_status(result: Result<u32, (i32, bool)>) -> u32 {
+    match result {
+        Ok(st) => st,
+        Err((-12, _)) => nv_rs_core::rmapi::status::NO_MEMORY.0,
+        Err((-110, _)) => 0x65, // NV_ERR_TIMEOUT
+        Err(_) => nv_rs_core::rmapi::status::INVALID_STATE.0,
     }
 }
 

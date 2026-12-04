@@ -32,9 +32,15 @@ def main():
                     status_count=9, bar1_rw_caps=0x2043, prop_bit=4, atomics_bit=16,
                     read_mask=3, write_mask=48, atomics_mask=768,
                     atomics_enable=256, atomics_default=512,
-                    disabled=4, unsupported=5, not_ready=6)
+                    disabled=4, unsupported=5, not_ready=6,
+                    directory_set_bytes=32, directory_unset_bytes=8, disable_channels_bytes=536,
+                    set_cmd=0x801813, unset_cmd=0x801814, disable_cmd=0x2080110b, disable_limit=64,
+                    numEntries=8, flags=12, hVASpace=16, chId=20, subDeviceId=24, pasid=28,
+                    numChannels=4, hClientList=24, hChannelList=280, directory_sysmem_flags=9,
+                    retainer_class=0xc574, retainer_params_bytes=8)
     sources = [fixture, args.nvidia / 'src/common/sdk/nvidia/inc/ctrl/ctrl0000/ctrl0000system.h',
-               args.nvidia / 'src/nvidia/interface/nvrm_registry.h']
+               args.nvidia / 'src/nvidia/interface/nvrm_registry.h',
+               *[args.nvidia / ('src/common/sdk/nvidia/inc/'+f) for f in ['ctrl/ctrl0080/ctrl0080dma.h', 'ctrl/ctrl2080/ctrl2080fifo.h', 'class/clc574.h']]]
     result = dict(passed=actual == expected, fields=len(expected), actual=actual,
                   expected=expected, scope='C header ABI oracle; no live mapping or P2P qualification',
                   sources=[dict(path=str(p), sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in sources])
