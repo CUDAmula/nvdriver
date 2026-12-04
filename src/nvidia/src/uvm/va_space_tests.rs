@@ -181,19 +181,30 @@ impl Backend for Mock {
                 tree.mapped.push((base, base + length));
             }
         }
+        if self.unavailable == Some("map_external") {
+            return Err(Unavailable("external mapping rollback not confirmed"));
+        }
         Ok(result)
     }
-    fn unmap_external(&mut self, token: u64, base: u64, length: u64) -> Result<(), Unavailable> {
+    fn unmap_external(
+        &mut self,
+        token: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<NvStatus, Unavailable> {
         self.log
             .push(format!("unmap_external {token:x} {base:x} {length:x}"));
         if self.unavailable == Some("unmap_external") {
             return Err(Unavailable("unconfirmed external invalidate"));
         }
+        if let Some(("unmap_external", st)) = self.fail {
+            return Ok(st);
+        }
         if let Some(tree) = self.tree(token) {
             tree.mapped
                 .retain(|&(start, end)| end <= base || start >= base + length);
         }
-        Ok(())
+        Ok(status::OK)
     }
     fn retain_channel(
         &mut self,
@@ -571,6 +582,51 @@ const DEVICE: u32 = status::INVALID_DEVICE.0;
 const IN_USE: u32 = status::UVM_ADDRESS_IN_USE.0;
 
 #[test]
+fn failed_external_map_rollback_stays_visible_to_free() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x3000
+        ),
+        0
+    );
+    let route = ioctl::route_of(ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
+    let mut block = vec![0u8; route.size];
+    put64(&mut block, 0, base);
+    put64(&mut block, 8, 0x3000);
+    block[0x18..0x3c].copy_from_slice(&attributes(&UUID_A, [0; 5]));
+    put64(&mut block, 0x2418, 1);
+    put32(&mut block, 0x2420, 8);
+    put32(&mut block, 0x2424, 0xc1d0_0001);
+    put32(&mut block, 0x2428, 0x5c00_0052);
+    mock.unavailable = Some("map_external");
+    assert!(file
+        .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+        .is_err());
+    mock.taken();
+    mock.unavailable = Some("unmap_external");
+    let route = ioctl::route_of(ioctl::UVM_FREE).unwrap();
+    let mut block = vec![0u8; route.size];
+    put64(&mut block, 0, base);
+    put64(&mut block, 8, 0x3000);
+    assert!(file
+        .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+        .is_err());
+    assert_eq!(mock.taken(), ["unmap_external 101 200000000 3000"]);
+    mock.unavailable = None;
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, base, 0x3000),
+        0
+    );
+    assert_eq!(mock.taken(), ["unmap_external 101 200000000 3000"]);
+}
+
+#[test]
 fn failed_external_invalidate_keeps_unsplit_mapping_metadata_for_retry() {
     let (mut file, mut mock) = ready();
     let base = 0x2_0000_0000;
@@ -613,6 +669,63 @@ fn failed_external_invalidate_keeps_unsplit_mapping_metadata_for_retry() {
         .is_err());
     assert_eq!(mock.taken(), ["unmap_external 101 200001000 1000"]);
     mock.unavailable = None;
+    // A whole-range retry must still see one original span, not two split tails.
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, base, 0x3000),
+        0
+    );
+    assert_eq!(mock.taken(), ["unmap_external 101 200000000 3000"]);
+}
+
+#[test]
+fn rejected_external_split_keeps_unsplit_mapping_metadata_for_retry() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x3000
+        ),
+        0
+    );
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            base,
+            0x3000,
+            &[attributes(&UUID_A, [0; 5])],
+            1
+        ),
+        0
+    );
+    mock.taken();
+    let route = ioctl::route_of(ioctl::UVM_UNMAP_EXTERNAL).unwrap();
+    let mut block = vec![0u8; route.size];
+    put64(&mut block, 0, base + 0x1000);
+    put64(&mut block, 8, 0x1000);
+    block[0x10..0x20].copy_from_slice(&UUID_A);
+    mock.fail = Some(("unmap_external", status::INVALID_ADDRESS));
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_UNMAP_EXTERNAL,
+            &mut block,
+            MmTarget::NotUvm
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        ioctl::get32(&block, route.status),
+        status::INVALID_ADDRESS.0
+    );
+    assert_eq!(mock.taken(), ["unmap_external 101 200001000 1000"]);
+    mock.fail = None;
     // A whole-range retry must still see one original span, not two split tails.
     assert_eq!(
         range(&mut file, &mut mock, ioctl::UVM_FREE, base, 0x3000),

@@ -19,6 +19,7 @@ pub mod address_space;
 pub mod channel;
 pub mod channel_stop;
 pub mod device;
+pub mod external_map;
 pub mod external_ptes;
 pub mod fault_packet;
 pub mod gpu_ops;

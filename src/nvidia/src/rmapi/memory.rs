@@ -1728,8 +1728,8 @@ pub const MAPPINGS: usize = 3072;
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
     pub mappings: Slab<Mapping, 0, A>,
-    /// Backings currently pinned by in-flight FD export slots (prevents premature release
-    /// when the exporting handle is freed before the peer imports the FD).
+    /// Physical backing pins owned by FD exports and kernel UVM mappings.
+    /// These outlive the user handle and prevent reuse of its pages/extents.
     export_pins: Slab<(u32, Backing), 0, A>,
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
@@ -1955,9 +1955,10 @@ impl<A: RmAlloc> Table<A> {
         Ok(())
     }
 
-    /// Pins a backing referenced by an FD export slot so freeing the source handle does not
-    /// release OS pages / VRAM / user-page locks before a peer imports it.
-    pub fn pin_export(&mut self, gpu: u32, backing: Backing) -> bool {
+    /// Retains one physical-backing reference independent of user handles.
+    /// FD exports and UVM mappings each own one pin; both participate in the
+    /// same release and video-extent accounting after the original handle dies.
+    pub fn pin_backing(&mut self, gpu: u32, backing: Backing) -> bool {
         let Some(idx) = self.export_pins.alloc_slot() else {
             return false;
         };
@@ -1965,15 +1966,24 @@ impl<A: RmAlloc> Table<A> {
         true
     }
 
-    /// Releases one export-slot pin for `(gpu, backing)`.
-    pub fn unpin_export(&mut self, gpu: u32, backing: Backing) {
+    /// Removes exactly one physical-backing pin, reporting an ownership mismatch.
+    /// The caller releases the backing only if has_backing_ref is then false.
+    pub fn unpin_backing(&mut self, gpu: u32, backing: Backing) -> bool {
         if let Some(slot) = self
             .export_pins
             .iter_mut()
             .find(|s| s.is_some_and(|(g, b)| backing_shares_resource(g, b, gpu, backing)))
         {
             *slot = None;
+            return true;
         }
+        false
+    }
+    pub fn pin_export(&mut self, gpu: u32, backing: Backing) -> bool {
+        self.pin_backing(gpu, backing)
+    }
+    pub fn unpin_export(&mut self, gpu: u32, backing: Backing) {
+        let _ = self.unpin_backing(gpu, backing);
     }
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
     /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
@@ -2145,28 +2155,23 @@ impl<A: RmAlloc> Table<A> {
     /// Forgets the video memory range at `offset` that no object holds any more (the
     /// frames a channel kept for its USERD after their object was freed).
     pub fn drop_video_orphan(&mut self, gpu: u32, offset: u64) {
-        let mut released_scatter = 0u32;
+        let mut removed = None;
         for slot in self.objects.iter_mut() {
             if let Some(object) = *slot {
                 if object.gpu == gpu && object.handle == 0 {
-                    if let Backing::Video {
-                        offset: base,
-                        scatter_id,
-                        ..
-                    } = object.backing
-                    {
+                    if let Backing::Video { offset: base, .. } = object.backing {
                         if base == offset {
                             *slot = None;
-                            if scatter_id != 0 {
-                                released_scatter = scatter_id;
-                            }
+                            removed = Some(object);
                         }
                     }
                 }
             }
         }
-        if released_scatter != 0 {
-            self.free_scatter_id(released_scatter);
+        if let Some(object) = removed {
+            if !self.has_backing_ref(object.gpu, object.backing) {
+                self.release_video_scatter(object.backing);
+            }
         }
     }
     /// Returns whether an orphaned (`handle == 0`) system-memory allocation for `pages` is
@@ -3117,11 +3122,24 @@ mod tests {
         let tail = table.video_alloc(5, &mut tail_blk, &region).unwrap();
         assert_eq!(tail.offset, 0x00e0_0000);
 
+        // A channel orphan can close after a UVM mapping pins the allocation.
+        // Removing that orphan must not destroy the pin's scatter chain.
+        assert!(table.pin_backing(5, backing));
+        table.insert(Object { handle: 0, ..obj }).unwrap();
+        table.drop_video_orphan(5, granted.offset);
+        assert_eq!(table.scatter_segment_count(), 2);
+        assert_eq!(
+            table.video_phys_at(&obj, 0x0080_0000),
+            Some((0x00c0_0000, 0x0020_0000))
+        );
+        assert!(table.unpin_backing(5, backing));
+
         // Unpin both export pins and release the scatter chain.
         table.unpin_export(5, backing);
         assert!(table.has_backing_ref(5, backing));
         table.unpin_export(5, backing);
         assert!(!table.has_backing_ref(5, backing));
+        assert!(!table.unpin_backing(5, backing));
         table.release_video_scatter(backing);
         assert_eq!(table.scatter_segment_count(), 0);
         assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));

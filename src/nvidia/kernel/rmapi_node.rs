@@ -680,6 +680,64 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
     }
 }
 
+/// Retain native physical backing independently of the caller's handle. UVM
+/// callers hold the RM mutex before the UVM mutex throughout this transaction.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retain_uvm_memory(
+    client: u32,
+    handle: u32,
+) -> Result<nv_rs_core::rmapi::memory::Object, nv_rs_abi::NvStatus> {
+    use nv_rs_core::rmapi::{memory::Backing, status};
+    unsafe {
+        let node = RMAPI_NODE_PTR.as_mut().ok_or(status::INVALID_STATE)?;
+        let object = node
+            .classes
+            .memory
+            .find(client, handle)
+            .ok_or(status::INVALID_ARGUMENT)?;
+        if !matches!(
+            object.backing,
+            Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
+        ) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if !node.classes.memory.pin_backing(object.gpu, object.backing) {
+            return Err(status::NO_MEMORY);
+        }
+        Ok(object)
+    }
+}
+
+/// Add a reference for a split, including after the original RM handle closed.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn clone_uvm_memory(object: &nv_rs_core::rmapi::memory::Object) -> bool {
+    unsafe {
+        RMAPI_NODE_PTR
+            .as_mut()
+            .is_some_and(|node| node.classes.memory.pin_backing(object.gpu, object.backing))
+    }
+}
+
+/// Called only after PTE removal and a confirmed downgrade invalidate, or after
+/// all devices have stopped during module cleanup. False preserves ownership.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn release_uvm_memory(object: &nv_rs_core::rmapi::memory::Object) -> bool {
+    unsafe {
+        let Some(node) = RMAPI_NODE_PTR.as_mut() else {
+            return false;
+        };
+        let memory = &mut node.classes.memory;
+        if !memory.unpin_backing(object.gpu, object.backing) {
+            return false;
+        }
+        if !memory.has_backing_ref(object.gpu, object.backing) {
+            memory.release_video_scatter(object.backing);
+            nv_rs_core::rmapi::memory::release(object, &mut KernelOs);
+        }
+        true
+    }
+}
+
 /// Returns `true` when `(client, handle)` is a physically contiguous `0x40` video allocation.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn is_video_memory_contiguous(client: u32, handle: u32) -> bool {

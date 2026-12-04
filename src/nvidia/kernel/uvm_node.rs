@@ -6,6 +6,8 @@ use crate::rmapi_node;
 use core::ffi::c_void;
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::rmapi::memory::Object as MemoryObject;
+use nv_rs_core::uvm::external_map::MappingRange;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
@@ -79,6 +81,12 @@ fn free_children(children: *mut u32) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ExternalMapping {
+    range: MappingRange,
+    memory: MemoryObject,
+}
+
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
 /// version 3 (`v3`) a PDE4 page is the root.
 struct SysmemPageTree {
@@ -97,6 +105,8 @@ struct SysmemPageTree {
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
     /// directory's child index ([`PtPage::children`]) never goes stale.
     pages: KernelVec<PtPage>,
+    /// One native allocation pin per entry, installed before any PTE write.
+    external: KernelVec<Option<ExternalMapping>>,
 }
 
 impl SysmemPageTree {
@@ -112,6 +122,7 @@ impl SysmemPageTree {
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
+            external: KernelVec::new(),
         }
     }
 
@@ -224,6 +235,7 @@ impl SysmemPageTree {
             free_children(page.children);
         }
         self.pages.clear_and_free();
+        self.external.clear_and_free();
         if !dev.is_null() {
             unsafe { nv_rs_uvm_dev_put(dev) };
             self.dev = ptr::null_mut();
@@ -234,6 +246,101 @@ impl SysmemPageTree {
         self.active = false;
         self.globals_mapped = false;
         self.hold = TreeHold::Normal;
+    }
+
+    fn external_slot(&mut self) -> Option<usize> {
+        if let Some(slot) = self.external.iter().position(Option::is_none) {
+            Some(slot)
+        } else {
+            self.external.push(None)
+        }
+    }
+
+    /// The caller has stopped page walks and confirmed the invalidate (or all
+    /// devices have stopped). Keep failed ownership records for retry.
+    fn release_external_backing(&mut self) -> bool {
+        for slot in self.external.iter_mut() {
+            if let Some(map) = slot {
+                if !unsafe { rmapi_node::release_uvm_memory(&map.memory) } {
+                    return false;
+                }
+                *slot = None;
+            }
+        }
+        true
+    }
+
+    /// R620 external maps have one page size. Preflight all splits before PTE
+    /// writes; a middle split needs another allocation pin before mutation.
+    fn unmap_external_range(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
+        for map in self.external.iter().flatten() {
+            if let Err(st) = map.range.unmap(base, length) {
+                return Ok(st);
+            }
+        }
+        let count = self.external.len();
+        for index in 0..count {
+            let Some(map) = self.external.as_slice()[index] else {
+                continue;
+            };
+            let plan = match map.range.unmap(base, length) {
+                Ok(Some(plan)) => plan,
+                Ok(None) => continue,
+                Err(st) => return Ok(st),
+            };
+            // Reserve the right-hand record and its pin before clearing PTEs.
+            // Even a failed invalidate leaves both fragments owned and tracked.
+            let extra = if plan.left.is_some() && plan.right.is_some() {
+                let Some(slot) = self.external_slot() else {
+                    return Ok(status::NO_MEMORY);
+                };
+                if !unsafe { rmapi_node::clone_uvm_memory(&map.memory) } {
+                    return Ok(status::NO_MEMORY);
+                }
+                Some(slot)
+            } else {
+                None
+            };
+            self.unmap_range(plan.removed.start, plan.removed.length());
+            if !unsafe { rmapi_node::flush_gpu_tlb(self.gpu_id, self.root_phys) } {
+                if extra.is_some() && !unsafe { rmapi_node::release_uvm_memory(&map.memory) } {
+                    // The original full range still owns its pin. Track the extra
+                    // one separately so even an ownership failure is not forgotten.
+                    self.external.as_mut_slice()[extra.unwrap()] = Some(map);
+                }
+                return Err(Unavailable("external unmap invalidate failed"));
+            }
+            match (plan.left, plan.right) {
+                (Some(left), Some(right)) => {
+                    self.external.as_mut_slice()[index] =
+                        Some(ExternalMapping { range: left, ..map });
+                    self.external.as_mut_slice()[extra.unwrap()] = Some(ExternalMapping {
+                        range: right,
+                        ..map
+                    });
+                }
+                (Some(range), None) | (None, Some(range)) => {
+                    self.external.as_mut_slice()[index] = Some(ExternalMapping { range, ..map });
+                }
+                (None, None) => {
+                    if !unsafe { rmapi_node::release_uvm_memory(&map.memory) } {
+                        return Err(Unavailable("external allocation release failed"));
+                    }
+                    self.external.as_mut_slice()[index] = None;
+                }
+            }
+        }
+        Ok(status::OK)
+    }
+
+    fn has_small_table(&self, va: u64) -> bool {
+        let (i3, i2, i1, i0, _) = self.indices(va);
+        self.pde3(va)
+            .and_then(|p| self.find_child(p, i3))
+            .and_then(|p| self.find_child(p, i2))
+            .and_then(|p| self.find_child(p, i1))
+            .and_then(|p| self.find_child(p, i0))
+            .is_some()
     }
 
     /// The child-index array of directory `dir`; empty for a page table or an index past the
@@ -504,10 +611,9 @@ fn find_tree_by_client_and_gpu_mut(
         .find(|t| t.active && (t.token >> 32) as u32 == client)
 }
 
-/// UVM peer mapping into a GA10x pair's BAR1 window: system-memory-aperture PTEs to the owner's BAR1 bus address,
-/// uncached, without atomics (PCIe), pitch kind; 2 MiB PTEs where the VA, the bus address and the length allow (as
-/// nvdriver's own video-memory path and NVIDIA's UVM for external memory), 4 KiB at the edges. With 4 KiB tables for
-/// 20 GiB of peer memory the V100's stores into it ran at a quarter of the speed.
+/// Map the peer's BAR1 bus window with uncached system-aperture PTEs and
+/// disabled PCIe atomics. All segments use the preflight-selected page size;
+/// the owning transaction performs the checked invalidate or rollback.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn map_peer_bar1(
@@ -516,54 +622,203 @@ fn map_peer_bar1(
     bus: u64,
     length: u64,
     attributes: &MappingAttributes,
+    page_size: u64,
 ) -> NvStatus {
     let (p, _) =
         mmu_v2::decode_external_attrs(attributes.mapping_type, attributes.caching_type, false);
-    let p = if matches!(p, Protection::ReadWriteAtomic) {
-        Protection::ReadWrite
-    } else {
-        p
-    };
-    let mut cur = 0u64;
+    let p = mmu_v2::peer_protection(p, false);
+    let mut cur = 0;
     while cur < length {
-        if (base + cur) & (PAGE_2M - 1) == 0
-            && (bus + cur) & (PAGE_2M - 1) == 0
-            && length - cur >= PAGE_2M
-        {
-            let pte = mmu_v2::make_pte_4k_kind(bus + cur, false, p, false, mmu_v2::PTE_KIND_PITCH);
-            match tree.write_pte_2m(base + cur, pte) {
-                HugeMapResult::Mapped => {
-                    cur += PAGE_2M;
-                    continue;
-                }
-                HugeMapResult::NoMemory => {
-                    if cur > 0 {
-                        tree.unmap_range(base, cur);
-                        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-                    }
-                    return status::NO_MEMORY;
-                }
-                HugeMapResult::HasSubtable => {}
-            }
+        let pte = mmu_v2::make_pte_4k_kind(bus + cur, false, p, false, mmu_v2::PTE_KIND_PITCH);
+        let status = write_external_pte(tree, base + cur, pte, page_size);
+        if status != status::OK {
+            return status;
         }
-        if !tree.map_page_4k_kind(
-            base + cur,
-            bus + cur,
-            false,
-            p,
-            false,
-            mmu_v2::PTE_KIND_PITCH,
-        ) {
-            if cur > 0 {
-                tree.unmap_range(base, cur);
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            }
-            return status::NO_MEMORY;
-        }
-        cur += PAGE_4K;
+        cur += page_size;
     }
-    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
     status::OK
+}
+
+fn write_external_pte(tree: &mut SysmemPageTree, va: u64, pte: u64, page_size: u64) -> NvStatus {
+    if page_size == PAGE_2M {
+        match tree.write_pte_2m(va, pte) {
+            HugeMapResult::Mapped => status::OK,
+            HugeMapResult::NoMemory => status::NO_MEMORY,
+            HugeMapResult::HasSubtable => status::INVALID_STATE,
+        }
+    } else if tree.write_pte_4k(va, pte) {
+        status::OK
+    } else {
+        status::NO_MEMORY
+    }
+}
+
+/// Populate a registered mapping. The caller owns rollback, invalidation and
+/// its backing pin, including failures after only a prefix was written.
+#[inline(never)]
+fn map_external_pages(
+    tree: &mut SysmemPageTree,
+    slot: usize,
+    memory: &RmUserObject,
+    offset: u64,
+    attributes: &MappingAttributes,
+) -> NvStatus {
+    use nv_rs_core::rmapi::memory::Backing;
+    let map = tree.external.as_slice()[slot].unwrap();
+    let (base, length) = (map.range.start, map.range.length());
+    let mem_gpu = map.memory.gpu;
+    let (is_video, token, allocation_page, kind) = match map.memory.backing {
+        Backing::Video {
+            offset,
+            page,
+            pte_kind,
+            ..
+        } => (true, offset, page, u64::from(pte_kind)),
+        Backing::System { pages, .. } | Backing::UserPages { pages, .. } => {
+            (false, pages, PAGE_4K, 0)
+        }
+        _ => return status::INVALID_ARGUMENT,
+    };
+    let peer = is_video && tree.gpu_id != 0 && tree.gpu_id != mem_gpu;
+    let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
+        attributes.mapping_type,
+        attributes.caching_type,
+        is_video && !peer,
+    );
+    if peer {
+        cached = false;
+        let nvlink = unsafe {
+            rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu) > 0
+                && rmapi_node::nvlink_link_count(mem_gpu, tree.gpu_id) > 0
+        };
+        prot = mmu_v2::peer_protection(prot, nvlink);
+    }
+    let kind = if peer {
+        mmu_v2::PTE_KIND_PITCH
+    } else if attributes.format_type == 1 {
+        mmu_v2::PTE_KIND_GENERIC_16BX2
+    } else {
+        kind
+    };
+    if !is_video {
+        let mut cur = 0;
+        while cur < length {
+            let mut dma = 0;
+            if unsafe {
+                nv_rs_rmapi_os_page_dma(tree.gpu_id, token, (offset + cur) / PAGE_4K, &mut dma)
+            } != 0
+            {
+                return status::INVALID_ARGUMENT;
+            }
+            if !tree.map_page_4k_kind(base + cur, dma, false, prot, cached, kind) {
+                return status::NO_MEMORY;
+            }
+            cur += PAGE_4K;
+        }
+        return status::OK;
+    }
+    let mut page_size = if (allocation_page | base | length | offset) & (PAGE_2M - 1) == 0 {
+        PAGE_2M
+    } else {
+        PAGE_4K
+    };
+    let mut peer_id = None;
+    let preflight = unsafe {
+        rmapi_node::visit_video_range(
+            memory.client,
+            memory.object,
+            offset,
+            length,
+            |cur, phys, len| {
+                if (cur | phys | len) & (PAGE_4K - 1) != 0 {
+                    return Err(status::INVALID_ARGUMENT);
+                }
+                if (cur | phys | len) & (PAGE_2M - 1) != 0 {
+                    page_size = PAGE_4K;
+                }
+                if peer {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if let Some(route) =
+                        crate::gsp_route::ga10x_peer_bar1(tree.gpu_id, mem_gpu, phys, len)
+                    {
+                        let bus = route?;
+                        if bus & (PAGE_4K - 1) != 0 {
+                            return Err(status::INVALID_ADDRESS);
+                        }
+                        if bus & (PAGE_2M - 1) != 0 {
+                            page_size = PAGE_4K;
+                        }
+                        return Ok(());
+                    }
+                    if peer_id.is_none() {
+                        peer_id = Some(
+                            rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu)
+                                .ok_or(status::INVALID_STATE)?,
+                        );
+                    }
+                }
+                Ok(())
+            },
+        )
+    };
+    if let Err(st) = preflight {
+        return st;
+    }
+    if page_size == PAGE_2M {
+        let mut cur = 0;
+        while cur < length {
+            if tree.has_small_table(base + cur) {
+                page_size = PAGE_4K;
+                break;
+            }
+            cur += PAGE_2M;
+        }
+    }
+    tree.external.as_mut_slice()[slot]
+        .as_mut()
+        .unwrap()
+        .range
+        .page_size = page_size;
+    let result = unsafe {
+        rmapi_node::visit_video_range(
+            memory.client,
+            memory.object,
+            offset,
+            length,
+            |cur, phys, len| {
+                #[cfg(not(nv_rs_edu_guest))]
+                if peer {
+                    if let Some(route) =
+                        crate::gsp_route::ga10x_peer_bar1(tree.gpu_id, mem_gpu, phys, len)
+                    {
+                        let st =
+                            map_peer_bar1(tree, base + cur, route?, len, attributes, page_size);
+                        return if st == status::OK { Ok(()) } else { Err(st) };
+                    }
+                }
+                let pid = if peer {
+                    peer_id.ok_or(status::INVALID_STATE)?
+                } else {
+                    0
+                };
+                let mut seg_off = 0;
+                while seg_off < len {
+                    let pte = if peer {
+                        mmu_v2::make_pte_peer_4k_kind(phys + seg_off, pid, prot, cached, kind)
+                    } else {
+                        mmu_v2::make_pte_4k_kind(phys + seg_off, true, prot, cached, kind)
+                    };
+                    let st = write_external_pte(tree, base + cur + seg_off, pte, page_size);
+                    if st != status::OK {
+                        return Err(st);
+                    }
+                    seg_off += page_size;
+                }
+                Ok(())
+            },
+        )
+    };
+    result.err().unwrap_or(status::OK)
 }
 
 /// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
@@ -866,6 +1121,9 @@ impl Backend for KernelUvmBackend {
             if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
                 return Err(Unavailable("page-tree retirement invalidate failed"));
             }
+            if !tree.release_external_backing() {
+                return Err(Unavailable("page-tree allocation release failed"));
+            }
             tree.destroy();
         }
         Ok(())
@@ -909,198 +1167,52 @@ impl Backend for KernelUvmBackend {
         if st != status::OK {
             return Ok(st);
         }
-        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
-            (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
-        else {
-            return Ok(status::INVALID_ARGUMENT);
+        let range = match MappingRange::new(base, length, PAGE_4K) {
+            Ok(range) => range,
+            Err(st) => return Ok(st),
         };
-        if offset.checked_add(length).is_none_or(|end| end > size) {
-            return Ok(status::INVALID_ARGUMENT);
+        if offset & (PAGE_4K - 1) != 0 {
+            return Ok(status::INVALID_ADDRESS);
         }
         let Some(tree) = find_tree_mut(gpu_va_space) else {
             return Ok(status::INVALID_STATE);
         };
-        let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
-        let pte_is_video = is_video && !is_peer_vram;
-        let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
-            attributes.mapping_type,
-            attributes.caching_type,
-            pte_is_video,
-        );
-        if is_peer_vram {
-            // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
-            // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
-            // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
-            cached = false;
-            let has_nvlink = unsafe {
-                rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) > 0
-                    && rmapi_node::nvlink_link_count(mem_gpu_id, tree.gpu_id) > 0
-            };
-            prot = mmu_v2::peer_protection(prot, has_nvlink);
+        // Includes retained failed attempts which the core never published.
+        let st = tree.unmap_external_range(base, length)?;
+        if st != status::OK {
+            return Ok(st);
         }
-        let kind = if is_peer_vram {
-            mmu_v2::PTE_KIND_PITCH
-        } else if attributes.format_type == 1 {
-            mmu_v2::PTE_KIND_GENERIC_16BX2
-        } else {
-            u64::from(obj_pte_kind)
+        let Some(slot) = tree.external_slot() else {
+            return Ok(status::NO_MEMORY);
         };
-        if is_video {
-            if (base & (PAGE_4K - 1)) != 0
-                || (offset & (PAGE_4K - 1)) != 0
-                || (length & (PAGE_4K - 1)) != 0
-            {
-                return Ok(status::INVALID_ARGUMENT);
-            }
-            let mut peer_id: Option<u8> = None;
-            // Preflight all segments before writing any PTE: reject unaligned segments and
-            // resolve non-BAR1 peer-ID eligibility up front so a failing later segment cannot
-            // leave an earlier BAR1/P2P prefix mapped on this GPU.
-            let preflight = unsafe {
-                rmapi_node::visit_video_range(
-                    memory.client,
-                    memory.object,
-                    offset,
-                    length,
-                    |cur, seg_phys, seg_len| {
-                        if (cur & (PAGE_4K - 1)) != 0
-                            || (seg_phys & (PAGE_4K - 1)) != 0
-                            || (seg_len & (PAGE_4K - 1)) != 0
-                        {
-                            return Err(status::INVALID_ARGUMENT);
-                        }
-                        if is_peer_vram {
-                            #[cfg(not(nv_rs_edu_guest))]
-                            if let Some(route) = crate::gsp_route::ga10x_peer_bar1(
-                                tree.gpu_id,
-                                mem_gpu_id,
-                                seg_phys,
-                                seg_len,
-                            ) {
-                                return route.map(|_| ());
-                            }
-                            if peer_id.is_none() {
-                                let Some(pid) =
-                                    rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id)
-                                else {
-                                    return Err(status::INVALID_STATE);
-                                };
-                                peer_id = Some(pid);
-                            }
-                        }
-                        Ok(())
-                    },
-                )
-            };
-            if let Err(st) = preflight {
-                return Ok(st);
-            }
-            let mut wrote_non_bar1 = false;
-            let mut mapped_bytes = 0u64;
-            let map_res = unsafe {
-                rmapi_node::visit_video_range(
-                    memory.client,
-                    memory.object,
-                    offset,
-                    length,
-                    |cur, seg_phys, seg_len| {
-                        // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window,
-                        // system-memory PTEs (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
-                        #[cfg(not(nv_rs_edu_guest))]
-                        if is_peer_vram {
-                            if let Some(route) = crate::gsp_route::ga10x_peer_bar1(
-                                tree.gpu_id,
-                                mem_gpu_id,
-                                seg_phys,
-                                seg_len,
-                            ) {
-                                let bus = route?;
-                                let st = map_peer_bar1(tree, base + cur, bus, seg_len, attributes);
-                                return if st == status::OK {
-                                    mapped_bytes = mapped_bytes.saturating_add(seg_len);
-                                    Ok(())
-                                } else {
-                                    Err(st)
-                                };
-                            }
-                        }
-                        let pid = if is_peer_vram {
-                            peer_id.ok_or(status::INVALID_STATE)?
-                        } else {
-                            0
-                        };
-                        wrote_non_bar1 = true;
-                        let mut seg_off = 0u64;
-                        while seg_off < seg_len {
-                            let va = base + cur + seg_off;
-                            let phys = seg_phys + seg_off;
-                            if (va & (PAGE_2M - 1)) == 0
-                                && (phys & (PAGE_2M - 1)) == 0
-                                && (seg_len - seg_off) >= PAGE_2M
-                            {
-                                let pte = if is_peer_vram {
-                                    mmu_v2::make_pte_peer_4k_kind(phys, pid, prot, cached, kind)
-                                } else {
-                                    mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind)
-                                };
-                                match tree.write_pte_2m(va, pte) {
-                                    HugeMapResult::Mapped => {
-                                        seg_off += PAGE_2M;
-                                        mapped_bytes = mapped_bytes.saturating_add(PAGE_2M);
-                                        continue;
-                                    }
-                                    HugeMapResult::NoMemory => return Err(status::NO_MEMORY),
-                                    HugeMapResult::HasSubtable => {}
-                                }
-                            }
-                            let mapped = if is_peer_vram {
-                                let pte =
-                                    mmu_v2::make_pte_peer_4k_kind(phys, pid, prot, cached, kind);
-                                tree.write_pte_4k(va, pte)
-                            } else {
-                                tree.map_page_4k_kind(va, phys, true, prot, cached, kind)
-                            };
-                            if !mapped {
-                                return Err(status::NO_MEMORY);
-                            }
-                            seg_off += PAGE_4K;
-                            mapped_bytes = mapped_bytes.saturating_add(PAGE_4K);
-                        }
-                        Ok(())
-                    },
-                )
-            };
-            if let Err(st) = map_res {
-                if mapped_bytes > 0 {
-                    tree.unmap_range(base, mapped_bytes);
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-                }
-                return Ok(st);
-            }
-            if wrote_non_bar1 {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            }
-            return Ok(status::OK);
+        let object = match unsafe { rmapi_node::retain_uvm_memory(memory.client, memory.object) } {
+            Ok(object) => object,
+            Err(st) => return Ok(st),
+        };
+        tree.external.as_mut_slice()[slot] = Some(ExternalMapping {
+            range,
+            memory: object,
+        });
+        let mut st = if offset
+            .checked_add(length)
+            .is_none_or(|end| end > object.size)
+        {
+            status::INVALID_ARGUMENT
+        } else {
+            map_external_pages(tree, slot, memory, offset, attributes)
+        };
+        if st == status::OK && !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+            st = status::INVALID_STATE;
         }
-        let start_page = offset / PAGE_4K;
-        let mut cur = 0u64;
-        while cur < length {
-            let va = base + cur;
-            let page_idx = cur / PAGE_4K;
-            let mut p = 0u64;
-            if unsafe {
-                nv_rs_rmapi_os_page_dma(tree.gpu_id, token_or_vram, start_page + page_idx, &mut p)
-            } != 0
-            {
-                return Ok(status::INVALID_ARGUMENT);
+        if st != status::OK {
+            // Clear the entire attempted range, even if failure occurred inside
+            // the current segment or before a sysmem DMA lookup completed.
+            let cleanup = tree.unmap_external_range(base, length)?;
+            if cleanup != status::OK {
+                return Ok(cleanup);
             }
-            if !tree.map_page_4k_kind(va, p, false, prot, cached, kind) {
-                return Ok(status::NO_MEMORY);
-            }
-            cur += PAGE_4K;
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-        Ok(status::OK)
+        Ok(st)
     }
 
     fn unmap_external(
@@ -1108,14 +1220,12 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         base: u64,
         length: u64,
-    ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
-            tree.unmap_range(base, length);
-            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
-                return Err(Unavailable("external unmap invalidate failed"));
-            }
+    ) -> Result<NvStatus, Unavailable> {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            tree.unmap_external_range(base, length)
+        } else {
+            Ok(status::OK)
         }
-        Ok(())
     }
 
     fn retain_channel(
@@ -2139,6 +2249,9 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         for tree in trees.iter_mut() {
             if tree.active {
+                if !tree.release_external_backing() {
+                    return;
+                }
                 tree.destroy();
             } else {
                 for page in tree.pages.iter() {

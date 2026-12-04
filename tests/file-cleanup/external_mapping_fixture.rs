@@ -1,0 +1,457 @@
+//! Real page tables, native memory pins and external-map transactions; scripted hardware.
+#![allow(dead_code)]
+use nv_rs_abi::NvStatus;
+use nv_rs_core::rmapi::memory::{
+    self, Backing, MappingContext, Object as MemoryObject, OsMemory, OsToken,
+};
+use nv_rs_core::rmapi::slab::{RmAlloc, SlotStorage, VecStorage};
+use nv_rs_core::uvm::external_map::MappingRange;
+use nv_rs_core::uvm::gpu_ops::Unavailable;
+use nv_rs_core::uvm::ioctl::MappingAttributes;
+use nv_rs_core::uvm::va_space::{Protection, RmUserObject, TreeHold};
+use nv_rs_core::uvm::{mmu_v2, mmu_v3, status};
+use std::{cell::RefCell, collections::HashMap, ffi::c_void, mem, ptr, slice};
+mod kernel_vec;
+use kernel_vec::KernelVec;
+const PAGE_4K: u64 = 4096;
+const PAGE_2M: u64 = 2 * 1024 * 1024;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HugeMapResult {
+    Mapped,
+    HasSubtable,
+    NoMemory,
+}
+#[derive(Default)]
+struct World {
+    events: Vec<&'static str>,
+    allocations: HashMap<usize, usize>,
+    flush_fail: bool,
+    pin_fail: bool,
+    vector_fail: bool,
+    dma_fail_at: Option<u64>,
+    pt_fail_after: Option<usize>,
+    pt_allocs: usize,
+}
+thread_local! { static WORLD:RefCell<World>=RefCell::new(World::default()); }
+fn event(e: &'static str) {
+    WORLD.with(|w| w.borrow_mut().events.push(e));
+}
+fn events() -> Vec<&'static str> {
+    WORLD.with(|w| w.borrow().events.clone())
+}
+struct Host;
+struct Slots<T>(Vec<Option<T>>);
+struct Values<T>(Vec<T>);
+impl RmAlloc for Host {
+    type Slots<T> = Slots<T>;
+    type Vec<T> = Values<T>;
+}
+impl<T> SlotStorage<T> for Slots<T> {
+    const EMPTY: Self = Self(Vec::new());
+    fn as_slice(&self) -> &[Option<T>] {
+        &self.0
+    }
+    fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+        &mut self.0
+    }
+    fn push_none(&mut self) -> Option<usize> {
+        if WORLD.with(|w| w.borrow().pin_fail) {
+            return None;
+        }
+        let i = self.0.len();
+        self.0.push(None);
+        Some(i)
+    }
+}
+impl<T> VecStorage<T> for Values<T> {
+    const EMPTY: Self = Self(Vec::new());
+    fn as_slice(&self) -> &[T] {
+        &self.0
+    }
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.0
+    }
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+    fn try_push(&mut self, v: T) -> bool {
+        self.0.push(v);
+        true
+    }
+}
+struct Classes {
+    memory: memory::Table<Host>,
+}
+struct Node {
+    classes: Classes,
+}
+struct KernelOs;
+include!("os.inc");
+static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
+static mut CURRENT_UVM_FILE: usize = 7;
+static mut CURRENT_TREE: *mut SysmemPageTree = ptr::null_mut();
+mod rmapi_node {
+    use super::*;
+    include!("rm.inc");
+    pub unsafe fn flush_gpu_tlb(_: u32, _: u64) -> bool {
+        event("flush");
+        !WORLD.with(|w| w.borrow().flush_fail)
+    }
+    pub unsafe fn uvm_may_use_rm_object(_: i32, _: u32, _: u32) -> NvStatus {
+        status::OK
+    }
+    pub unsafe fn nvlink_link_count(_: u32, _: u32) -> u32 {
+        0
+    }
+    pub unsafe fn ensure_p2p_peer_id(_: u32, _: u32) -> Option<u8> {
+        Some(0)
+    }
+}
+mod gsp_route {
+    use super::*;
+    pub fn ga10x_kind(_: u32, p: u64) -> u64 {
+        p
+    }
+    pub fn ga10x_peer_bar1(_: u32, _: u32, phys: u64, _: u64) -> Option<Result<u64, NvStatus>> {
+        Some(Ok(0x100000000 + phys))
+    }
+}
+fn v3_tables(_: u32) -> bool {
+    false
+}
+fn find_tree_mut(_: u64) -> Option<&'static mut SysmemPageTree> {
+    unsafe { CURRENT_TREE.as_mut() }
+}
+struct Backend;
+include!("uvm.inc");
+unsafe fn nv_rs_uvm_dev_get(_: u32) -> *mut c_void {
+    ptr::without_provenance_mut(1)
+}
+unsafe fn nv_rs_uvm_dev_put(_: *mut c_void) {}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void {
+    if WORLD.with(|w| w.borrow().vector_fail) {
+        return ptr::null_mut();
+    }
+    let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
+    let p = unsafe { std::alloc::alloc_zeroed(layout) };
+    WORLD.with(|w| w.borrow_mut().allocations.insert(p as usize, size));
+    p.cast()
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nv_rs_uvm_kvfree(p: *mut c_void) {
+    let size = WORLD.with(|w| w.borrow_mut().allocations.remove(&(p as usize)).unwrap());
+    unsafe {
+        std::alloc::dealloc(
+            p.cast(),
+            std::alloc::Layout::from_size_align(size, 8).unwrap(),
+        )
+    };
+}
+unsafe fn nv_rs_uvm_alloc_pt_page_for_dev(
+    _: *mut c_void,
+    dma: *mut u64,
+    cpu: *mut *mut c_void,
+) -> i32 {
+    let fail = WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        let i = w.pt_allocs;
+        w.pt_allocs += 1;
+        w.pt_fail_after.is_some_and(|n| i >= n)
+    });
+    if fail {
+        return -12;
+    }
+    unsafe {
+        let p = nv_rs_uvm_kvzalloc(4096);
+        *cpu = p;
+        *dma = p as u64;
+        if p.is_null() {
+            -12
+        } else {
+            0
+        }
+    }
+}
+unsafe fn nv_rs_uvm_free_pt_page_for_dev(_: *mut c_void, p: *mut c_void, _: u64) {
+    unsafe { nv_rs_uvm_kvfree(p) }
+}
+unsafe fn nv_rs_uvm_write64(p: *mut c_void, off: u32, v: u64) {
+    event("pte");
+    unsafe { p.byte_add(off as usize).cast::<u64>().write(v) }
+}
+unsafe fn nv_rs_uvm_write32(p: *mut c_void, off: u32, v: u32) {
+    unsafe { p.byte_add(off as usize).cast::<u32>().write(v) }
+}
+unsafe fn nv_rs_rmapi_os_page_dma(_: u32, _: u64, page: u64, out: *mut u64) -> u32 {
+    if WORLD.with(|w| w.borrow().dma_fail_at == Some(page)) {
+        return 1;
+    }
+    unsafe {
+        *out = 0x20000000 + page * PAGE_4K;
+    }
+    0
+}
+fn object(video: bool) -> MemoryObject {
+    MemoryObject {
+        client: 1,
+        handle: 2,
+        gpu: 2,
+        size: 3 * PAGE_2M,
+        p2p: 0,
+        duped: false,
+        backing: if video {
+            Backing::Video {
+                offset: 0,
+                bytes: 3 * PAGE_2M,
+                page: PAGE_2M,
+                pte_kind: 0,
+                scatter_id: 0,
+            }
+        } else {
+            Backing::System {
+                pages: 42,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: false,
+                kernel_mapped: false,
+            }
+        },
+    }
+}
+fn request() -> RmUserObject {
+    RmUserObject {
+        control_fd: 1,
+        client: 1,
+        object: 2,
+    }
+}
+fn attrs() -> MappingAttributes {
+    MappingAttributes {
+        gpu_uuid: [0; 16],
+        mapping_type: 0,
+        caching_type: 0,
+        format_type: 0,
+        element_bits: 0,
+        compression_type: 0,
+    }
+}
+fn with_tree(video: bool, run: impl FnOnce(&mut SysmemPageTree, &mut Node)) {
+    WORLD.with(|w| *w.borrow_mut() = World::default());
+    let mut node = Node {
+        classes: Classes {
+            memory: memory::Table::new(),
+        },
+    };
+    node.classes.memory.insert(object(video)).unwrap();
+    let mut tree = SysmemPageTree::new();
+    unsafe {
+        RMAPI_NODE_PTR = &mut node;
+        CURRENT_TREE = &mut tree;
+    }
+    assert!(tree.init(1, 1));
+    run(&mut tree, &mut node);
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        w.flush_fail = false;
+        w.vector_fail = false;
+        w.pin_fail = false;
+    });
+    assert!(tree.release_external_backing());
+    tree.destroy();
+    assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
+    unsafe {
+        RMAPI_NODE_PTR = ptr::null_mut();
+        CURRENT_TREE = ptr::null_mut();
+    }
+}
+fn raw_pde(tree: &SysmemPageTree, va: u64) -> u64 {
+    let (i3, i2, i1, i0, _) = tree.indices(va);
+    let p2 = tree.find_child(tree.pde3(va).unwrap(), i3).unwrap();
+    let p1 = tree.find_child(p2, i2).unwrap();
+    let p0 = tree.find_child(p1, i1).unwrap();
+    unsafe {
+        tree.pages.as_slice()[p0]
+            .cpu
+            .byte_add(usize::from(i0) * 16)
+            .cast::<u64>()
+            .read()
+    }
+}
+fn raw_small_pte(tree: &SysmemPageTree, va: u64) -> u64 {
+    let (i3, i2, i1, i0, ip) = tree.indices(va);
+    let p2 = tree.find_child(tree.pde3(va).unwrap(), i3).unwrap();
+    let p1 = tree.find_child(p2, i2).unwrap();
+    let p0 = tree.find_child(p1, i1).unwrap();
+    let pt = tree.find_child(p0, i0).unwrap();
+    unsafe {
+        tree.pages.as_slice()[pt]
+            .cpu
+            .byte_add(usize::from(ip) * 8)
+            .cast::<u64>()
+            .read()
+    }
+}
+fn main() {
+    // Real 2 MiB leaf: invalid partial split performs no write/flush; aligned
+    // middle split retains two pins after the user's original handle closes.
+    with_tree(true, |tree, node| {
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_2M, 0, &attrs()),
+            Ok(status::OK)
+        );
+        assert_eq!(
+            tree.external.as_slice()[0].unwrap().range.page_size,
+            PAGE_2M
+        );
+        assert_ne!(raw_pde(tree, 2 * PAGE_2M), 0);
+        let before = events().len();
+        assert_eq!(
+            tree.unmap_external_range(PAGE_2M + 4096, 4096),
+            Ok(status::INVALID_ADDRESS)
+        );
+        assert_eq!(events().len(), before);
+        let obj = node.classes.memory.remove(1, 2).unwrap();
+        assert!(node.classes.memory.has_backing_ref(obj.gpu, obj.backing));
+        assert_eq!(
+            tree.unmap_external_range(2 * PAGE_2M, PAGE_2M),
+            Ok(status::OK)
+        );
+        assert_eq!(raw_pde(tree, 2 * PAGE_2M), 0);
+        assert_ne!(raw_pde(tree, PAGE_2M), 0);
+        assert_ne!(raw_pde(tree, 3 * PAGE_2M), 0);
+        assert_eq!(tree.external.iter().flatten().count(), 2);
+        assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_2M), Ok(status::OK));
+        assert!(node.classes.memory.has_backing_ref(obj.gpu, obj.backing));
+        assert_eq!(
+            tree.unmap_external_range(3 * PAGE_2M, PAGE_2M),
+            Ok(status::OK)
+        );
+        assert!(!node.classes.memory.has_backing_ref(obj.gpu, obj.backing));
+    });
+    // Failed invalidate keeps the original span and allocation; retry releases
+    // system pages once, after the flush, even without a live user handle.
+    with_tree(false, |tree, node| {
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_4K, 0, &attrs()),
+            Ok(status::OK)
+        );
+        let obj = node.classes.memory.remove(1, 2).unwrap();
+        WORLD.with(|w| w.borrow_mut().flush_fail = true);
+        assert!(tree
+            .unmap_external_range(PAGE_2M + PAGE_4K, PAGE_4K)
+            .is_err());
+        assert_eq!(tree.external.iter().flatten().count(), 1);
+        assert_eq!(
+            tree.external.as_slice()[0].unwrap().range.length(),
+            3 * PAGE_4K
+        );
+        assert!(node.classes.memory.has_backing_ref(obj.gpu, obj.backing));
+        assert!(!events().contains(&"free_pages"));
+        WORLD.with(|w| w.borrow_mut().flush_fail = false);
+        assert_eq!(
+            tree.unmap_external_range(PAGE_2M, 3 * PAGE_4K),
+            Ok(status::OK)
+        );
+        let e = events();
+        assert_eq!(e.iter().filter(|&&s| s == "free_pages").count(), 1);
+        assert!(
+            e.iter().rposition(|&s| s == "flush").unwrap()
+                < e.iter().position(|&s| s == "free_pages").unwrap()
+        );
+    });
+    // Failed sysmem DMA lookup after a prefix: failed cleanup is retained and
+    // a later overlapping map must retire it before publishing a replacement.
+    with_tree(false, |tree, node| {
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.dma_fail_at = Some(1);
+            w.flush_fail = true;
+        });
+        assert!(Backend
+            .map_external(1, &request(), PAGE_2M, 3 * PAGE_4K, 0, &attrs())
+            .is_err());
+        assert_eq!(tree.external.iter().flatten().count(), 1);
+        assert!(node
+            .classes
+            .memory
+            .has_backing_ref(2, object(false).backing));
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.dma_fail_at = None;
+            w.flush_fail = false;
+        });
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_4K, 0, &attrs()),
+            Ok(status::OK)
+        );
+        assert_eq!(tree.external.iter().flatten().count(), 1);
+    });
+    // Existing small tables choose uniform 4 KiB mappings rather than silently
+    // mixing leaf sizes. A valid small-page unmap really clears that PTE.
+    with_tree(true, |tree, _| {
+        assert!(tree.map_page_4k(PAGE_2M, 0x1000, true, Protection::ReadWrite, false));
+        tree.unmap_range(PAGE_2M, PAGE_2M);
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_2M, 0, &attrs()),
+            Ok(status::OK)
+        );
+        assert_eq!(
+            tree.external.as_slice()[0].unwrap().range.page_size,
+            PAGE_4K
+        );
+        assert_ne!(raw_small_pte(tree, PAGE_2M + PAGE_4K), 0);
+        assert_eq!(
+            tree.unmap_external_range(PAGE_2M + PAGE_4K, PAGE_4K),
+            Ok(status::OK)
+        );
+        assert_eq!(raw_small_pte(tree, PAGE_2M + PAGE_4K), 0);
+        assert_ne!(raw_small_pte(tree, PAGE_2M), 0);
+        assert_ne!(raw_small_pte(tree, PAGE_2M + 2 * PAGE_4K), 0);
+    });
+    // Pin/record OOM and page-table OOM cannot publish an unowned PTE.
+    with_tree(true, |tree, _| {
+        WORLD.with(|w| w.borrow_mut().vector_fail = true);
+        let before = events().len();
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M, PAGE_2M, 0, &attrs()),
+            Ok(status::NO_MEMORY)
+        );
+        assert_eq!(events().len(), before);
+        assert_eq!(tree.external.iter().flatten().count(), 0);
+    });
+    with_tree(true, |tree, _| {
+        WORLD.with(|w| w.borrow_mut().pin_fail = true);
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M, PAGE_2M, 0, &attrs()),
+            Ok(status::NO_MEMORY)
+        );
+        assert_eq!(tree.external.iter().flatten().count(), 0);
+    });
+    with_tree(false, |tree, node| {
+        WORLD.with(|w| w.borrow_mut().pt_fail_after = Some(5));
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M - PAGE_4K, 3 * PAGE_4K, 0, &attrs()),
+            Ok(status::NO_MEMORY)
+        );
+        assert_eq!(tree.external.iter().flatten().count(), 0);
+        let obj = node.classes.memory.remove(1, 2).unwrap();
+        assert!(!node.classes.memory.has_backing_ref(obj.gpu, obj.backing));
+    });
+    with_tree(true, |tree, _| {
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_2M, 0, &attrs()),
+            Ok(status::OK)
+        );
+        WORLD.with(|w| w.borrow_mut().pin_fail = true);
+        let before = events().len();
+        assert_eq!(
+            tree.unmap_external_range(2 * PAGE_2M, PAGE_2M),
+            Ok(status::NO_MEMORY)
+        );
+        assert_eq!(events().len(), before);
+        assert_ne!(raw_pde(tree, 2 * PAGE_2M), 0);
+        assert_eq!(tree.external.iter().flatten().count(), 1);
+    });
+    println!("external mapping production fixtures passed: pins, close-before-unmap, real 2M/4K walker, split, invalidate failure/retry, partial DMA/PT failure, allocation OOM and overlapping replacement");
+}

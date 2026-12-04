@@ -219,7 +219,7 @@ pub trait Backend {
         gpu_va_space: u64,
         base: u64,
         length: u64,
-    ) -> Result<(), Unavailable>;
+    ) -> Result<NvStatus, Unavailable>;
     /// `nvUvmInterfaceRetainChannel`.
     fn retain_channel(
         &mut self,
@@ -1094,7 +1094,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         for entry in self.maps.iter_mut() {
             if let Some(map) = entry.filter(|map| map.gpu == gpu) {
                 if !keep {
-                    backend.unmap_external(token, map.start, map.end - map.start + 1)?;
+                    if backend.unmap_external(token, map.start, map.end - map.start + 1)?
+                        != status::OK
+                    {
+                        return Err(Unavailable("external mapping retirement rejected"));
+                    }
                 }
                 *entry = None;
             }
@@ -1215,15 +1219,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::NO_MEMORY;
                 break;
             };
-            result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
-            if result != status::OK {
-                break;
-            }
+            // Keep the attempted range visible if the backend cannot confirm
+            // rollback. A later FREE/unmap must retire it before VA reuse.
             self.maps[slot] = Some(ExternalMap {
                 gpu: gpu.id,
                 start: base,
                 end,
             });
+            result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
+            if result != status::OK {
+                self.maps[slot] = None;
+                break;
+            }
             mapped |= 1 << gpu.id;
         }
         if result != status::OK {
@@ -1235,7 +1242,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     continue;
                 };
                 if let Some(token) = self.gpu_va_space(map.gpu) {
-                    backend.unmap_external(token, map.start, map.end - map.start + 1)?;
+                    let st = backend.unmap_external(token, map.start, map.end - map.start + 1)?;
+                    if st != status::OK {
+                        return Ok(st);
+                    }
                 }
                 self.maps[slot] = None;
             }
@@ -1267,7 +1277,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         continue;
                     };
                     if let Some(token) = self.gpu_va_space(map.gpu) {
-                        backend.unmap_external(token, map.start, map.end - map.start + 1)?;
+                        let st =
+                            backend.unmap_external(token, map.start, map.end - map.start + 1)?;
+                        if st != status::OK {
+                            return Ok(st);
+                        }
                     }
                     self.maps[slot] = None;
                 }
@@ -1315,7 +1329,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 let Some(free_slot) = self.maps.iter().position(Option::is_none) else {
                     return Ok(status::NO_MEMORY);
                 };
-                backend.unmap_external(token, unmap_start, unmap_len)?;
+                let st = backend.unmap_external(token, unmap_start, unmap_len)?;
+                if st != status::OK {
+                    return Ok(st);
+                }
                 self.maps[slot] = Some(ExternalMap {
                     gpu: gpu_id,
                     start: map.start,
@@ -1328,7 +1345,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 });
             } else if map.start < base {
                 // Trim right tail: keep [map.start, base - 1].
-                backend.unmap_external(token, unmap_start, unmap_len)?;
+                let st = backend.unmap_external(token, unmap_start, unmap_len)?;
+                if st != status::OK {
+                    return Ok(st);
+                }
                 self.maps[slot] = Some(ExternalMap {
                     gpu: gpu_id,
                     start: map.start,
@@ -1336,7 +1356,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 });
             } else if map.end > end {
                 // Trim left head: keep [end + 1, map.end].
-                backend.unmap_external(token, unmap_start, unmap_len)?;
+                let st = backend.unmap_external(token, unmap_start, unmap_len)?;
+                if st != status::OK {
+                    return Ok(st);
+                }
                 self.maps[slot] = Some(ExternalMap {
                     gpu: gpu_id,
                     start: end + 1,
@@ -1344,7 +1367,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 });
             } else {
                 // Fully covered by [base, end].
-                backend.unmap_external(token, map.start, map.end - map.start + 1)?;
+                let st = backend.unmap_external(token, map.start, map.end - map.start + 1)?;
+                if st != status::OK {
+                    return Ok(st);
+                }
                 self.maps[slot] = None;
             }
         }

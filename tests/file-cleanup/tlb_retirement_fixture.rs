@@ -296,7 +296,20 @@ mod uvm {
         gpu_id: u32,
         root_phys: u64,
     }
+    type NvStatus = u32;
     impl SysmemPageTree {
+        // External ownership is exercised by verify_external_mapping.py. This
+        // older fixture keeps only the wrapper's propagation boundary mocked.
+        fn unmap_external_range(&mut self, base: u64, len: u64) -> Result<NvStatus, Unavailable> {
+            self.unmap_range(base, len);
+            if !unsafe { rmapi_node::flush_gpu_tlb(self.gpu_id, self.root_phys) } {
+                return Err(Unavailable("external unmap invalidate failed"));
+            }
+            Ok(status::OK)
+        }
+        fn release_external_backing(&mut self) -> bool {
+            true
+        }
         fn unmap_range(&self, base: u64, len: u64) {
             event(format!("unmap:{}:{base}:{len}", self.gpu_id));
         }
