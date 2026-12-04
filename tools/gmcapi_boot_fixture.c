@@ -7,6 +7,28 @@
 #include "nvkv/nvkv.h"
 #include "gmcapi/gmcapi_gsp_config.h"
 #include "class/cl2080_notification.h"
+#include "gpu/gsp/gsp_fw_heap.h"
+#include "gsp/gsp_fw_wpr_meta_v1.h"
+#include "libos_init_args.h"
+
+_Static_assert(sizeof(GspFwWprMetaV1) == 256, "WPR V1 size changed");
+_Static_assert(offsetof(GspFwWprMetaV1, sysmemAddrOfRadix3Elf) == 0x10, "WPR image");
+_Static_assert(offsetof(GspFwWprMetaV1, nonWprHeapOffset) == 0x60, "WPR nonprotected heap");
+_Static_assert(offsetof(GspFwWprMetaV1, gspFwHeapSize) == 0x80, "WPR heap size");
+_Static_assert(offsetof(GspFwWprMetaV1, frtsOffset) == 0x98, "WPR FRTS");
+_Static_assert(offsetof(GspFwWprMetaV1, reserved1) == 0xd0, "WPR padding");
+_Static_assert(offsetof(GspFwWprMetaV1, sysmemAddrOfCrashReportQueue) == 0xe0, "WPR crash queue");
+_Static_assert(offsetof(GspFwWprMetaV1, reserved2) == 0xec, "WPR padding 2");
+_Static_assert(offsetof(GspFwWprMetaV1, gspFwHeapVfPartitionCount) == 0xf0, "WPR VFs");
+_Static_assert(offsetof(GspFwWprMetaV1, flags) == 0xf1, "WPR flags");
+_Static_assert(offsetof(GspFwWprMetaV1, pagingConfig) == 0xf2, "WPR paging");
+_Static_assert(offsetof(GspFwWprMetaV1, reserved3) == 0xf4, "WPR padding 3");
+_Static_assert(offsetof(GspFwWprMetaV1, verified) == 0xf8, "WPR verification");
+_Static_assert(sizeof(LibosMemoryRegionInitArgument) == 32, "LibOS size");
+_Static_assert(offsetof(LibosMemoryRegionInitArgument, pa) == 8, "LibOS address");
+_Static_assert(offsetof(LibosMemoryRegionInitArgument, size) == 16, "LibOS bytes");
+_Static_assert(offsetof(LibosMemoryRegionInitArgument, kind) == 24, "LibOS kind");
+_Static_assert(offsetof(LibosMemoryRegionInitArgument, loc) == 25, "LibOS location");
 
 #define NVKV_PREFIX NVGMC_SC
 int main(void)
@@ -54,8 +76,16 @@ int main(void)
     NvU64 n = NVKV_END(&ctx);
     if (n > 128) return 1;
     for (NvU64 i = 0; i < n; i++) printf("%s\"%016llx\"", i ? "," : "", (unsigned long long)words[i]);
-    printf("],\"engines\":[%u,%u,%u,%u,%u]}\n",
+    printf("],\"engines\":[%u,%u,%u,%u,%u]",
            NV2080_ENGINE_TYPE_GR0, NV2080_ENGINE_TYPE_COPY2,
            NV2080_ENGINE_TYPE_COPY10, NV2080_ENGINE_TYPE_NVDEC0, NV2080_ENGINE_TYPE_NVENC3);
+    /* 8 GiB target GPUs; round per-GB and channel backing to MiB as NVIDIA does. */
+    const unsigned perGbMb = (8 * GSP_FW_HEAP_PARAM_SIZE_PER_GB + (1 << 20) - 1) >> 20;
+    const unsigned clientMb = (GSP_FW_HEAP_PARAM_CLIENT_ALLOC_SIZE + (1 << 20) - 1) >> 20;
+    const unsigned baseMb = (GSP_FW_HEAP_PARAM_BASE_RM_SIZE_TU10X >> 20) + perGbMb + clientMb;
+    printf(",\"wpr_v1_bytes\":%zu,\"libos_bytes\":%zu,\"heap_mib\":[%u,%u]}\n",
+           sizeof(GspFwWprMetaV1), sizeof(LibosMemoryRegionInitArgument),
+           baseMb + (GSP_FW_HEAP_PARAM_OS_SIZE_LIBOS2 >> 20) + (GSP_FW_HEAP_PARAM_UCODE_RECLAIM_TU10X >> 20),
+           baseMb + (GSP_FW_HEAP_PARAM_OS_SIZE_LIBOS3_BAREMETAL >> 20) + (GSP_FW_HEAP_PARAM_UCODE_RECLAIM_GA10X >> 20));
     return 0;
 }

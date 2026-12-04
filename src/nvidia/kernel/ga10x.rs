@@ -1380,9 +1380,10 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         }
     }
     // reserve a slot first: a second boot cannot take it, and readers do not see it until it is complete
-    let slot = SLOTS
+    let (runtime_instance, slot) = SLOTS
         .iter()
-        .find(|s| {
+        .enumerate()
+        .find(|(_, s)| {
             s.state
                 .compare_exchange(FREE, BOOTING, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
@@ -1411,7 +1412,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         if g.scratch.is_null() {
             return Err((ENOMEM, false, 0));
         }
-        g.gsp = ga10x_gsp::boot(pci)
+        // This reserved runtime slot is unique until firmware has stopped. It
+        // is the GSP instance, not the PCI ID or a later client-attach index.
+        g.gsp = ga10x_gsp::boot(pci, runtime_instance as u32)
             .inspect_err(|_| ga10x_gsp::free(g.scratch))?
             .into_raw();
         if let Err(e) = g.boot_rm() {

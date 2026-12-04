@@ -853,13 +853,28 @@ impl FbLayout {
     /// OS carveout (LibOS3 22 MiB, Turing's LibOS2 0) + 8 MiB + 96 KiB per GB of FB + 96 MiB of client allocations,
     /// at least 88 MiB (LibOS2 64 MiB), and inside the 256 MiB at the top of FB the VBIOS scrubbed.
     pub fn place_wpr2(&mut self, boot_size: u64, elf_size: u64, libos2: bool) -> Result<()> {
+        self.place_wpr2_for_abi(boot_size, elf_size, libos2, GspAbiVersion::R580)
+    }
+
+    /// R620 external microcode needs a reclaim reserve in the WPR heap and
+    /// changes the LibOS3 OS carveout. NVIDIA 620.85.02 gsp_fw_heap.h and
+    /// _kgspCalculateFwHeapSize; retain R580 sizing on the existing path.
+    pub fn place_wpr2_for_abi(
+        &mut self,
+        boot_size: u64,
+        elf_size: u64,
+        libos2: bool,
+        abi: GspAbiVersion,
+    ) -> Result<()> {
         let gb = self.fb_size.div_ceil(1 << 30);
-        let (carveout, min) = if libos2 {
-            (0, 64u64 << 20)
-        } else {
-            (22u64 << 20, 88u64 << 20)
+        let (carveout, min, reclaim) = match (abi, libos2) {
+            (GspAbiVersion::R580, true) => (0, 64u64 << 20, 0),
+            (GspAbiVersion::R580, false) => (22u64 << 20, 88u64 << 20, 0),
+            (GspAbiVersion::R620, true) => (0, 28u64 << 20, 7u64 << 20),
+            (GspAbiVersion::R620, false) => (7u64 << 20, 37u64 << 20, 55u64 << 20),
         };
         let heap = (carveout
+            + reclaim
             + (8u64 << 20)
             + align_up((96u64 << 10) * gb, 1 << 20)
             + align_up((48u64 << 10) * 2048, 1 << 20))
@@ -1824,6 +1839,24 @@ mod tests {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00,
     ];
+
+    #[test]
+    fn r620_heap_accounts_for_microcode_reclaim() {
+        // Independently derived with the pinned vendor header in gmcapi_boot_fixture.c.
+        for (libos2, expected_mib) in [(true, 112u64), (false, 167u64)] {
+            let mut layout = fb_layout(8192, 0).unwrap();
+            layout
+                .place_wpr2_for_abi(0x6000, 0x1000000, libos2, GspAbiVersion::R620)
+                .unwrap();
+            assert_eq!(layout.heap_size, expected_mib << 20);
+            assert!(layout.nonwpr_addr >= layout.fb_size - (256 << 20));
+            assert_eq!(layout.nonwpr_size, 1 << 20);
+            assert!(layout.heap_addr + layout.heap_size <= layout.elf_addr);
+            let mut legacy = fb_layout(8192, 0).unwrap();
+            legacy.place_wpr2(0x6000, 0x1000000, libos2).unwrap();
+            assert_eq!(legacy.heap_size, (if libos2 { 105 } else { 127 }) << 20);
+        }
+    }
 
     #[test]
     fn rmargs_620_matches_nvidia_layout_and_requires_bindata() {

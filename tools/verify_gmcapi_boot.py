@@ -43,7 +43,9 @@ static inline size_t portStringLengthSafe(const char *s, size_t max) {
         executable = temp / "fixture"
         includes = [temp, *[args.nvidia / p for p in (
             "src/common/sdk/nvidia/inc", "src/nvidia/inc/libraries",
-            "src/nvidia/interface", "src/nvidia/inc/kernel", "src/common/inc")]]
+            "src/nvidia/interface", "src/nvidia/inc/kernel", "src/common/inc",
+            "src/nvidia/arch/nvalloc/common/inc", "src/common/uproc/os/common/include",
+            "src/nvidia/generated")]]
         subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
                         *[f"-I{p}" for p in includes], str(fixture), "-o", str(executable)], check=True)
         actual = json.loads(subprocess.check_output([str(executable)], text=True))
@@ -63,12 +65,17 @@ static inline size_t portStringLengthSafe(const char *s, size_t max) {
         "rmargs_layout": (actual["rmargs_size"], actual["bindata_offset"]) == (200, 152),
         "static_words": static == [int(w, 16) for w in actual["static_words_hex"]],
         "public_engine_ids": actual["engines"] == [1, 11, 52, 19, 63],
+        "wpr_libos_layout": (actual["wpr_v1_bytes"], actual["libos_bytes"]) == (256, 32),
+        "heap_sizes": actual["heap_mib"] == [112, 167],
     }
     sources = [fixture, *[args.nvidia / p for p in (
         "src/nvidia/inc/kernel/gpu/gsp/gsp_init_args.h",
         "src/nvidia/inc/libraries/nvkv/nvkv.h",
         "src/nvidia/interface/gmcapi/gmcapi_gsp_config.h",
-        "src/common/sdk/nvidia/inc/class/cl2080_notification.h")]]
+        "src/common/sdk/nvidia/inc/class/cl2080_notification.h",
+        "src/nvidia/inc/kernel/gpu/gsp/gsp_fw_heap.h",
+        "src/nvidia/arch/nvalloc/common/inc/gsp/gsp_fw_wpr_meta_v1.h",
+        "src/common/uproc/os/common/include/libos_init_args.h")]]
     receipt = {"passed": all(checks.values()), "checks": checks, "reference": actual,
                "sources": [{"path": str(p.resolve()), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()} for p in sources],
                "scope": "Offline synthetic fixture; no firmware execution or GPU boot"}

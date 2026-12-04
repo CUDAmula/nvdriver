@@ -432,6 +432,7 @@ pub(crate) struct Ga10xGsp {
     pub layout: fw::FbLayout,
     pub init_static_info: fw::StaticInfo,
     pub init_static_info_valid: bool,
+    runtime_instance: u32,
     wpr: nv_rs_core::gpu::gsp_boot::GspFwWprMeta,
     queues: fw::Queues,
     vb: fw::VbiosFwsec,
@@ -1235,9 +1236,8 @@ impl Ga10xGsp {
     #[inline(never)]
     fn gsprm_load(&mut self) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_image;
-        // `ga10x_gsp.rs` speaks the 580 XOR-framed RPC protocol (`GspSystemInfo` 0x3a8, `GspStaticConfigInfo`
-        // 0x700), shared by 580.178.04 and 580.196.07, so request that release's firmware for `self.fw_family`
-        // directly (never cross-loading `gsp_ga10x.bin` on Turing/GA100/Hopper/Blackwell or R620).
+        // Match both the exact selected release and chip family. init() has
+        // already refused unsupported firmware/transport combinations.
         let Some(name) =
             gsp_image::firmware_filename_cstr_for_release(self.fw_family, self.release)
         else {
@@ -1431,10 +1431,14 @@ impl Ga10xGsp {
         let rm = &mut elem[..GSP_PAGE as usize];
         fw::zero(rm);
         if self.release.abi() == GspAbiVersion::R620 {
-            // Each split-RM session currently uses local GPU instance 0, as its
-            // existing R580 RMARGS do. Global host identities remain separate.
-            q.write_rm_args_620(rm, shm_dma, self.bindata_radix3.addr(), self.bindata_len, 0)
-                .map_err(fw_errno)?;
+            q.write_rm_args_620(
+                rm,
+                shm_dma,
+                self.bindata_radix3.addr(),
+                self.bindata_len,
+                self.runtime_instance,
+            )
+            .map_err(fw_errno)?;
         } else {
             q.write_rm_args(rm, shm_dma).map_err(fw_errno)?;
         }
@@ -1445,6 +1449,13 @@ impl Ga10xGsp {
             shm_dma,
             q.ptes,
             u64::from(q.count),
+        );
+        self.note(
+            b"GSP runtime instance\0",
+            u64::from(self.runtime_instance),
+            0,
+            0,
+            0,
         );
         Ok(())
     }
@@ -2733,7 +2744,7 @@ impl Ga10xGsp {
         }
         let boot_len = self.boot.backing.bytes;
         self.layout
-            .place_wpr2(boot_len, self.image_len, self.turing())
+            .place_wpr2_for_abi(boot_len, self.image_len, self.turing(), self.release.abi())
             .map_err(fw_errno)?;
         self.note(
             b"WPR2: start, heap, ELF, FRTS\0",
@@ -3382,11 +3393,15 @@ pub(crate) fn retry_ga100_hbm_baseline_restore(pci: *mut c_void, baseline: u32) 
 /// hardware allows); returns `Err((errno, dma_leaked, pending_hbm_baseline))` so the caller can
 /// quarantine the GPU slot whenever falcons could not be confirmed stopped or a GA100 HBM baseline
 /// remains unrestored.
-pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)> {
+pub(crate) fn boot(
+    pci: *mut c_void,
+    runtime_instance: u32,
+) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)> {
     // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
     let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or((ENOMEM, false, 0))?;
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
+    g.runtime_instance = runtime_instance;
     // GA10x addresses 47 bits. nvdriver's probe holds the device at 32 bits for its lifetime: widen the streaming
     // mask first, or the system memory of every client (mapped per page with the DMA API) would be bounced through
     // swiotlb. The coherent mask stays at the probe's width, so our own buffers come from below 4 GiB (a 47-bit context
