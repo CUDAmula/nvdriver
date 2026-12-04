@@ -23,7 +23,7 @@ use super::status;
 use nv_rs_abi::NvStatus;
 
 /// UVM_GPU_CHANNEL_MAX_RESOURCES.
-pub const MAX_RESOURCES: usize = 13;
+pub const MAX_RESOURCES: usize = 14;
 
 /// `gpuRetainedChannel` (0xb8 bytes in the closed object) as far as these two entry
 /// points use it. `retain_channel` fills it: the duplicates of the user's channel group

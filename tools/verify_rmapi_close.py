@@ -43,7 +43,7 @@ def main():
                   'private_uvm_source_ready', 'private_uvm_alloc_device', 'private_uvm_alloc_subdevice', 'alloc_subdevice_mirror', 'private_uvm_duplicate',
                   'private_uvm_duplicate_channel_object', 'private_uvm_alloc_channel_retainer', 'private_uvm_retained_channel', 'private_uvm_channel_source', 'private_uvm_stop_channel', 'ga10x_page_directory',
                   'private_uvm_object_pending', 'private_uvm_root_pending', 'private_uvm_free_leaf', 'private_uvm_free_root',
-                  'drop_subtree', 'drop_client', 'free_client', 'free_client_on_gpu',
+                  'private_uvm_acquire_resources','resource_runtime','private_uvm_resource_info','private_uvm_resource_span','private_uvm_resources_publishing','private_uvm_release_resources','resource_subtree_held', 'drop_subtree', 'drop_client', 'free_client', 'free_client_on_gpu',
                   'free_memory_users', 'prepare_object_free', 'free_mirrored_object',
                   'needs_preflight', 'sync_gpu', 'close', 'prepare_gpu_close']
     for name in rust_names:
@@ -103,6 +103,12 @@ def main():
         raise ValueError('Allocation post path bypasses retained native ownership')
     with tempfile.TemporaryDirectory(prefix='rmapi-close-') as tmp:
         tmp = Path(tmp)
+        resource_code=(root/'src/nvidia/kernel/ga10x_resources.rs').read_text()
+        api=[]
+        for name in ['Metadata','ResourceSet','ResourceKey']:
+            api.append('#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n'+re.search(r'^pub\(crate\) struct '+name+r' \{.*?^\}',resource_code,re.M|re.S)[0])
+        api.append('#[derive(Clone, Copy, PartialEq, Eq)]\n'+re.search(r'^pub\(crate\) enum Retirement \{.*?^\}',resource_code,re.M|re.S)[0])
+        (tmp/'resources_api.inc').write_text('\n'.join(api))
         (tmp / 'rmapi_close_production.inc').write_text('\n'.join(parts) + '\n')
         subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-g', '-O1',
                         '-fsanitize=address,undefined', '-I' + str(tmp),
@@ -118,7 +124,7 @@ def main():
                         str(tmp / 'gsp_close_fixture.rs'), '-o', str(tmp / 'rust-fixture')], check=True)
         output += subprocess.check_output([str(tmp / 'rust-fixture')], text=True)
     paths = [source, root / 'kernel-open/nvidia/file_cleanup.h', fixture,
-             rust_source, rust_fixture, channel_source, node_source, object_source,
+             root / "src/nvidia/kernel/ga10x_resources.rs", rust_source, rust_fixture, channel_source, node_source, object_source,
              core_node, escape_source, reply_source, Path(__file__).resolve()]
     receipt = dict(passed=True, extracted_functions=names, output=output.strip(),
                    extracted_rust_functions=rust_names,

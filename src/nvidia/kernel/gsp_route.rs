@@ -2064,6 +2064,159 @@ pub(crate) fn private_uvm_stop_channel(
     (stop, evict)
 }
 
+/// Native descriptor primitives: owner/tree/token admission remains the private
+/// Session caller's job. These wrappers independently bind it to a ready firmware
+/// c574 and exact GPU runtime/VA. No numeric user handle supplies lifetime.
+#[allow(dead_code)]
+pub(crate) fn private_uvm_acquire_resources(
+    gpu: u32,
+    epoch: u64,
+    client: u32,
+    retainer: u32,
+    space: u64,
+) -> Result<(objs::resources::ResourceKey, objs::resources::ResourceSet), u32> {
+    if epoch == 0
+        || ga10x::mapping_epoch(gpu) != Some(epoch)
+        || client_pending(client)
+        || !find(client, retainer)
+            .is_some_and(|m| m.gpu == gpu && m.owner == 0 && m.class == 0xc574 && !m.pending)
+    {
+        return Err(ST_INVALID_STATE);
+    }
+    let g = ga10x::get(gpu).ok_or(ST_INVALID_STATE)?;
+    let set = objs::resources::acquire(g, client, retainer, space).map_err(|e| {
+        if e == crate::ga10x_gsp::ENOSPC {
+            ST_NO_MEMORY
+        } else {
+            ST_INVALID_STATE
+        }
+    })?;
+    Ok((
+        objs::resources::ResourceKey {
+            gpu,
+            epoch,
+            client,
+            retainer,
+            space,
+            lease: set.lease,
+        },
+        set,
+    ))
+}
+#[allow(dead_code)]
+fn resource_runtime(key: &objs::resources::ResourceKey) -> Result<&'static mut Ga10xGpu, u32> {
+    if key.epoch == 0
+        || ga10x::flush_epoch(key.gpu) != Some(key.epoch)
+        || !find(key.client, key.retainer)
+            .is_some_and(|m| m.gpu == key.gpu && m.owner == 0 && m.class == 0xc574 && !m.pending)
+    {
+        return Err(ST_INVALID_STATE);
+    }
+    ga10x::get(key.gpu).ok_or(ST_INVALID_STATE)
+}
+#[allow(dead_code)]
+pub(crate) fn private_uvm_resource_info(
+    key: &objs::resources::ResourceKey,
+    index: usize,
+) -> Result<objs::resources::Metadata, u32> {
+    objs::resources::read(
+        resource_runtime(key)?,
+        key.client,
+        key.retainer,
+        key.space,
+        key.lease,
+        index,
+    )
+    .map_err(|_| ST_INVALID_STATE)
+}
+#[allow(dead_code)]
+pub(crate) fn private_uvm_resource_span(
+    key: &objs::resources::ResourceKey,
+    descriptor: u64,
+    offset: u64,
+    bytes: u64,
+) -> Result<(u64, bool), u32> {
+    objs::resources::span(
+        resource_runtime(key)?,
+        key.client,
+        key.retainer,
+        key.space,
+        key.lease,
+        descriptor,
+        offset,
+        bytes,
+    )
+    .map_err(|_| ST_INVALID_ARGUMENT)
+}
+#[allow(dead_code)]
+pub(crate) fn private_uvm_resources_publishing(
+    key: &objs::resources::ResourceKey,
+) -> Result<(), u32> {
+    if ga10x::mapping_epoch(key.gpu) != Some(key.epoch) || client_pending(key.client) {
+        return Err(ST_INVALID_STATE);
+    }
+    objs::resources::publishing(
+        resource_runtime(key)?,
+        key.client,
+        key.retainer,
+        key.space,
+        key.lease,
+    )
+    .map_err(|_| ST_INVALID_STATE)
+}
+#[allow(dead_code)]
+pub(crate) fn private_uvm_release_resources(
+    key: &objs::resources::ResourceKey,
+    evidence: objs::resources::Retirement,
+) -> Result<(), u32> {
+    objs::resources::release(
+        resource_runtime(key)?,
+        key.client,
+        key.retainer,
+        key.space,
+        key.lease,
+        evidence,
+    )
+    .map_err(|_| ST_INVALID_STATE)
+}
+
+/// Prevent firmware FREE of a leased c574 or ANY ancestor, before side effects.
+/// The native alias pins CHID/instance/TSG/share and context backing. A bad parent
+/// chain cannot be taken as evidence that a firmware reference is absent.
+fn resource_subtree_held(g: &Ga10xGpu, gpu: u32, client: u32, object: u32) -> bool {
+    for i in 0..table().len() {
+        let m = table()[i];
+        if !m.used || m.gpu != gpu || m.client != client || m.class != 0xc574 {
+            continue;
+        }
+        if !objs::resources::held(g, client, m.object) {
+            continue;
+        }
+        if object == client {
+            return true;
+        }
+        let mut current = m.object;
+        let mut complete = false;
+        for _ in 0..=table().len() {
+            if current == object {
+                return true;
+            }
+            if current == client {
+                complete = true;
+                break;
+            }
+            let Some(parent) = find(client, current).filter(|p| p.gpu == gpu) else {
+                return true;
+            };
+            current = parent.parent;
+        }
+        if !complete {
+            return true;
+        }
+    }
+    false
+}
+
 /// Creation-time observation under the RM lock, used by the private session to
 /// distinguish a never-published root from retained ready/pending ownership.
 pub(crate) fn private_uvm_root_pending(gpu: u32, client: u32) -> Option<bool> {
@@ -2992,6 +3145,9 @@ fn free_client_on_gpu(
     gpu: u32,
 ) -> Result<(), u32> {
     let g = ga10x::get(gpu).ok_or(ST_INVALID_STATE)?;
+    if resource_subtree_held(g, gpu, client, client) {
+        return Err(ST_INVALID_STATE);
+    }
     let r = g.rm_free(client, 0, client);
     trace(
         b"free client (client, gpu, status)\0",
@@ -3048,6 +3204,9 @@ fn free_mirrored_object(
     m: Mirror,
 ) -> Result<(), u32> {
     let g = ga10x::get(m.gpu).ok_or(ST_INVALID_STATE)?;
+    if resource_subtree_held(g, m.gpu, m.client, m.object) {
+        return Err(ST_INVALID_STATE);
+    }
     // R620 rpcRmApiFree_GSP writes NV01_NULL_OBJECT here. The user-supplied
     // NVOS00.hObjectParent is ignored by the native thunk as well.
     let r = g.rm_free(m.client, 0, m.object);

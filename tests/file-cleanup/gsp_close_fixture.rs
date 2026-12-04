@@ -18,6 +18,7 @@ mod ga10x_mem {
 }
 
 mod ga10x_gsp {
+    pub const ENOSPC: i32 = -28;
     pub const EINVAL: i32 = -22;
 }
 const CLASS_ROOT: u32 = 0;
@@ -74,6 +75,7 @@ struct Ga10xGpu {
     dup_result: Option<Result<u32, (i32, bool)>>,
     alias_result: Option<Result<(), i32>>,
     object_aliases: Vec<(u32, u32, u32)>,
+    held_resources: Vec<(u32, u32)>,
     alloc_calls: usize,
     dup_calls: usize,
     freed_roots: Vec<u64>,
@@ -236,6 +238,83 @@ mod ga10x {
     }
 }
 mod objs {
+    pub mod resources {
+        include!("resources_api.inc");
+        pub fn acquire(
+            g: &mut super::Ga10xGpu,
+            c: u32,
+            h: u32,
+            s: u64,
+        ) -> Result<ResourceSet, i32> {
+            if s != 9 || held(g, c, h) {
+                return Err(-22);
+            }
+            g.held_resources.push((c, h));
+            let mut result: ResourceSet = unsafe { core::mem::zeroed() };
+            result.lease = 71;
+            Ok(result)
+        }
+        pub fn read(
+            g: &super::Ga10xGpu,
+            c: u32,
+            h: u32,
+            s: u64,
+            t: u64,
+            i: usize,
+        ) -> Result<Metadata, i32> {
+            if !held(g, c, h) || s != 9 || t != 71 || i != 0 {
+                return Err(-22);
+            }
+            let mut result: Metadata = unsafe { core::mem::zeroed() };
+            result.buffer_handle = 83;
+            Ok(result)
+        }
+        pub fn span(
+            g: &super::Ga10xGpu,
+            c: u32,
+            h: u32,
+            s: u64,
+            t: u64,
+            d: u64,
+            o: u64,
+            n: u64,
+        ) -> Result<(u64, bool), i32> {
+            read(g, c, h, s, t, 0)?;
+            if (d, o, n) != (83, 0, 4096) {
+                return Err(-22);
+            }
+            Ok((0x10000, false))
+        }
+        pub fn publishing(
+            g: &mut super::Ga10xGpu,
+            c: u32,
+            h: u32,
+            s: u64,
+            t: u64,
+        ) -> Result<(), i32> {
+            read(g, c, h, s, t, 0)?;
+            Ok(())
+        }
+        pub fn release(
+            g: &mut super::Ga10xGpu,
+            c: u32,
+            h: u32,
+            s: u64,
+            t: u64,
+            e: Retirement,
+        ) -> Result<(), i32> {
+            read(g, c, h, s, t, 0)?;
+            if e == Retirement::Uncertain {
+                return Err(-22);
+            }
+            g.held_resources.retain(|x| *x != (c, h));
+            Ok(())
+        }
+        pub fn held(g: &super::Ga10xGpu, c: u32, h: u32) -> bool {
+            g.held_resources.contains(&(c, h))
+        }
+    }
+
     use super::fw;
     use super::{Ga10xGpu, Vas};
     const EINVAL: i32 = -22;
@@ -937,6 +1016,8 @@ fn directory_wire_cases() {
     println!("Directory protocol: exact-VA64/65 channels, v2/v3 wire ABI, disable/SET/UNSET/resume failures, pending-sibling cleanup and runtime retirement passed");
 }
 fn main() {
+    descriptor_routing_cases();
+    resource_free_preflight_cases();
     directory_quiescence_cases();
     directory_wire_cases();
     private_channel_source_cases();
@@ -1861,4 +1942,128 @@ fn private_channel_retainer_cases() {
     );
     assert_eq!(gpu(0).dup_flags, [1]);
     println!("Private channel-retainer bridge: Device/TSG parents, six staged outcomes, host-before-firmware ownership, failed free, exact stop, stale runtime and eleven bad-admission/capacity cases passed");
+}
+
+fn resource_free_preflight_cases() {
+    for ancestor in [100, 101, 102, 103] {
+        let mut n = node();
+        object(101, 100, 0x80);
+        object(102, 101, 0xa06c);
+        object(103, 102, 0xc574);
+        gpu(0).held_resources.push((100, 103));
+        assert_eq!(
+            prepare_object_free(&mut n, 7, 100, ancestor),
+            Some(ST_INVALID_STATE)
+        );
+        assert!(
+            gpu(0).calls.is_empty()
+                && gpu(0).object_calls.is_empty()
+                && gpu(0).freed_backing.is_empty()
+        );
+        assert!(find(100, 103).is_some());
+        gpu(0).held_resources.clear();
+        gpu(0).fail_object = Some(ancestor);
+        gpu(0).result.0 = Some(Err(-5));
+        assert!(prepare_object_free(&mut n, 7, 100, ancestor).is_some());
+        assert!(find(100, 103).is_some());
+        gpu(0).fail_object = None;
+        gpu(0).result.0 = Some(Ok(0));
+        assert_eq!(prepare_object_free(&mut n, 7, 100, ancestor), None);
+        assert!(find(100, 103).is_none());
+    }
+    let mut n = node();
+    object(101, 100, 0x80);
+    object(102, 101, 0xa06c);
+    object(103, 102, 0xc574);
+    object(104, 101, 0x2080);
+    gpu(0).held_resources.push((100, 103));
+    assert_eq!(prepare_object_free(&mut n, 7, 100, 104), None);
+    assert!(find(100, 103).is_some());
+    // Corrupt/missing/cyclic ancestry cannot bypass firmware lifetime protection.
+    let index = table()
+        .iter()
+        .position(|m| m.used && m.object == 102)
+        .unwrap();
+    table()[index] = EMPTY;
+    assert!(resource_subtree_held(gpu(0), 0, 100, 101));
+    object(102, 103, 0xa06c);
+    assert!(resource_subtree_held(gpu(0), 0, 100, 101));
+    println!("actual resource preflight: c574/group/device/root blocked before firmware; unrelated close allowed; unknown ancestry held; failed/free retry preserves ownership");
+}
+
+fn descriptor_routing_cases() {
+    let _ = node();
+    fixture_client(200, 0, 0);
+    gpu(0).epoch = 10;
+    reserve_room(1);
+    assert!(add(Mirror {
+        used: true,
+        pending: false,
+        gpu: 0,
+        owner: 0,
+        client: 200,
+        parent: 201,
+        object: 204,
+        class: 0xc574,
+    }));
+    for (epoch, client, handle, space) in [
+        (0, 200, 204, 9),
+        (9, 200, 204, 9),
+        (10, 100, 204, 9),
+        (10, 200, 205, 9),
+        (10, 200, 204, 10),
+    ] {
+        assert!(private_uvm_acquire_resources(0, epoch, client, handle, space).is_err());
+        assert!(gpu(0).held_resources.is_empty());
+    }
+    let index = table()
+        .iter()
+        .position(|m| m.used && m.client == 200 && m.object == 204)
+        .unwrap();
+    table()[index].pending = true;
+    assert!(private_uvm_acquire_resources(0, 10, 200, 204, 9).is_err());
+    table()[index].pending = false;
+    table()[index].owner = 7;
+    assert!(private_uvm_acquire_resources(0, 10, 200, 204, 9).is_err());
+    table()[index].owner = 0;
+    let (key, set) = private_uvm_acquire_resources(0, 10, 200, 204, 9).unwrap();
+    assert_eq!(set.lease, key.lease);
+    assert_eq!(
+        private_uvm_resource_info(&key, 0).unwrap().buffer_handle,
+        83
+    );
+    assert_eq!(
+        private_uvm_resource_span(&key, 83, 0, 4096),
+        Ok((0x10000, false))
+    );
+    assert_eq!(private_uvm_resources_publishing(&key), Ok(()));
+    for field in 0..6 {
+        let mut bad = key;
+        match field {
+            0 => bad.gpu = 1,
+            1 => bad.epoch = 9,
+            2 => bad.client = 100,
+            3 => bad.retainer = 205,
+            4 => bad.space = 10,
+            _ => bad.lease = 72,
+        }
+        assert!(private_uvm_resource_info(&bad, 0).is_err());
+        assert!(private_uvm_resources_publishing(&bad).is_err());
+        assert!(private_uvm_release_resources(&bad, objs::resources::Retirement::Retired).is_err());
+        assert!(objs::resources::held(gpu(0), 200, 204));
+    }
+    assert!(private_uvm_release_resources(&key, objs::resources::Retirement::Uncertain).is_err());
+    gpu(0).retiring = true;
+    assert!(private_uvm_resources_publishing(&key).is_err());
+    assert!(private_uvm_resource_info(&key, 0).is_ok());
+    assert_eq!(
+        private_uvm_release_resources(&key, objs::resources::Retirement::Retired),
+        Ok(())
+    );
+    assert!(!objs::resources::held(gpu(0), 200, 204));
+    // Complete runtime stop is handled by Session retirement, never by reading
+    // descriptors from an unavailable or replacement GPU object.
+    gpu(0).stopped = true;
+    assert!(private_uvm_resource_info(&key, 0).is_err());
+    println!("actual descriptor routing: epoch/ready mirror/kernel owner/VA/lease checks, pending publication and retiring-runtime cleanup pass");
 }

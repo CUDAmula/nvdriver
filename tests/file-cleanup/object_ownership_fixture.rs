@@ -24,6 +24,7 @@ mod ga10x_mem {
     }
 }
 mod fw {
+    include!("engine_type.inc");
     pub fn wr8(b: &mut [u8], o: usize, v: u8) -> Result<(), ()> {
         *b.get_mut(o).ok_or(())? = v;
         Ok(())
@@ -62,6 +63,7 @@ mod fw {
 struct Info {
     client: u32,
     subdevice: u32,
+    uuid: Option<[u8; 16]>,
 }
 struct Golden {
     held: bool,
@@ -147,6 +149,9 @@ struct Ga10xGpu {
     gr_global_pa: [u64; 12],
     gr_global_size: [u64; 12],
     gr_global_init: bool,
+    gr_align: [u32; 26],
+    runlist: [u8; 64],
+    runlist_valid: [bool; 64],
     rpc: Option<Result<u32, (i32, bool)>>,
     promotions: usize,
     allocations: usize,
@@ -190,6 +195,9 @@ fn gpu() -> Ga10xGpu {
         gr_global_pa: [0; 12],
         gr_global_size: [0; 12],
         gr_global_init: false,
+        gr_align: [4096; 26],
+        runlist: [3; 64],
+        runlist_valid: [true; 64],
         rpc: None,
         promotions: 0,
         allocations: 0,
@@ -425,6 +433,7 @@ fn channel_source_cases() {
     assert!(channel_source(&g, 100, 103).is_none());
 }
 fn main() {
+    descriptor_cases();
     channel_source_cases();
     publication_cases();
     channel_retainer_cases();
@@ -627,4 +636,209 @@ fn channel_retainer_cases() {
     assert!(g.objs.chan[0].live && g.objs.chid_used(8) && g.mem.freed.is_empty());
     assert!(retained_channel(&g, 200, 204).is_none());
     println!("Channel retainer host ownership: multiple retainers, original-close/number reuse, live-channel alias release, group/standalone identity, CHID/instance validation, deferred failed cleanup and retry passed");
+}
+
+fn descriptor_cases() {
+    use resources::{acquire, publishing, read, release, span, Retirement};
+    let mut g = populated();
+    g.mem.info.uuid = Some([0x58; 16]);
+    g.objs.chan[0].space_id = 17;
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 202, 204, true),
+        Ok(())
+    );
+    assert_eq!(
+        channel_retain(&mut g, 100, 103, 200, 202, 205, true),
+        Ok(())
+    );
+    g.gr_global_pa[3] = 0x80000;
+    g.gr_global_size[3] = 8192;
+    g.gr_align[0x11] = 65536;
+    g.gr_global_pa[9] = 0x90000;
+    g.gr_global_size[9] = 4096;
+    let a = acquire(&mut g, 200, 204, 17).unwrap();
+    let b = acquire(&mut g, 200, 205, 17).unwrap();
+    assert_eq!(
+        (a.count, a.engine, a.has_group, a.group, a.subcontext),
+        (5, 1, true, 0, Some(7))
+    );
+    let first = read(&g, 200, 204, 17, a.lease, 0).unwrap();
+    assert_eq!(
+        (first.buffer_type, first.alignment, first.size),
+        (3, 65536, 8192)
+    );
+    for i in 0..a.count {
+        let x = read(&g, 200, 204, 17, a.lease, i).unwrap();
+        let y = read(&g, 200, 205, 17, b.lease, i).unwrap();
+        assert_eq!(x, y);
+        assert_ne!(x.buffer_handle, x.phys_addr);
+        assert_eq!(x.uuid, [0x58; 16]);
+        assert_eq!(
+            span(&g, 200, 204, 17, a.lease, x.buffer_handle, 0, 4096),
+            Ok((x.phys_addr, x.aperture == 1))
+        );
+        assert!(span(&g, 200, 204, 17, a.lease, x.buffer_handle, 4096, x.size).is_err());
+        assert!(span(&g, 200, 204, 17, a.lease, x.buffer_handle, 1, 1).is_err());
+    }
+    assert!(acquire(&mut g, 200, 204, 17).is_err());
+    for (client, handle, space, token) in [
+        (201, 204, 17, a.lease),
+        (200, 206, 17, a.lease),
+        (200, 204, 18, a.lease),
+        (200, 204, 17, b.lease),
+        (200, 204, 17, 0),
+    ] {
+        assert!(read(&g, client, handle, space, token, 0).is_err());
+        assert!(release(&mut g, client, handle, space, token, Retirement::Retired).is_err());
+    }
+    assert_eq!(publishing(&mut g, 200, 204, 17, a.lease), Ok(()));
+    assert!(release(&mut g, 200, 204, 17, a.lease, Retirement::Unpublished).is_err());
+    assert!(release(&mut g, 200, 204, 17, a.lease, Retirement::Uncertain).is_err());
+    // Original close, numeric reuse and even incorrect direct host alias cleanup
+    // cannot drop pins. Routing fixture separately proves firmware FREE is blocked.
+    client_free(&mut g, 100);
+    obj_free(&mut g, 200, 204);
+    obj_free(&mut g, 200, 202);
+    obj_free(&mut g, 200, 203);
+    assert!(g.mem.freed.is_empty());
+    assert_eq!(read(&g, 200, 204, 17, a.lease, 0), Ok(first));
+    g.objs.chan[1] = g.objs.chan[0];
+    g.objs.chan[1].live = true;
+    g.objs.chan[1].inst = 0x70000;
+    g.objs.chan[1].chid = 9;
+    g.objs.chid_set(9, true);
+    assert_eq!(read(&g, 200, 204, 17, a.lease, 0), Ok(first));
+    // Retire each lease once. The other c574 independently holds shared buffers.
+    assert_eq!(
+        release(&mut g, 200, 204, 17, a.lease, Retirement::Retired),
+        Ok(())
+    );
+    obj_free(&mut g, 200, 204);
+    assert!(g.mem.freed.is_empty());
+    assert_eq!(
+        release(&mut g, 200, 205, 17, b.lease, Retirement::Unpublished),
+        Ok(())
+    );
+    assert!(release(&mut g, 200, 205, 17, b.lease, Retirement::Retired).is_err());
+    // A new lease never accepts the previous token but preserves shared descriptor.
+    let newer = acquire(&mut g, 200, 205, 17).unwrap();
+    assert_ne!(newer.lease, b.lease);
+    assert_eq!(read(&g, 200, 205, 17, newer.lease, 0), Ok(first));
+    assert!(publishing(&mut g, 200, 205, 17, b.lease).is_err());
+    release(&mut g, 200, 205, 17, newer.lease, Retirement::Unpublished).unwrap();
+    // Remove reused source slot without duplicating its shared backing in fixture.
+    g.objs.chan[1].handle = 0;
+    g.objs.chid_set(9, false);
+    obj_free(&mut g, 200, 205);
+    assert!(!g.mem.freed.is_empty());
+    assert!(read(&g, 200, 205, 17, newer.lease, 0).is_err());
+    // Actual backing collection clears its canonical IDs before slot reuse.
+    assert_eq!(g.objs.tsg[0].handle, 0);
+    // CE standalone has no group, no UUID-dependent buffers, and zero resources.
+    let mut ce = gpu();
+    let c = &mut ce.objs.chan[0];
+    c.live = true;
+    c.client = 10;
+    c.handle = 11;
+    c.inst = 0x4000;
+    c.chid = 8;
+    c.space_id = 19;
+    c.engine = 9;
+    ce.objs.chid_set(8, true);
+    channel_retain(&mut ce, 10, 11, 20, 21, 22, false).unwrap();
+    let z = acquire(&mut ce, 20, 22, 19).unwrap();
+    assert_eq!((z.engine, z.count, z.has_group), (2, 0, false));
+    assert!(read(&ce, 20, 22, 19, z.lease, 0).is_err());
+    release(&mut ce, 20, 22, 19, z.lease, Retirement::Unpublished).unwrap();
+    // SEC2's one descriptor exists only with real native promoted backing.
+    ce.objs.chan[0].engine = 0x26;
+    assert!(acquire(&mut ce, 20, 22, 19).is_err());
+    ce.mem.info.uuid = Some([0x58; 16]);
+    ce.objs.chan[0].flcn_ctx_pa = 0x5000;
+    ce.objs.chan[0].flcn_ctx_size = 8192;
+    ce.objs.chan[0].flcn_promotion = PromotionState::Ready;
+    let sec = acquire(&mut ce, 20, 22, 19).unwrap();
+    assert_eq!((sec.engine, sec.count, sec.has_group), (3, 1, false));
+    let m = read(&ce, 20, 22, 19, sec.lease, 0).unwrap();
+    assert_eq!(
+        (m.buffer_type, m.size, m.phys_addr, m.aperture),
+        (0, 8192, 0x5000, 2)
+    );
+    publishing(&mut ce, 20, 22, 19, sec.lease).unwrap();
+    client_free(&mut ce, 10);
+    obj_free(&mut ce, 20, 22);
+    assert!(ce.mem.freed.is_empty());
+    release(&mut ce, 20, 22, 19, sec.lease, Retirement::Retired).unwrap();
+    obj_free(&mut ce, 20, 22);
+    assert!(ce.mem.freed.contains(&(0x5000, 8192)));
+    // Invalid/missing native metadata never publishes a lease.
+    let mut bad = populated();
+    bad.objs.chan[0].space_id = 17;
+    channel_retain(&mut bad, 100, 103, 200, 202, 204, true).unwrap();
+    assert!(acquire(&mut bad, 200, 204, 17).is_err());
+    assert!(!resources::held(&bad, 200, 204));
+    bad.mem.info.uuid = Some([1; 16]);
+    bad.objs.tsg[0].ctx_promotion = PromotionState::Held;
+    assert!(acquire(&mut bad, 200, 204, 17).is_err());
+    bad.objs.tsg[0].ctx_promotion = PromotionState::Ready;
+    bad.runlist_valid[1] = false;
+    assert!(acquire(&mut bad, 200, 204, 17).is_err());
+    // Real PM sizes may be non-page-aligned (e.g.0x11b00). Native alloc reserves
+    //0x12000 and portable UVM maps every page, including the final partial page.
+    let mut partial = populated();
+    partial.mem.info.uuid = Some([1; 16]);
+    partial.objs.chan[0].space_id = 17;
+    partial.objs.tsg[0].ctx_size[1] = 0x11b00;
+    channel_retain(&mut partial, 100, 103, 200, 202, 204, true).unwrap();
+    let set = acquire(&mut partial, 200, 204, 17).unwrap();
+    let pm = (0..set.count)
+        .map(|i| read(&partial, 200, 204, 17, set.lease, i).unwrap())
+        .find(|m| m.buffer_type == 1)
+        .unwrap();
+    assert_eq!((pm.size, pm.page_count), (0x11b00, 18));
+    assert_eq!(
+        span(
+            &partial,
+            200,
+            204,
+            17,
+            set.lease,
+            pm.buffer_handle,
+            0x11000,
+            4096
+        ),
+        Ok((pm.phys_addr + 0x11000, false))
+    );
+    assert!(span(
+        &partial,
+        200,
+        204,
+        17,
+        set.lease,
+        pm.buffer_handle,
+        0x12000,
+        1
+    )
+    .is_err());
+    assert!(span(
+        &partial,
+        200,
+        204,
+        17,
+        set.lease,
+        pm.buffer_handle,
+        u64::MAX - 4095,
+        4096
+    )
+    .is_err());
+    release(
+        &mut partial,
+        200,
+        204,
+        17,
+        set.lease,
+        Retirement::Unpublished,
+    )
+    .unwrap();
+    println!("actual resource leases: GR sharing/alignment, source close/reuse, uncertain publication, stale tokens, CE0 standalone, SEC2 metadata/backing, checked release pass");
 }

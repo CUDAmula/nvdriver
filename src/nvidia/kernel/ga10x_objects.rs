@@ -9,6 +9,9 @@
 //! All entry points run under the RM API node's lock.
 use core::ffi::c_void;
 
+#[path = "ga10x_resources.rs"]
+pub(crate) mod resources;
+
 use crate::dma::LinuxDma;
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
@@ -191,6 +194,7 @@ struct ObjectAlias {
 
 /// The kernel-side object tables of one GA10x GPU. Valid all-zero.
 pub(crate) struct Objects {
+    resources: resources::Resources,
     tsg: [Tsg; MAX_TSG],
     chan: [Chan; MAX_CHAN],
     share: [Share; MAX_SHARE],
@@ -802,6 +806,7 @@ fn release_flcn_context(g: &mut Ga10xGpu, i: usize) -> bool {
     ch.flcn_map_root = 0;
     ch.flcn_ctx_size = 0;
     ch.flcn_promotion = PromotionState::Empty;
+    g.objs.resources.clear_falcon(i);
     release_unreferenced_root(g, c.flcn_map_root);
     true
 }
@@ -945,6 +950,7 @@ fn release_gr_context(g: &mut Ga10xGpu, i: usize) -> bool {
         t.ctx_map_va[k] = core::hint::black_box(0);
         t.ctx_map_len[k] = core::hint::black_box(0);
     }
+    g.objs.resources.clear_group(i);
     release_unreferenced_root(g, ctx_map_root);
     true
 }
@@ -975,6 +981,10 @@ fn share_collect(g: &mut Ga10xGpu, i: usize) {
 }
 
 fn alias_release(g: &mut Ga10xGpu, i: usize) {
+    // Firmware ancestor FREE is independently guarded before its side effects.
+    if g.objs.resources.leased(i) {
+        return;
+    }
     let a = g.objs.aliases[i];
     g.objs.aliases[i].handle = 0;
     match a.class {
