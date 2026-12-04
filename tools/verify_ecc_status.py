@@ -60,6 +60,12 @@ int main(void) {
         rlibs = [Path(p) for item in artifacts if item.get('target',{}).get('name') == 'nv_rs_core'
                  for p in item.get('filenames',[]) if p.endswith('.rlib')]
         assert len(rlibs) == 1
+        # Cargo 1.100 stores dependencies below debug/build; older releases
+        # use debug/deps. Use the paths reported by this exact build.
+        dependencies_rlib = [Path(p) for item in artifacts
+                             if item.get('reason') == 'compiler-artifact'
+                             for p in item.get('filenames', []) if p.endswith('.rlib')]
+        search = sorted({str(p.parent) for p in dependencies_rlib})
         constants = '\n'.join(re.findall(r'^const (?:ST_|RMCTRL_)\w+: u32 = .*?;',native,re.M))
         rust = '#![allow(dead_code)]\n'+constants+'\n'+r'''
 static ADMIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -81,11 +87,13 @@ fn main() {
 '''
         (tmp/'native.rs').write_text(rust)
         subprocess.run([os.environ.get('RUSTC','rustc'),'--edition=2024',str(tmp/'native.rs'),
-            '--extern','nv_rs_core='+str(rlibs[0]),'-L','dependency='+str(rlibs[0].parent),
+            '--extern','nv_rs_core='+str(rlibs[0]),
+            *[arg for directory in search for arg in ('-L', 'dependency='+directory)],
             '-o',str(tmp/'native')],check=True)
         native_result = json.loads(subprocess.check_output([str(tmp/'native')],text=True))
         files = [Path(p) for p in dependencies if Path(p).is_relative_to(ref)]
         files += [exports,route,root/'src/nvidia/src/rmapi/server.rs',root/'src/nvidia/src/rmapi/control_table.rs',Path(__file__)]
+        files += dependencies_rlib
         report = dict(passed=True,compiled_abi=abi,native_validator=native_result,policy=policy,
             generated_c_sha256=hashlib.sha256(c.encode()).hexdigest(),
             generated_rust_sha256=hashlib.sha256(rust.encode()).hexdigest(),
