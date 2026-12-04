@@ -37,7 +37,9 @@ def main():
     if not mirror:
         raise ValueError('Missing actual mirror')
     rust_parts = ['#[derive(Clone, Copy)]\n' + mirror[0]]
-    rust_names = ['find', 'drop_subtree', 'drop_client', 'free_client', 'free_client_on_gpu',
+    rust_names = ['find', 'find_root', 'add', 'finish_reservation', 'client_pending',
+                  'pending_pre', 'ensure_client', 'post_dup_object', 'is_ga10x_ambiguous_staged',
+                  'drop_subtree', 'drop_client', 'free_client', 'free_client_on_gpu',
                   'free_memory_users', 'prepare_object_free', 'free_mirrored_object',
                   'needs_preflight', 'sync_gpu', 'close', 'prepare_gpu_close']
     for name in rust_names:
@@ -45,6 +47,30 @@ def main():
         if not match:
             raise ValueError('Missing production Rust function: ' + name)
         rust_parts.append(match[0])
+    empty = re.search(r'^const EMPTY: Mirror = Mirror \{.*?^\};', rust_code, re.M | re.S)
+    if not empty:
+        raise ValueError('Missing production empty mirror')
+    rust_parts.append(empty[0])
+    object_source = root / 'src/nvidia/kernel/ga10x_objects.rs'
+    object_code = object_source.read_text()
+    vas = re.search(r'^struct Vas \{.*?^\}', object_code, re.M | re.S)
+    if not vas:
+        raise ValueError('Missing production VA alias type')
+    rust_parts.append(vas[0])
+    vas_parts = []
+    for name in ['vas_dup', 'vas_release']:
+        match = re.search(r'^(?:pub\(crate\) )?fn ' + name + r'\([^{}]*?\{.*?^\}', object_code, re.M | re.S)
+        if not match:
+            raise ValueError('Missing production VA alias function: ' + name)
+        vas_parts.append(match[0])
+    core_node = root / 'src/nvidia/src/rmapi/node.rs'
+    status_offset = re.search(r'^pub fn status_offset\([^{}]*?\{.*?^\}', core_node.read_text(), re.M | re.S)
+    escape_source = root / 'src/nvidia/src/rmapi/escape.rs'
+    escape_constants = re.findall(r'^pub const [A-Z0-9_]+: u32 = [^;]+;', escape_source.read_text(), re.M)
+    reply_source = root / 'src/nvidia/src/gpu/gsp_reply.rs'
+    ambiguous = re.search(r'^pub fn ambiguous\([^{}]*?\{.*?^\}', reply_source.read_text(), re.M | re.S)
+    if not status_offset or not ambiguous:
+        raise ValueError('Missing actual status-offset or publication classification')
     # Compile the actual RM_FREE branch, including status propagation and the
     # return which prevents native destruction. The remaining control dispatcher
     # depends on unrelated MMIO paths and stays outside this fixture.
@@ -72,16 +98,20 @@ def main():
                         '-o', str(tmp / 'fixture')], check=True)
         output = subprocess.check_output([str(tmp / 'fixture')], text=True)
         (tmp / 'gsp_close_production.inc').write_text('\n'.join(rust_parts) + '\n')
+        (tmp / 'vas_alias_production.inc').write_text('\n'.join(vas_parts) + '\n')
+        (tmp / 'status_offset_production.inc').write_text('mod escape {\n' + '\n'.join(escape_constants) + '\n}\n' + status_offset[0])
+        (tmp / 'ambiguous_production.inc').write_text(ambiguous[0])
         (tmp / 'gsp_close_fixture.rs').write_bytes(rust_fixture.read_bytes())
         subprocess.run([args.rustc, '--edition=2024', '-D', 'warnings',
                         str(tmp / 'gsp_close_fixture.rs'), '-o', str(tmp / 'rust-fixture')], check=True)
         output += subprocess.check_output([str(tmp / 'rust-fixture')], text=True)
     paths = [source, root / 'kernel-open/nvidia/file_cleanup.h', fixture,
-             rust_source, rust_fixture, channel_source, node_source, Path(__file__).resolve()]
+             rust_source, rust_fixture, channel_source, node_source, object_source,
+             core_node, escape_source, reply_source, Path(__file__).resolve()]
     receipt = dict(passed=True, extracted_functions=names, output=output.strip(),
                    extracted_rust_functions=rust_names,
                    sources=[dict(path=str(p), sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths],
-                   scope='Actual C callbacks/context under ASan/UBSan and actual Rust close/free helpers, RM_FREE preflight branch, runtime admission predicate and mirror-subtree retirement. Native object/server metadata, GPU tables, private backing, firmware and OS boundaries are scripted. No GPU DMA, native dependency-tree behavioral oracle, concurrency or complete removal/teardown qualification.')
+                   scope='Actual C close callbacks/context under ASan/UBSan; actual Rust close/free, pending admission, client creation and duplicate ownership helpers plus private VA alias reservation/release. Native object/server metadata, GPU tables, physical backing release, firmware and OS boundaries are scripted. No GPU DMA, native dependency-tree behavioral oracle, concurrency or complete removal/teardown qualification.')
     args.output.write_text(json.dumps(receipt, indent=2) + '\n')
     print(output, end='')
 

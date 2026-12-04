@@ -120,6 +120,9 @@ fn status(r: Result<u32, i32>) -> u32 {
 #[derive(Clone, Copy)]
 struct Mirror {
     used: bool,
+    /// Reserved before publication; uncertain replies retain this state until
+    /// checked object/client free or verified GPU retirement.
+    pending: bool,
     gpu: u32,
     owner: u64,
     client: u32,
@@ -130,6 +133,7 @@ struct Mirror {
 
 const EMPTY: Mirror = Mirror {
     used: false,
+    pending: false,
     gpu: 0,
     owner: 0,
     client: 0,
@@ -294,6 +298,62 @@ fn add(m: Mirror) -> bool {
     }
 }
 
+/// Settle an already reserved record without allocating any failure storage.
+/// False is permitted only before publication or after a definite RM rejection.
+fn finish_reservation(m: Mirror, ready: bool) {
+    if let Some(e) = table()
+        .iter_mut()
+        .find(|e| e.used && e.gpu == m.gpu && e.client == m.client && e.object == m.object)
+    {
+        e.used = ready;
+        e.pending = false;
+    }
+}
+
+/// An unresolved creation must not be treated as a usable native-only object.
+/// Cleanup remains available; other operations on this client wait for it.
+pub(crate) fn client_pending(client: u32) -> bool {
+    table()
+        .iter()
+        .any(|m| m.used && m.pending && m.client == client)
+}
+
+fn pending_pre(node: &Node, owner: u64, escape: u32, top: &mut [u8]) -> Option<i32> {
+    // These resource escapes put hClient/hRoot first. Do not interpret a PCI
+    // status query, event FD, or lockless diagnostic as a client handle.
+    if !matches!(
+        escape,
+        0x27 | 0x28
+            | 0x2a
+            | 0x2b
+            | 0x34
+            | 0x35
+            | 0x41
+            | 0x4a
+            | 0x4d
+            | 0x4e
+            | 0x4f
+            | 0x54
+            | 0x57
+            | 0x58
+            | 0x59
+            | 0x5e
+    ) {
+        return None;
+    }
+    let offset = nv_rs_core::rmapi::node::status_offset(escape, top.len())?;
+    let client = rd(top, 0);
+    if node.server.client_owner(client) != Some(owner) {
+        return None;
+    }
+    if client_pending(client) || (escape == 0x34 && client_pending(rd(top, 12))) {
+        wr(top, offset, ST_INVALID_STATE);
+        Some(0)
+    } else {
+        None
+    }
+}
+
 /// Records a new GSP-RM object; with the table full it is freed in GSP-RM again and the escape fails.
 fn record(g: &mut Ga10xGpu, m: Mirror) -> Result<(), u32> {
     if add(m) {
@@ -385,27 +445,12 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
 }
 #[inline(never)]
 fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
-    if find_root(g.gpu_id, client).is_some() {
-        return true;
-    }
-    // NV0000_ALLOC_PARAMETERS: hClient, processID, processName[100], pOsPidInfo (8-aligned): 120 bytes
-    let p = scratch(120);
-    wr(p, 0, client);
-    wr(p, 4, u32::MAX);
-    fw::copy(&mut p[8..17], b"nvidia_rs");
-    let r = g.rm_alloc(client, 0, client, CLASS_ROOT, p);
-    trace(
-        b"alloc client (client, status)\0",
-        client,
-        client,
-        CLASS_ROOT,
-        err(r),
-    );
-    if r != Ok(0) {
-        return false;
+    if let Some(root) = find_root(g.gpu_id, client) {
+        return root.owner == owner && !root.pending;
     }
     let root = Mirror {
         used: true,
+        pending: true,
         gpu: g.gpu_id,
         owner,
         client,
@@ -413,11 +458,26 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         object: client,
         class: CLASS_ROOT,
     };
-    if add(root) {
-        return true;
+    if !add(root) {
+        return false;
     }
-    let _ = g.rm_free(client, 0, client);
-    false
+    // NV0000_ALLOC_PARAMETERS: hClient, processID, processName[100], pOsPidInfo (8-aligned): 120 bytes
+    let p = scratch(120);
+    wr(p, 0, client);
+    wr(p, 4, u32::MAX);
+    fw::copy(&mut p[8..17], b"nvidia_rs");
+    let r = g.rm_alloc_staged(client, 0, client, CLASS_ROOT, p);
+    trace(
+        b"alloc client (client, status)\0",
+        client,
+        client,
+        CLASS_ROOT,
+        err(r.map_err(|(e, _)| e)),
+    );
+    if !is_ga10x_ambiguous_staged(r) {
+        finish_reservation(root, r == Ok(0));
+    }
+    r == Ok(0)
 }
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
@@ -472,6 +532,9 @@ pub(crate) fn pre(
             return Some(0);
         }
         return None;
+    }
+    if let Some(result) = pending_pre(node, owner, escape, top) {
+        return Some(result);
     }
     if escape != 0x2a || top.len() < 32 {
         return None;
@@ -1486,74 +1549,10 @@ pub(crate) fn post(
             }
         }
         0x34 if top.len() >= 28 => {
-            if rd(top, 24) != 0 {
-                return;
-            }
-            let (dst_client, dst_parent, dst_object, src_client, src_object, flags) = (
-                rd(top, 0),
-                rd(top, 4),
-                rd(top, 8),
-                rd(top, 12),
-                rd(top, 16),
-                rd(top, 20),
-            );
-            let Some(src) = find(src_client, src_object) else {
-                return;
-            };
-            if let Some(par) = find(dst_client, dst_parent) {
-                if src.gpu != par.gpu {
-                    node.drop_failed_alloc(os, owner, dst_client, dst_object);
-                    wr(top, 24, ST_INVALID_ARGUMENT);
-                    return;
+            if rd(top, 24) == 0 {
+                if let Some(st) = post_dup_object(node, os, top, owner) {
+                    wr(top, 24, st);
                 }
-            }
-            let Some(g) = ga10x::get(src.gpu) else {
-                node.drop_failed_alloc(os, owner, dst_client, dst_object);
-                wr(top, 24, ST_INVALID_STATE);
-                return;
-            };
-            if !ensure_client(g, dst_client, owner) {
-                node.drop_failed_alloc(os, owner, dst_client, dst_object);
-                wr(top, 24, ST_INVALID_STATE);
-                return;
-            }
-            let r = g.rm_dup_object(
-                dst_client, dst_parent, dst_object, src_client, src_object, flags,
-            );
-            trace(
-                b"dup (dst_client, dst_object, src_class, status)\0",
-                dst_client,
-                dst_object,
-                src.class,
-                err(r),
-            );
-            if r != Ok(0) {
-                node.drop_failed_alloc(os, owner, dst_client, dst_object);
-                wr(top, 24, status(r));
-                return;
-            }
-            let m = Mirror {
-                used: true,
-                gpu: src.gpu,
-                owner,
-                client: dst_client,
-                parent: dst_parent,
-                object: dst_object,
-                class: src.class,
-            };
-            if let Err(st) = record(g, m) {
-                let _ = g.rm_free(dst_client, dst_parent, dst_object);
-                node.drop_failed_alloc(os, owner, dst_client, dst_object);
-                wr(top, 24, st);
-                return;
-            }
-            if src.class == 0x90f1
-                && objs::vas_dup(g, src_client, src_object, dst_client, dst_object).is_err()
-            {
-                let _ = g.rm_free(dst_client, dst_parent, dst_object);
-                drop_subtree(&mut node.gpu_nice, None, src.gpu, dst_client, dst_object);
-                node.drop_failed_alloc(os, owner, dst_client, dst_object);
-                wr(top, 24, ST_NO_MEMORY);
             }
         }
         0x57 if top.len() >= 0x3c => {
@@ -1621,6 +1620,85 @@ fn gsp_only(class: u32) -> bool {
         || is_gsp_media_class(class)
 }
 
+/// Native duplication already reserved its handle and shared native backing.
+/// Reserve mirror/private-VA ownership too, before the firmware can see it.
+#[inline(never)]
+fn post_dup_object(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    top: &[u8],
+    owner: u64,
+) -> Option<u32> {
+    let (dst_client, dst_parent, dst_object, src_client, src_object, flags) = (
+        rd(top, 0),
+        rd(top, 4),
+        rd(top, 8),
+        rd(top, 12),
+        rd(top, 16),
+        rd(top, 20),
+    );
+    let src = find(src_client, src_object)?;
+    let reject = |node: &mut Node, os: &mut dyn nv_rs_core::rmapi::memory::OsMemory, st| {
+        node.drop_failed_alloc(os, owner, dst_client, dst_object);
+        Some(st)
+    };
+    if client_pending(src_client) || client_pending(dst_client) {
+        return reject(node, os, ST_INVALID_STATE);
+    }
+    if find(dst_client, dst_parent).is_some_and(|par| src.gpu != par.gpu) {
+        return reject(node, os, ST_INVALID_ARGUMENT);
+    }
+    let Some(g) = ga10x::get(src.gpu) else {
+        return reject(node, os, ST_INVALID_STATE);
+    };
+    if !ensure_client(g, dst_client, owner) {
+        return reject(node, os, ST_INVALID_STATE);
+    }
+    let m = Mirror {
+        used: true,
+        pending: true,
+        gpu: src.gpu,
+        owner,
+        client: dst_client,
+        parent: dst_parent,
+        object: dst_object,
+        class: src.class,
+    };
+    if !add(m) {
+        return reject(node, os, ST_NO_MEMORY);
+    }
+    if src.class == 0x90f1
+        && objs::vas_dup(g, src_client, src_object, dst_client, dst_object).is_err()
+    {
+        finish_reservation(m, false);
+        return reject(node, os, ST_NO_MEMORY);
+    }
+    let r = g.rm_dup_object_staged(
+        dst_client, dst_parent, dst_object, src_client, src_object, flags,
+    );
+    trace(
+        b"dup (dst_client, dst_object, src_class, status)\0",
+        dst_client,
+        dst_object,
+        src.class,
+        err(r.map_err(|(e, _)| e)),
+    );
+    if r == Ok(0) {
+        finish_reservation(m, true);
+    } else if !is_ga10x_ambiguous_staged(r) {
+        // Nothing was published, or RM definitively rejected the duplicate.
+        // This exact alias (not its source or unrelated descendants) can go.
+        finish_reservation(m, false);
+        objs::obj_free(g, dst_client, dst_object);
+        node.drop_failed_alloc(os, owner, dst_client, dst_object);
+    }
+    // On uncertainty the native handle, mirror and private alias remain. The
+    // pending admission gate prevents use/reduplication; checked free/close or
+    // verified runtime retirement will release them. No late allocation/free
+    // is needed merely to remember the failed operation.
+    Some(status(r.map_err(|(e, _)| e)))
+}
+
 /// The mirror of an allocation; `Some(status)` when it concerned a GA10x GPU (non-zero: the escape fails).
 #[inline(never)]
 fn post_alloc(
@@ -1634,6 +1712,7 @@ fn post_alloc(
 ) -> Option<u32> {
     let mirror = |gpu: u32| Mirror {
         used: true,
+        pending: false,
         gpu,
         owner,
         client,
@@ -2410,7 +2489,7 @@ fn prepare_object_free(node: &mut Node, owner: u64, client: u32, object: u32) ->
 /// through the ownership preflight in that state, or native backing could be
 /// destroyed merely because the firmware transport became unavailable.
 pub(crate) fn needs_preflight(escape: u32) -> bool {
-    escape == 0x29 || ga10x::any_active()
+    escape == 0x29 || ga10x::any_active() || table().iter().any(|m| m.used && m.pending)
 }
 
 /// Release one firmware object/subtree before discarding its retry record or

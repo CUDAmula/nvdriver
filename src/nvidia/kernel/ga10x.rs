@@ -467,9 +467,11 @@ impl Ga10xGpu {
         gsp_reply::free_reply(res, b.get(..n).ok_or(EIO)?).map_err(|_| EIO)
     }
 
-    /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS_v03_00`, 28 bytes): the RM status.
+    /// `DUP_OBJECT`: preserve whether firmware may have observed the destination.
+    /// A truncated/malformed reply is a published failure, never permission to
+    /// release a reserved handle or its shared page-table backing.
     #[inline(never)]
-    pub fn rm_dup_object(
+    pub fn rm_dup_object_staged(
         &mut self,
         dst_client: u32,
         dst_parent: u32,
@@ -477,8 +479,10 @@ impl Ga10xGpu {
         src_client: u32,
         src_object: u32,
         flags: u32,
-    ) -> Result<u32, i32> {
-        let b = self.scratch(DUP_OBJECT_PAYLOAD_BYTES)?;
+    ) -> Result<u32, (i32, bool)> {
+        let b = self
+            .scratch(DUP_OBJECT_PAYLOAD_BYTES)
+            .map_err(|e| (e, false))?;
         for (o, v) in [
             (0usize, dst_client),
             (4, dst_parent),
@@ -488,11 +492,11 @@ impl Ga10xGpu {
             (20, flags),
             (24, 0),
         ] {
-            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+            fw::wr32(b, o, v).map_err(|_| (EINVAL, false))?;
         }
-        let (res, n) = self.rpc_scratch(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
+        let (res, n) = self.rpc_scratch_staged(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        gsp_reply::dup_reply(res, b.get(..n).ok_or(EIO)?).map_err(|_| EIO)
+        gsp_reply::dup_reply(res, b.get(..n).ok_or((EIO, true))?).map_err(|_| (EIO, true))
     }
 
     /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.

@@ -683,6 +683,9 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
             pinned: false,
         };
         match (&*ptr).server.may_share(&caller, client, handle) {
+            Ok(()) if crate::gsp_route::client_pending(client) => {
+                nv_rs_core::rmapi::status::INVALID_STATE
+            }
             Ok(()) => nv_rs_core::rmapi::status::OK,
             Err(st) => st,
         }

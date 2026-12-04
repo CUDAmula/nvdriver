@@ -4,9 +4,25 @@
 use std::cell::UnsafeCell;
 const CLASS_ROOT: u32 = 0;
 const ST_INVALID_STATE: u32 = 0x40;
+const ST_INVALID_ARGUMENT: u32 = 0x1f;
+const ST_NO_MEMORY: u32 = 0x51;
 struct Local<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for Local<T> {}
 mod nv_rs_core {
+    pub mod rmapi {
+        pub mod memory {
+            pub trait OsMemory {}
+            impl OsMemory for () {}
+        }
+        pub mod node {
+            include!("status_offset_production.inc");
+        }
+    }
+    pub mod gpu {
+        pub mod gsp_reply {
+            include!("ambiguous_production.inc");
+        }
+    }
     pub mod gpu_nice {
         #[derive(Default)]
         pub struct GpuNiceTable {
@@ -25,6 +41,13 @@ mod nv_rs_core {
 }
 #[derive(Default)]
 struct Ga10xGpu {
+    gpu_id: u32,
+    objs: Objects,
+    alloc_result: Option<Result<u32, (i32, bool)>>,
+    dup_result: Option<Result<u32, (i32, bool)>>,
+    alloc_calls: usize,
+    dup_calls: usize,
+    freed_roots: Vec<u64>,
     available: bool,
     result: ResultStatus,
     calls: Vec<u32>,
@@ -35,7 +58,50 @@ struct Ga10xGpu {
 }
 #[derive(Default)]
 struct ResultStatus(Option<Result<u32, i32>>);
+#[derive(Default)]
+struct Objects {
+    vas: Vec<Vas>,
+}
 impl Ga10xGpu {
+    fn rm_alloc_staged(
+        &mut self,
+        c: u32,
+        p: u32,
+        o: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<u32, (i32, bool)> {
+        assert_eq!((c, p, o, class), (c, 0, c, CLASS_ROOT));
+        assert_eq!(rd(params, 0), c);
+        assert!(find_root(self.gpu_id, c).unwrap().pending);
+        self.alloc_calls += 1;
+        self.alloc_result.unwrap_or(Ok(0))
+    }
+    fn rm_dup_object_staged(
+        &mut self,
+        c: u32,
+        _: u32,
+        o: u32,
+        sc: u32,
+        so: u32,
+        _: u32,
+    ) -> Result<u32, (i32, bool)> {
+        assert!(find(c, o).unwrap().pending);
+        if let Some(src) = self
+            .objs
+            .vas
+            .iter()
+            .find(|v| (v.client, v.handle) == (sc, so))
+        {
+            assert!(self
+                .objs
+                .vas
+                .iter()
+                .any(|v| (v.client, v.handle, v.root) == (c, o, src.root)));
+        }
+        self.dup_calls += 1;
+        self.dup_result.unwrap_or(Ok(0))
+    }
     fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
         self.calls.push(client);
         self.object_calls.push((client, parent, object));
@@ -60,14 +126,33 @@ mod ga10x {
     }
 }
 mod objs {
+    use super::{Ga10xGpu, Vas};
+    const ENOSPC: i32 = -28;
+    include!("vas_alias_production.inc");
+    fn free_space(g: &mut Ga10xGpu, root: u64) {
+        g.freed_roots.push(root);
+    }
     pub(super) fn client_free(g: &mut super::Ga10xGpu, c: u32) {
         g.freed_backing.push(c);
+        for i in 0..g.objs.vas.len() {
+            if g.objs.vas[i].handle != 0 && g.objs.vas[i].client == c {
+                vas_release(g, i);
+            }
+        }
     }
-    pub(super) fn obj_free(g: &mut super::Ga10xGpu, _: u32, h: u32) {
+    pub(super) fn obj_free(g: &mut super::Ga10xGpu, c: u32, h: u32) {
         if !g.freed_backing.contains(&h) {
             g.freed_backing.push(h);
         }
         g.users.retain(|(ch, _, _)| *ch != h);
+        if let Some(i) = g
+            .objs
+            .vas
+            .iter()
+            .position(|v| v.handle == h && v.client == c)
+        {
+            vas_release(g, i);
+        }
     }
     pub(super) fn channel_using_memory(g: &super::Ga10xGpu, c: u32, m: u32) -> Option<(u32, u32)> {
         assert_eq!(c, 100);
@@ -104,6 +189,30 @@ struct Node {
     classes: Classes,
     gpu_nice: nv_rs_core::gpu_nice::GpuNiceTable,
 }
+impl Node {
+    fn drop_failed_alloc(
+        &mut self,
+        _: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+        _: u64,
+        c: u32,
+        o: u32,
+    ) {
+        self.classes
+            .objects
+            .retain(|&(client, object)| (client, object) != (c, o));
+    }
+}
+mod fw {
+    pub fn copy(out: &mut [u8], input: &[u8]) {
+        out[..input.len()].copy_from_slice(input);
+    }
+}
+static SCRATCH: Local<[u8; 120]> = Local(UnsafeCell::new([0; 120]));
+fn scratch(n: usize) -> &'static mut [u8] {
+    let b = unsafe { &mut *SCRATCH.0.get() };
+    b.fill(0);
+    &mut b[..n]
+}
 fn rd(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
@@ -122,11 +231,12 @@ static MIRRORS: Local<Vec<Mirror>> = Local(UnsafeCell::new(Vec::new()));
 fn table() -> &'static mut [Mirror] {
     unsafe { &mut *MIRRORS.0.get() }
 }
-fn add(client: u32, gpu: u32, owner: u64) {
+fn fixture_client(client: u32, gpu: u32, owner: u64) {
     for (object, class, parent) in [(client, CLASS_ROOT, 0), (client + 1, 0x80, client)] {
         unsafe {
             (*MIRRORS.0.get()).push(Mirror {
                 used: true,
+                pending: false,
                 gpu,
                 owner,
                 client,
@@ -146,7 +256,8 @@ fn roots() -> usize {
 fn reset() -> nv_rs_core::gpu_nice::GpuNiceTable {
     unsafe {
         (*MIRRORS.0.get()).clear();
-        *GPUS.0.get() = Some(std::array::from_fn(|_| Ga10xGpu {
+        *GPUS.0.get() = Some(std::array::from_fn(|i| Ga10xGpu {
+            gpu_id: i as u32,
             available: true,
             ..Default::default()
         }));
@@ -157,6 +268,7 @@ fn object(handle: u32, parent: u32, class: u32) {
     unsafe {
         (*MIRRORS.0.get()).push(Mirror {
             used: true,
+            pending: false,
             gpu: 0,
             owner: 7,
             client: 100,
@@ -168,7 +280,7 @@ fn object(handle: u32, parent: u32, class: u32) {
 }
 fn node() -> Node {
     let nice = reset();
-    add(100, 0, 7);
+    fixture_client(100, 0, 7);
     Node {
         server: Server {
             clients: vec![(100, 7)],
@@ -183,13 +295,19 @@ fn node() -> Node {
 // the actual preflight branch allowed destruction. Native dependency traversal
 // is covered separately by the existing core tests, not reimplemented here.
 fn dispatch(n: &mut Node, owner: u64, object: u32) -> u32 {
+    dispatch_client(n, owner, 100, object)
+}
+fn dispatch_client(n: &mut Node, owner: u64, client: u32, object: u32) -> u32 {
     let mut top = [0; 16];
-    wr(&mut top, 0, 100);
+    wr(&mut top, 0, client);
     wr(&mut top, 4, 0xdeadbeef);
     wr(&mut top, 8, object);
     assert!(needs_preflight(0x29));
-    if free_pre(n, owner, 0x29, &mut top).is_none() && n.server.client_owner(100) == Some(owner) {
-        n.classes.objects.retain(|&(c, h)| (c, h) != (100, object));
+    if free_pre(n, owner, 0x29, &mut top).is_none() && n.server.client_owner(client) == Some(owner)
+    {
+        n.classes
+            .objects
+            .retain(|&(c, h)| (c, h) != (client, object));
     }
     rd(&top, 12)
 }
@@ -276,8 +394,8 @@ fn object_free_cases() {
 fn main() {
     for failure in [Err(-5), Ok(0x65), Ok(0x40)] {
         let mut nice = reset();
-        add(100, 0, 7);
-        add(100, 1, 7);
+        fixture_client(100, 0, 7);
+        fixture_client(100, 1, 7);
         gpu(1).result.0 = Some(failure);
         assert!(close(&mut nice, 7).is_err());
         assert_eq!(roots(), 1);
@@ -293,7 +411,7 @@ fn main() {
         assert_eq!(nice.clients, vec![100]);
     }
     let mut nice = reset();
-    add(100, 0, 7);
+    fixture_client(100, 0, 7);
     gpu(0).available = false;
     assert_eq!(close(&mut nice, 9), Ok(()));
     assert_eq!(roots(), 1); // Other owner untouched.
@@ -305,9 +423,9 @@ fn main() {
     assert_eq!(roots(), 0);
 
     let mut nice = reset();
-    add(100, 0, 7);
-    add(200, 0, 8);
-    add(100, 1, 7);
+    fixture_client(100, 0, 7);
+    fixture_client(200, 0, 8);
+    fixture_client(100, 1, 7);
     gpu(0).result.0 = Some(Err(-19));
     assert!(prepare_gpu_close(&mut nice, 0).is_err());
     assert_eq!(roots(), 3);
@@ -318,6 +436,195 @@ fn main() {
     assert!(gpu(1).calls.is_empty() && gpu(1).freed_backing.is_empty());
     assert!(nice.clients.is_empty()); // Other-GPU client ownership is retained.
     object_free_cases();
+    duplicate_cases();
     println!("GSP close production helpers: transport/RM/timeout/unavailable retention, finite attempts, partial multi-GPU retry and last-device isolation passed");
     println!("GSP object-free production preflight: four object classes, error/timeout/absent-runtime retention, retry, owner gate, R620 null parent, descendant/sibling isolation, detached-device retry and dependent-memory partial cleanup passed");
+}
+
+fn reserve_room(n: usize) {
+    unsafe {
+        (*MIRRORS.0.get()).extend(std::iter::repeat_n(EMPTY, n));
+    }
+}
+fn duplicate_node() -> Node {
+    let mut n = node();
+    object(102, 101, 0x90f1);
+    n.classes.objects.push((100, 102));
+    reserve_room(4);
+    gpu(0).objs.vas = vec![
+        Vas {
+            client: 100,
+            handle: 102,
+            gsp_handle: 102,
+            root: 0x10000,
+        },
+        Vas {
+            client: 0,
+            handle: 0,
+            gsp_handle: 0,
+            root: 0,
+        },
+    ];
+    n
+}
+fn duplicate(n: &mut Node, dst: u32) -> u32 {
+    duplicate_to(n, 100, 101, dst)
+}
+fn duplicate_to(n: &mut Node, client: u32, parent: u32, dst: u32) -> u32 {
+    let mut top = [0u8; 28];
+    for (i, v) in [client, parent, dst, 100, 102, 1, 0].iter().enumerate() {
+        wr(&mut top, i * 4, *v);
+    }
+    if pending_pre(n, 7, 0x34, &mut top).is_some() {
+        return rd(&top, 24);
+    }
+    assert!(!n.classes.objects.contains(&(client, dst))); // native handle reservation boundary
+    n.classes.objects.push((client, dst));
+    post_dup_object(n, &mut (), &top, 7).unwrap_or(0)
+}
+fn duplicate_cases() {
+    for result in [
+        Ok(0),
+        Err((-5, false)),
+        Ok(0x1f),
+        Ok(0x40),
+        Err((-5, true)),
+        Err((-19, true)),
+        Ok(0x65),
+    ] {
+        let mut n = duplicate_node();
+        gpu(0).dup_result = Some(result);
+        assert_eq!(duplicate(&mut n, 103), status(result.map_err(|(e, _)| e)));
+        assert_eq!(gpu(0).dup_calls, 1);
+        let held = result == Ok(0) || is_ga10x_ambiguous_staged(result);
+        assert_eq!(find(100, 103).is_some(), held);
+        assert_eq!(n.classes.objects.contains(&(100, 103)), held);
+        assert_eq!(gpu(0).objs.vas.iter().any(|v| v.handle == 103), held);
+        assert_eq!(client_pending(100), is_ga10x_ambiguous_staged(result));
+        assert!(gpu(0).freed_roots.is_empty() && gpu(0).calls.is_empty());
+        if !held {
+            continue;
+        }
+        if client_pending(100) {
+            assert_eq!(duplicate(&mut n, 103), ST_INVALID_STATE);
+            assert_eq!(duplicate(&mut n, 104), ST_INVALID_STATE);
+            assert_eq!(gpu(0).dup_calls, 1);
+            let mut top = [0; 32];
+            wr(&mut top, 0, 100);
+            assert_eq!(pending_pre(&n, 7, 0x2a, &mut top), Some(0));
+            assert_eq!(rd(&top, 28), ST_INVALID_STATE);
+            assert_eq!(pending_pre(&n, 9, 0x2a, &mut top), None);
+            assert_eq!(pending_pre(&n, 7, 0xd1, &mut top), None);
+            assert_eq!(pending_pre(&n, 7, 0x2a, &mut top[..12]), None);
+            n.server.clients.push((200, 7));
+            wr(&mut top, 0, 200);
+            assert_eq!(pending_pre(&n, 7, 0x2a, &mut top), None);
+            wr(&mut top, 12, 100);
+            assert_eq!(pending_pre(&n, 7, 0x34, &mut top[..28]), Some(0));
+            gpu(0).available = false;
+            gpu(1).available = false;
+            assert!(needs_preflight(0x2a));
+            assert_eq!(dispatch(&mut n, 7, 103), ST_INVALID_STATE);
+            gpu(0).available = true;
+        }
+        // The source may close while the duplicate still owns its private root.
+        assert_eq!(dispatch(&mut n, 7, 102), 0);
+        assert!(gpu(0).freed_roots.is_empty());
+        gpu(0).result.0 = Some(Err(-5));
+        assert_eq!(dispatch(&mut n, 7, 103), ST_INVALID_STATE);
+        assert!(find(100, 103).is_some() && gpu(0).freed_roots.is_empty());
+        gpu(0).result.0 = Some(Ok(0));
+        assert_eq!(dispatch(&mut n, 7, 103), 0);
+        assert!(!client_pending(100));
+        assert_eq!(gpu(0).freed_roots, vec![0x10000]);
+    }
+    // An alias under another client must retain its shared root after the
+    // original client's confirmed firmware close, including uncertain DUP.
+    for result in [Ok(0), Err((-5, true)), Ok(0x65)] {
+        let mut n = duplicate_node();
+        fixture_client(200, 0, 7);
+        n.server.clients.push((200, 7));
+        n.classes.objects.push((200, 201));
+        gpu(0).dup_result = Some(result);
+        assert_eq!(
+            duplicate_to(&mut n, 200, 201, 202),
+            status(result.map_err(|(e, _)| e))
+        );
+        assert_eq!(free_client(&mut n.gpu_nice, 100), Ok(()));
+        assert!(find(100, 102).is_none() && find(200, 202).is_some());
+        assert!(gpu(0).freed_roots.is_empty());
+        assert!(gpu(0)
+            .objs
+            .vas
+            .iter()
+            .any(|v| (v.client, v.handle, v.root) == (200, 202, 0x10000)));
+        gpu(0).result.0 = Some(Err(-5));
+        assert_eq!(dispatch_client(&mut n, 7, 200, 202), ST_INVALID_STATE);
+        assert!(find(200, 202).is_some() && gpu(0).freed_roots.is_empty());
+        gpu(0).result.0 = Some(Ok(0));
+        assert_eq!(dispatch_client(&mut n, 7, 200, 202), 0);
+        assert!(!client_pending(200));
+        assert_eq!(gpu(0).freed_roots, vec![0x10000]);
+        assert_eq!(free_client(&mut n.gpu_nice, 200), Ok(()));
+        assert_eq!(gpu(0).freed_roots, vec![0x10000]);
+    }
+    // External page tables have no driver-private root to alias. Publication
+    // ownership still needs a pending mirror; external UVM retention is separate.
+    let mut n = duplicate_node();
+    gpu(0).objs.vas.clear();
+    gpu(0).dup_result = Some(Err((-5, true)));
+    assert_eq!(duplicate(&mut n, 103), ST_INVALID_STATE);
+    assert!(client_pending(100) && find(100, 103).is_some());
+    assert_eq!(dispatch(&mut n, 7, 103), 0);
+    assert!(gpu(0).freed_roots.is_empty());
+    // A destination parent on a different GPU is rejected before either RPC.
+    let mut n = duplicate_node();
+    fixture_client(200, 1, 7);
+    n.server.clients.push((200, 7));
+    n.classes.objects.push((200, 201));
+    assert_eq!(duplicate_to(&mut n, 200, 201, 202), ST_INVALID_ARGUMENT);
+    assert!(find(200, 202).is_none() && !n.classes.objects.contains(&(200, 202)));
+    assert_eq!(
+        (gpu(0).dup_calls, gpu(0).alloc_calls, gpu(1).dup_calls),
+        (0, 0, 0)
+    );
+    for fail_mirror in [true, false] {
+        let mut n = duplicate_node();
+        if fail_mirror {
+            unsafe {
+                (*MIRRORS.0.get()).retain(|m| m.used);
+            }
+        } else {
+            gpu(0).objs.vas.truncate(1);
+        }
+        assert_eq!(duplicate(&mut n, 103), ST_NO_MEMORY);
+        assert_eq!(gpu(0).dup_calls, 0);
+        assert!(find(100, 103).is_none() && !n.classes.objects.contains(&(100, 103)));
+        assert!(!client_pending(100) && gpu(0).freed_roots.is_empty());
+    }
+    for result in [Ok(0), Err((-5, false)), Ok(0x1f), Err((-5, true)), Ok(0x65)] {
+        let mut nice = reset();
+        reserve_room(1);
+        gpu(0).alloc_result = Some(result);
+        assert_eq!(ensure_client(gpu(0), 200, 7), result == Ok(0));
+        assert_eq!(gpu(0).alloc_calls, 1);
+        let held = result == Ok(0) || is_ga10x_ambiguous_staged(result);
+        assert_eq!(find_root(0, 200).is_some(), held);
+        if !held {
+            continue;
+        }
+        assert!(!ensure_client(gpu(0), 200, 8));
+        assert_eq!(ensure_client(gpu(0), 200, 7), result == Ok(0));
+        assert_eq!(gpu(0).alloc_calls, 1);
+        gpu(0).result.0 = Some(Err(-5));
+        assert!(free_client(&mut nice, 200).is_err());
+        assert!(find_root(0, 200).is_some());
+        gpu(0).result.0 = Some(Ok(0));
+        assert_eq!(free_client(&mut nice, 200), Ok(()));
+        assert!(find_root(0, 200).is_none());
+    }
+    reset();
+    assert!(!ensure_client(gpu(0), 200, 7));
+    assert_eq!(gpu(0).alloc_calls, 0);
+    println!("Duplicate/client production ownership: reservation before publication, exact success/rejection/uncertainty, mirror/private capacity, cross-client source-close VA retention, external-VA boundary, GPU parent isolation, pending admission, absent runtime and failed-free retry passed");
 }
