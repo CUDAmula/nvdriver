@@ -6081,9 +6081,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let Some(entry) = self.classes.find(object.client, object.handle) else {
             return status::NOT_SUPPORTED;
         };
-        let system = self.gpus.props;
         if method.id == CMD_CC_CAPABILITIES {
-            return cc_capabilities(&system, params);
+            return cc_capabilities(&self.gpus.props, params);
         }
         if matches!(
             entry.kind,
@@ -6168,6 +6167,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             params[0..8].copy_from_slice(&page.to_le_bytes());
             return status::OK;
         }
+        // These read-only controls borrow the system facts directly. Copying
+        // all host/CPU/chipset data before every GPU control emitted a kernel
+        // memcpy once the chipset identity was included in SystemProps.
+        if matches!(method.id, CMD_VIRTUALIZATION_MODE | CMD_HOST_CAPS) {
+            let Some(gpu) = self.gpus.facts(entry.gpu_id) else {
+                return status::INVALID_STATE;
+            };
+            if gpu.boot0 == 0 {
+                return status::NOT_SUPPORTED;
+            }
+            return if method.id == CMD_HOST_CAPS {
+                host_caps(&self.gpus.props, &gpu.props, params)
+            } else {
+                virtualization_mode(&self.gpus.props, &gpu.props, params)
+            };
+        }
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {
             // The GPU left the driver while the object was alive.
             return status::INVALID_STATE;
@@ -6217,7 +6232,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 12, NVLINK_MASK);
                 status::OK
             }
-            CMD_VIRTUALIZATION_MODE => virtualization_mode(&system, &gpu.props, params),
             CMD_SIMULATION_INFO => simulation_info(&gpu.props, params),
             CMD_QUERY_COMPUTE_MODE_RULES => {
                 put(params, 0, gpu.props.compute_mode_rules);
@@ -7156,7 +7170,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, 100);
                 status::OK
             }
-            CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which

@@ -117,7 +117,10 @@ pub fn chipset_info(chipset: &Chipset, params: &mut [u8]) -> nv_rs_abi::NvStatus
     ] {
         // portStringCopy always terminates and leaves the unused tail alone.
         let len = text.len().min(31);
-        params[base..base + len].copy_from_slice(&text[..len]);
+        // Keep dynamic copies free of unsupported kernel memcpy/GOT calls.
+        for (dst, src) in params[base..base + len].iter_mut().zip(&text[..len]) {
+            *dst = core::hint::black_box(*src);
+        }
         params[base + len] = 0;
     }
     params[148..152].copy_from_slice(&flags.to_le_bytes());
