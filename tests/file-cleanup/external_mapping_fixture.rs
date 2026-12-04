@@ -31,6 +31,8 @@ struct World {
     dma_fail_at: Option<u64>,
     pt_fail_after: Option<usize>,
     pt_allocs: usize,
+    epoch_delta: u64,
+    retiring: Option<u32>,
 }
 thread_local! { static WORLD:RefCell<World>=RefCell::new(World::default()); }
 fn event(e: &'static str) {
@@ -82,13 +84,43 @@ impl<T> VecStorage<T> for Values<T> {
 struct Classes {
     memory: memory::Table<Host>,
 }
+struct MockGpus;
+impl MockGpus {
+    fn facts(&self, gpu: u32) -> Option<nv_rs_core::rmapi::gpu::GpuFacts> {
+        let boot0 = match gpu {
+            1 | 3 => 0x166000a1,
+            2 => 0x174000a1,
+            4 => 0x130000a1,
+            _ => return None,
+        };
+        Some(nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0, 0, 0))
+    }
+}
+mod ga10x {
+    use super::*;
+    pub fn gsp_enabled() -> bool {
+        true
+    }
+    pub fn mapping_epoch(gpu: u32) -> Option<u64> {
+        if WORLD.with(|w| w.borrow().retiring) == Some(gpu) {
+            None
+        } else {
+            flush_epoch(gpu)
+        }
+    }
+    pub fn flush_epoch(gpu: u32) -> Option<u64> {
+        Some(u64::from(gpu) + 10 + WORLD.with(|w| w.borrow().epoch_delta))
+    }
+}
 struct Node {
+    gpus: MockGpus,
     classes: Classes,
 }
 struct KernelOs;
 include!("os.inc");
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 7;
+static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
 static mut CURRENT_TREE: *mut SysmemPageTree = ptr::null_mut();
 mod rmapi_node {
     use super::*;
@@ -239,6 +271,7 @@ fn attrs() -> MappingAttributes {
 fn with_tree(video: bool, run: impl FnOnce(&mut SysmemPageTree, &mut Node)) {
     WORLD.with(|w| *w.borrow_mut() = World::default());
     let mut node = Node {
+        gpus: MockGpus,
         classes: Classes {
             memory: memory::Table::new(),
         },
@@ -250,6 +283,12 @@ fn with_tree(video: bool, run: impl FnOnce(&mut SysmemPageTree, &mut Node)) {
         CURRENT_TREE = &mut tree;
     }
     assert!(tree.init(1, 1));
+    assert_eq!(unsafe { rmapi_node::uvm_gpu_epoch(0) }, Ok(0));
+    assert_eq!(unsafe { rmapi_node::uvm_gpu_epoch(4) }, Ok(0));
+    assert_eq!(
+        unsafe { rmapi_node::uvm_gpu_epoch(999) },
+        Err(status::INVALID_DEVICE)
+    );
     run(&mut tree, &mut node);
     WORLD.with(|w| {
         let mut w = w.borrow_mut();
@@ -292,7 +331,117 @@ fn raw_small_pte(tree: &SysmemPageTree, va: u64) -> u64 {
             .read()
     }
 }
+fn check_peer_graph_retirement() {
+    WORLD.with(|w| *w.borrow_mut() = World::default());
+    let mut node = Node {
+        gpus: MockGpus,
+        classes: Classes {
+            memory: memory::Table::new(),
+        },
+    };
+    node.classes.memory.insert(object(true)).unwrap();
+    unsafe {
+        RMAPI_NODE_PTR = &mut node;
+        CURRENT_UVM_FILE = 7;
+    }
+    for gpu in [1, 3, 2] {
+        let mut tree = SysmemPageTree::new();
+        assert!(tree.init(u64::from(gpu), gpu));
+        unsafe {
+            CURRENT_TREE = &mut tree;
+        }
+        assert_eq!(
+            Backend.map_external(u64::from(gpu), &request(), PAGE_2M, PAGE_2M, 0, &attrs()),
+            Ok(status::OK)
+        );
+        if gpu == 3 {
+            tree.hold = TreeHold::Kept;
+            tree.owner = usize::MAX;
+            tree.token = 0;
+        }
+        unsafe {
+            (&mut *ptr::addr_of_mut!(PAGE_TREES)).push(tree).unwrap();
+        }
+    }
+    unsafe {
+        CURRENT_TREE = ptr::null_mut();
+    }
+    let obj = node.classes.memory.remove(1, 2).unwrap();
+    WORLD.with(|w| w.borrow_mut().flush_fail = true);
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(2, 12, false) }, -16);
+    let maps = || unsafe {
+        (&*ptr::addr_of!(PAGE_TREES))
+            .iter()
+            .map(|t| t.external.iter().flatten().count())
+            .sum::<usize>()
+    };
+    assert_eq!(maps(), 3);
+    assert!(node.classes.memory.has_backing_ref(obj.gpu, obj.backing));
+    WORLD.with(|w| w.borrow_mut().flush_fail = false);
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(2, 99, true) }, 0);
+    assert_eq!(maps(), 3); // an old/wrong epoch cannot consume a replacement
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(2, 12, false) }, 0);
+    assert_eq!(maps(), 1); // own mappings remain until DMA stop
+    assert!(node.classes.memory.has_backing_ref(obj.gpu, obj.backing));
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(2, 12, true) }, 0);
+    assert_eq!(maps(), 0);
+    assert!(!node.classes.memory.has_backing_ref(obj.gpu, obj.backing));
+    for gpu in [1, 3] {
+        assert_eq!(
+            unsafe { nv_rs_uvm_retire_gpu_locked(gpu, u64::from(gpu) + 10, true) },
+            0
+        );
+    }
+    unsafe {
+        (&mut *ptr::addr_of_mut!(PAGE_TREES)).clear_and_free();
+        RMAPI_NODE_PTR = ptr::null_mut();
+    }
+    assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
+}
+fn check_file_owner_lookup() {
+    let mut node = Node {
+        gpus: MockGpus,
+        classes: Classes {
+            memory: memory::Table::new(),
+        },
+    };
+    unsafe {
+        RMAPI_NODE_PTR = &mut node;
+    }
+
+    for owner in [7, 8] {
+        unsafe {
+            CURRENT_UVM_FILE = owner;
+        }
+        let mut tree = SysmemPageTree::new();
+        assert!(tree.init(99, 1));
+        unsafe {
+            (&mut *ptr::addr_of_mut!(PAGE_TREES)).push(tree).unwrap();
+        }
+    }
+    for owner in [7, 8] {
+        unsafe {
+            CURRENT_UVM_FILE = owner;
+        }
+        assert_eq!(global_find_tree_mut(99).unwrap().owner, owner);
+    }
+    unsafe {
+        CURRENT_UVM_FILE = 0;
+    }
+    assert!(global_find_tree_mut(99).is_none());
+    unsafe {
+        for t in (&mut *ptr::addr_of_mut!(PAGE_TREES)).iter_mut() {
+            t.destroy();
+        }
+        (&mut *ptr::addr_of_mut!(PAGE_TREES)).clear_and_free();
+        CURRENT_UVM_FILE = 7;
+        RMAPI_NODE_PTR = ptr::null_mut();
+    }
+    assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
+}
 fn main() {
+    check_peer_graph_retirement();
+    check_file_owner_lookup();
     // Real 2 MiB leaf: invalid partial split performs no write/flush; aligned
     // middle split retains two pins after the user's original handle closes.
     with_tree(true, |tree, node| {
@@ -453,5 +602,37 @@ fn main() {
         assert_ne!(raw_pde(tree, 2 * PAGE_2M), 0);
         assert_eq!(tree.external.iter().flatten().count(), 1);
     });
-    println!("external mapping production fixtures passed: pins, close-before-unmap, real 2M/4K walker, split, invalidate failure/retry, partial DMA/PT failure, allocation OOM and overlapping replacement");
+    // Old runtime identities and retirement admission cannot modify PTEs.
+    with_tree(true, |tree, _| {
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M, PAGE_2M, 0, &attrs()),
+            Ok(status::OK)
+        );
+        let before = events().len();
+        WORLD.with(|w| w.borrow_mut().epoch_delta = 100);
+        assert_eq!(
+            Backend.map_external(1, &request(), 2 * PAGE_2M, PAGE_2M, 0, &attrs()),
+            Ok(status::INVALID_STATE)
+        );
+        assert!(tree.unmap_external_range(PAGE_2M, PAGE_2M).is_err());
+        assert!(!tree.write_pte_4k(PAGE_2M, 1));
+        assert_eq!(events().len(), before);
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.epoch_delta = 0;
+            w.retiring = Some(2);
+        });
+        assert_eq!(
+            Backend.map_external(1, &request(), 2 * PAGE_2M, PAGE_2M, 0, &attrs()),
+            Ok(status::INVALID_STATE)
+        );
+        WORLD.with(|w| w.borrow_mut().retiring = Some(1));
+        assert_eq!(
+            Backend.map_external(1, &request(), 2 * PAGE_2M, PAGE_2M, 0, &attrs()),
+            Ok(status::INVALID_STATE)
+        );
+        assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_2M), Ok(status::OK));
+        WORLD.with(|w| w.borrow_mut().retiring = None);
+    });
+    println!("external mapping production fixtures passed: pins, close-before-unmap, real 2M/4K walker, split, invalidate failure/retry, partial DMA/PT failure, allocation OOM, overlapping replacement, incoming graph/kept-tree retirement, runtime identity and file ownership");
 }

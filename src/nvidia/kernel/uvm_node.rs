@@ -85,6 +85,7 @@ fn free_children(children: *mut u32) {
 struct ExternalMapping {
     range: MappingRange,
     memory: MemoryObject,
+    owner_epoch: u64,
 }
 
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
@@ -100,6 +101,7 @@ struct SysmemPageTree {
     token: u64,
     owner: usize,
     gpu_id: u32,
+    epoch: u64,
     dev: *mut c_void,
     root_phys: u64,
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
@@ -119,6 +121,7 @@ impl SysmemPageTree {
             token: 0,
             owner: 0,
             gpu_id: 0,
+            epoch: 0,
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
@@ -167,6 +170,10 @@ impl SysmemPageTree {
         if self.active && self.token == token {
             return true;
         }
+        let Ok(epoch) = (unsafe { rmapi_node::uvm_gpu_epoch(gpu_id) }) else {
+            return false;
+        };
+        self.epoch = epoch;
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         self.v3 = v3_tables(gpu_id);
         if let Some(root) = self.alloc_page(0) {
@@ -248,6 +255,14 @@ impl SysmemPageTree {
         self.hold = TreeHold::Normal;
     }
 
+    fn can_map(&self) -> bool {
+        unsafe { rmapi_node::uvm_gpu_epoch(self.gpu_id) == Ok(self.epoch) }
+    }
+
+    fn source_epoch_matches(&self) -> bool {
+        rmapi_node::uvm_flush_epoch_matches(self.gpu_id, self.epoch)
+    }
+
     fn external_slot(&mut self) -> Option<usize> {
         if let Some(slot) = self.external.iter().position(Option::is_none) {
             Some(slot)
@@ -288,6 +303,11 @@ impl SysmemPageTree {
                 Ok(None) => continue,
                 Err(st) => return Ok(st),
             };
+            if !self.source_epoch_matches() {
+                return Err(Unavailable(
+                    "external map belongs to a different GPU runtime",
+                ));
+            }
             // Reserve the right-hand record and its pin before clearing PTEs.
             // Even a failed invalidate leaves both fragments owned and tracked.
             let extra = if plan.left.is_some() && plan.right.is_some() {
@@ -413,7 +433,7 @@ impl SysmemPageTree {
     /// low 64 bits = PTE with VALID=1/IS_PDE=0, high 64 bits = 0), matching
     /// `uvm_pascal_mmu.c` `page_table_depth_pascal(UVM_PAGE_SIZE_2M) == 3`.
     fn write_pte_2m(&mut self, va: u64, pte: u64) -> HugeMapResult {
-        if !self.active {
+        if !self.active || !self.can_map() {
             return HugeMapResult::NoMemory;
         }
         let (i3, i2, i1, i0, _) = self.indices(va);
@@ -444,7 +464,7 @@ impl SysmemPageTree {
     }
 
     fn write_pte_4k(&mut self, va: u64, pte: u64) -> bool {
-        if !self.active {
+        if !self.active || !self.can_map() {
             return false;
         }
         let (i3, i2, i1, i0, ip) = self.indices(va);
@@ -587,12 +607,16 @@ fn takes_owner_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
 
 fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-    trees.iter_mut().find(|t| t.active && t.token == token)
+    trees.iter_mut().find(|t| {
+        t.active && t.token == token && t.owner == unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) }
+    })
 }
 
 fn find_tree(token: u64) -> Option<&'static SysmemPageTree> {
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-    trees.iter().find(|t| t.active && t.token == token)
+    trees.iter().find(|t| {
+        t.active && t.token == token && t.owner == unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) }
+    })
 }
 
 fn find_tree_by_client_and_gpu_mut(
@@ -857,7 +881,9 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
 
 fn alloc_tree(token: u64, gpu_id: u32) -> Option<&'static mut SysmemPageTree> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-    if let Some(pos) = trees.iter().position(|t| t.active && t.token == token) {
+    if let Some(pos) = trees.iter().position(|t| {
+        t.active && t.token == token && t.owner == unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) }
+    }) {
         return Some(&mut trees.as_mut_slice()[pos]);
     }
     let pos = if let Some(pos) = trees.iter().position(|t| !t.active) {
@@ -1088,7 +1114,12 @@ impl Backend for KernelUvmBackend {
             return Ok(Err(st));
         }
         let token = (u64::from(rm.client) << 32) | u64::from(rm.object);
-        let gpu_id = unsafe { rmapi_node::gpu_id_of_minor(gpu) }.unwrap_or(0);
+        let Some(gpu_id) = (unsafe { rmapi_node::gpu_id_of_minor(gpu) }) else {
+            return Ok(Err(status::INVALID_DEVICE));
+        };
+        if let Err(st) = unsafe { rmapi_node::uvm_gpu_epoch(gpu_id) } {
+            return Ok(Err(st));
+        }
         if alloc_tree(token, gpu_id).is_none() {
             return Ok(Err(status::NO_MEMORY));
         }
@@ -1099,7 +1130,7 @@ impl Backend for KernelUvmBackend {
         let Some(tree) = find_tree(gpu_va_space) else {
             return Ok(status::INVALID_STATE);
         };
-        if tree.root_phys == 0 {
+        if tree.root_phys == 0 || !tree.can_map() {
             return Ok(status::INVALID_STATE);
         }
         let client = (gpu_va_space >> 32) as u32;
@@ -1108,6 +1139,12 @@ impl Backend for KernelUvmBackend {
     }
 
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
+        let Some(tree) = find_tree(gpu_va_space) else {
+            return Ok(());
+        };
+        if !tree.source_epoch_matches() {
+            return Err(Unavailable("page tree belongs to a different GPU runtime"));
+        }
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
         let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
@@ -1177,6 +1214,9 @@ impl Backend for KernelUvmBackend {
         let Some(tree) = find_tree_mut(gpu_va_space) else {
             return Ok(status::INVALID_STATE);
         };
+        if !tree.can_map() {
+            return Ok(status::INVALID_STATE);
+        }
         // Includes retained failed attempts which the core never published.
         let st = tree.unmap_external_range(base, length)?;
         if st != status::OK {
@@ -1185,6 +1225,15 @@ impl Backend for KernelUvmBackend {
         let Some(slot) = tree.external_slot() else {
             return Ok(status::NO_MEMORY);
         };
+        let Some((_, owner_gpu, _, _, _)) =
+            (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
+        else {
+            return Ok(status::INVALID_ARGUMENT);
+        };
+        let owner_epoch = match unsafe { rmapi_node::uvm_gpu_epoch(owner_gpu) } {
+            Ok(epoch) => epoch,
+            Err(st) => return Ok(st),
+        };
         let object = match unsafe { rmapi_node::retain_uvm_memory(memory.client, memory.object) } {
             Ok(object) => object,
             Err(st) => return Ok(st),
@@ -1192,6 +1241,7 @@ impl Backend for KernelUvmBackend {
         tree.external.as_mut_slice()[slot] = Some(ExternalMapping {
             range,
             memory: object,
+            owner_epoch,
         });
         let mut st = if offset
             .checked_add(length)
@@ -2227,6 +2277,54 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() {
     drain_deferred_tlb_and_frees(true);
+}
+
+/// Runtime retirement, called under RM-node then UVM locks. Before stop,
+/// revoke incoming mappings on other GPUs (including kept/abandoned trees).
+/// After verified whole-runtime DMA stop, its own trees can release backing
+/// without touching the stopped GPU. Errors keep the target's C/PCI ownership.
+///
+/// # Safety
+/// Caller holds both locks. `stopped` requires the runtime's verified DMA-stop
+/// result; an absent runtime or all-ones MMIO is not sufficient evidence.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_locked(
+    gpu_id: u32,
+    epoch: u64,
+    stopped: bool,
+) -> i32 {
+    if epoch == 0 {
+        return -16;
+    }
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    let mut result = 0;
+    for tree in trees.iter_mut() {
+        if !tree.active {
+            continue;
+        }
+        if tree.gpu_id == gpu_id && tree.epoch == epoch {
+            if stopped {
+                if tree.release_external_backing() {
+                    tree.destroy();
+                } else {
+                    result = -16;
+                }
+            }
+            continue;
+        }
+        for index in 0..tree.external.len() {
+            let Some(map) = tree.external.as_slice()[index] else {
+                continue;
+            };
+            if map.memory.gpu == gpu_id
+                && map.owner_epoch == epoch
+                && tree.unmap_external_range(map.range.start, map.range.length()) != Ok(status::OK)
+            {
+                result = -16;
+            }
+        }
+    }
+    result
 }
 
 /// Releases all dynamically allocated UVM kernel slabs on module unload.

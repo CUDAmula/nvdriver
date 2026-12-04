@@ -30,9 +30,9 @@ def main():
     sources = [Path(__file__).resolve(), root / 'tools/verify_tlb_retirement.py', root / 'tests/file-cleanup/external_mapping_fixture.rs', root / 'src/nvidia/kernel/uvm_node.rs', root / 'src/nvidia/kernel/rmapi_node.rs', root / 'src/nvidia/kernel/kernel_vec.rs', root / 'src/nvidia/src/rmapi/memory.rs', root / 'src/nvidia/src/uvm/external_map.rs']
     uvm = sources[3].read_text()
     rm = sources[4].read_text()
-    names = ['map_peer_bar1', 'write_external_pte', 'map_external_pages', 'free_children']
+    names = ['map_peer_bar1', 'write_external_pte', 'map_external_pages', 'free_children', 'nv_rs_uvm_retire_gpu_locked']
     methods = ['map_external', 'unmap_external']
-    rm_names = ['retain_uvm_memory', 'clone_uvm_memory', 'release_uvm_memory', 'visit_video_range']
+    rm_names = ['retain_uvm_memory', 'clone_uvm_memory', 'release_uvm_memory', 'visit_video_range', 'lookup_memory', 'uvm_gpu_epoch', 'uvm_flush_epoch_matches']
     with tempfile.TemporaryDirectory(prefix='external-mapping-') as td:
         td = Path(td)
         parts = []
@@ -41,6 +41,7 @@ def main():
             parts.append(('#[derive(Clone, Copy)]\n' if name != 'SysmemPageTree' else '')+struct)
         parts.append(re.search(r'^impl SysmemPageTree \{.*?^\}', uvm, re.M | re.S)[0])
         parts += [extract(uvm, n) for n in names]
+        parts.append(extract(uvm, 'find_tree_mut').replace('fn find_tree_mut(', 'fn global_find_tree_mut('))
         parts.append('impl Backend {\n'+'\n'.join(extract(uvm, n, '    ', True) for n in methods)+'\n}')
         (td/'uvm.inc').write_text('\n'.join(parts))
         (td/'rm.inc').write_text('\n'.join(extract(rm,n) for n in rm_names))
@@ -66,7 +67,7 @@ def main():
         output = subprocess.check_output([str(td/'fixture')], text=True)
     receipt = dict(passed=True, output=output.strip(), production_functions=names+methods+rm_names,
                    production_impl='complete SysmemPageTree and KernelVec; linked native memory Table and MappingRange',
-                   boundaries='Scripted PCI/BAR1, MMIO flush, DMA translation and OS pages. No hardware or GPU-removal proof.',
+                   boundaries='Scripted PCI/BAR1, MMIO flush, DMA translation and OS pages. Includes incoming-map/kept-tree retirement with runtime epochs and file-owner lookup. No hardware, concurrency or complete GPU-removal proof.',
                    sources=[dict(path=str(p), bytes=p.stat().st_size, sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in sources])
     args.output.write_text(json.dumps(receipt, indent=2)+'\n')
     print(output, end='')

@@ -24,6 +24,21 @@ unsafe fn nv_rs_rmapi_node_unlock() {
         w.locked = false;
     });
 }
+unsafe fn nv_rs_uvm_retire_gpu(_: u32, _epoch: u64, stopped: bool) -> i32 {
+    event(if stopped {
+        "uvm-after-stop"
+    } else {
+        "uvm-incoming"
+    });
+    WORLD.with(|w| {
+        let w = w.borrow();
+        if (stopped && w.uvm_finish_fail) || (!stopped && w.uvm_begin_fail) {
+            -16
+        } else {
+            0
+        }
+    })
+}
 mod rmapi_node {
     pub unsafe fn ga10x_clear_peer_window(_: u32) {
         super::event("peer-window-disabled");
@@ -46,6 +61,8 @@ struct World {
     pci_status: i32,
     hbm_ok: bool,
     fmc_reset_ok: bool,
+    uvm_begin_fail: bool,
+    uvm_finish_fail: bool,
 }
 thread_local! { static WORLD: RefCell<World> = RefCell::new(World::default()); }
 fn event(e: &'static str) {
@@ -433,6 +450,9 @@ fn install_slot(index: usize, id: u32, pci: usize, gsp: Ga10xGsp) -> *mut Ga10xG
     s.pci_token.store(pci, Ordering::Release);
     s.dma_leaked.store(false, Ordering::Release);
     s.pending_hbm_baseline.store(0, Ordering::Release);
+    s.epoch.store(reserve_epoch().unwrap(), Ordering::Release);
+    s.retiring.store(false, Ordering::Release);
+    s.uvm_pending.store(false, Ordering::Release);
     s.state.store(ACTIVE, Ordering::Release);
     p
 }
@@ -446,6 +466,50 @@ fn discard_slot(index: usize) {
     s.pci_token.store(0, Ordering::Release);
     s.dma_leaked.store(false, Ordering::Release);
     s.pending_hbm_baseline.store(0, Ordering::Release);
+}
+fn check_peer_retirement_gate() {
+    reset_world();
+    let held = install_slot(0, 7, 0x1000, Ga10xGsp::new(Family::Turing));
+    let epoch = mapping_epoch(7).unwrap();
+    WORLD.with(|w| w.borrow_mut().uvm_begin_fail = true);
+    assert_eq!(end(7), Err(EBUSY));
+    assert_eq!(SLOTS[0].state.load(Ordering::Acquire), ACTIVE);
+    assert_eq!(SLOTS[0].gpu.load(Ordering::Acquire), held);
+    assert_eq!(mapping_epoch(7), None);
+    assert_eq!(flush_epoch(7), Some(epoch));
+    assert_eq!(count("peer-window-disabled"), 0);
+    no_backing_released();
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        w.uvm_begin_fail = false;
+        w.uvm_finish_fail = true;
+    });
+    assert_eq!(end(7), Err(EBUSY));
+    assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
+    assert!(SLOTS[0].uvm_pending.load(Ordering::Acquire));
+    assert_eq!(SLOTS[0].pci_token.load(Ordering::Acquire), 0x1000);
+    let trace = events();
+    assert!(
+        trace.iter().position(|&e| e == "uvm-incoming").unwrap()
+            < trace
+                .iter()
+                .position(|&e| e == "peer-window-disabled")
+                .unwrap()
+    );
+    assert!(
+        trace.iter().position(|&e| e == "pci-drain").unwrap()
+            < trace.iter().position(|&e| e == "uvm-after-stop").unwrap()
+    );
+    WORLD.with(|w| w.borrow_mut().uvm_finish_fail = false);
+    assert_eq!(end(7), Ok(()));
+    assert_eq!(count("pool-free"), 1);
+    assert_eq!(flush_epoch(7), None);
+    install_slot(0, 7, 0x1000, Ga10xGsp::new(Family::Ampere));
+    assert_ne!(mapping_epoch(7), Some(epoch));
+    assert_eq!(end(7), Ok(()));
+    NEXT_EPOCH.store(u64::MAX, Ordering::Release);
+    assert_eq!(reserve_epoch(), None);
+    NEXT_EPOCH.store(1000, Ordering::Release);
 }
 fn check_slot_retirement() {
     reset_world();
@@ -524,6 +588,7 @@ fn check_slot_retirement() {
     assert_eq!(unsafe { nv_rs_ga10x_retry_retire(ptr::null_mut()) }, -22);
 }
 fn main() {
+    check_peer_retirement_gate();
     // Successful Turing and Ampere release: firmware halt/reset -> PCI drain ->
     // firmware context -> private pool -> CPU arena metadata -> heap/scratch.
     for family in [Family::Turing, Family::Ampere] {
@@ -695,5 +760,5 @@ fn main() {
     assert!(unsafe { pool.close_after_dma_stop() });
     assert!(events().is_empty());
     check_slot_retirement();
-    println!("GA10x production retirement: success ordering, suspend transport/status/ack latches, BAR0 loss, PCI failures/retry, firmware/pool close retry, reset/booter failures, pre-FRTS drain, HBM retention and FSP/FMC branches, slot quarantine/retry, exact PCI identity, partial all-GPU retirement and HBM-only quarantine passed");
+    println!("GA10x production retirement: success ordering, suspend transport/status/ack latches, BAR0 loss, PCI failures/retry, firmware/pool close retry, reset/booter failures, pre-FRTS drain, HBM retention and FSP/FMC branches, slot quarantine/retry, exact PCI identity, partial all-GPU retirement and HBM-only quarantine, peer-retirement veto, post-stop UVM retention, unique boot epochs and admission gating passed");
 }

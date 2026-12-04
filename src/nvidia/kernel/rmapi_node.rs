@@ -599,6 +599,35 @@ pub(crate) unsafe fn gpu_arch_of_minor(minor: u8) -> u32 {
     }
 }
 
+/// Admission identity for UVM. GSP runtime restarts need a boot identity, not
+/// just the PCI/minor generation. Zero preserves the legacy backend contract.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_gpu_epoch(gpu_id: u32) -> Result<u64, nv_rs_abi::NvStatus> {
+    use nv_rs_core::{gpu::chip_arch::ArchFamily, rmapi::status};
+    if gpu_id == 0 {
+        return Ok(0);
+    }
+    unsafe {
+        let node = RMAPI_NODE_PTR.as_ref().ok_or(status::INVALID_STATE)?;
+        let facts = node.gpus.facts(gpu_id).ok_or(status::INVALID_DEVICE)?;
+        // GpuFacts stores PMC_BOOT_0, not PMC_BOOT_42. Use its existing
+        // decoder before resolving the common architecture-family code.
+        let family =
+            ArchFamily::from_boot42_arch(facts.arch()[0] >> 4).ok_or(status::INVALID_DEVICE)?;
+        if crate::ga10x::gsp_enabled() && family.uses_gsp_rm() {
+            crate::ga10x::mapping_epoch(gpu_id).ok_or(status::INVALID_STATE)
+        } else {
+            Ok(0)
+        }
+    }
+}
+
+/// A blocked admission still permits retirement against the same live runtime.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn uvm_flush_epoch_matches(gpu_id: u32, epoch: u64) -> bool {
+    epoch == 0 || crate::ga10x::flush_epoch(gpu_id) == Some(epoch)
+}
+
 /// Returns the allocation page size (in bytes) of a `0x40` video memory object.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_video_page_size(client: u32, handle: u32) -> Option<u64> {

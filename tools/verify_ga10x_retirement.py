@@ -43,12 +43,12 @@ def main():
             raise ValueError('Missing slot constant: ' + name)
         parts.append(match[0])
     for pattern in [r'^struct Slot \{.*?^\}', r'^const EMPTY: Slot = Slot \{.*?^\};',
-                    r'^static SLOTS:[^\n]+;']:
+                    r'^static SLOTS:[^\n]+;', r'^static NEXT_EPOCH:[^\n]+;']:
         match = re.search(pattern, code, re.M | re.S)
         if not match:
             raise ValueError('Missing production slot state: ' + pattern)
         parts.append(match[0])
-    functions = ['end', 'end_all', 'nv_rs_ga10x_retry_retire']
+    functions = ['reserve_epoch', 'mapping_epoch', 'flush_epoch', 'end', 'end_all', 'nv_rs_ga10x_retry_retire']
     for name in functions:
         match = re.search(r'^(?:pub\(crate\) |pub )?(?:unsafe extern "C" )?fn ' + name +
                           r'\([^{}]*?\{.*?^\}', code, re.M | re.S)
@@ -66,7 +66,7 @@ def main():
         passed=True, extracted_methods=extracted, extracted_functions=functions, output=output.strip(),
         sources=[dict(path=str(p), sha256=hashlib.sha256(p.read_bytes()).hexdigest())
                  for p in sources],
-        scope='Actual Rust firmware unload, DMA retirement, private-pool close, GPU teardown and slot retirement functions. Scripted firmware, MMIO, PCI, DMA and heap boundaries. No physical stop/drain, peer retirement, C removal or module-lifetime qualification.')
+        scope='Actual Rust firmware unload, DMA retirement, private-pool close, GPU teardown and slot retirement functions. Scripted firmware, MMIO, PCI, DMA and heap boundaries. Includes runtime epochs and incoming/post-stop UVM boundaries. No physical stop/drain, C removal or module-lifetime qualification.')
     args.output.write_text(json.dumps(receipt, indent=2) + '\n')
     print(output, end='')
 

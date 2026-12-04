@@ -298,6 +298,9 @@ mod uvm {
     }
     type NvStatus = u32;
     impl SysmemPageTree {
+        fn source_epoch_matches(&self) -> bool {
+            true
+        }
         // External ownership is exercised by verify_external_mapping.py. This
         // older fixture keeps only the wrapper's propagation boundary mocked.
         fn unmap_external_range(&mut self, base: u64, len: u64) -> Result<NvStatus, Unavailable> {
@@ -371,6 +374,9 @@ mod uvm {
     }
     fn reset_uvm() {
         reset();
+        unsafe {
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 7;
+        }
         unsafe {
             (&mut *ptr::addr_of_mut!(PAGE_TREES)).clear();
             (&mut *ptr::addr_of_mut!(MANAGED_RANGES)).clear();
@@ -467,7 +473,15 @@ mod uvm {
                 && kept.owner == KEPT_OWNER
                 && kept.hold == TreeHold::Kept
         );
+        assert_eq!(unsafe { CURRENT_UVM_FILE }, 0);
+        assert!(find_tree(2).is_none()); // release reset the current file
+        unsafe {
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 123;
+        }
         assert!(find_tree(2).is_some());
+        unsafe {
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+        }
         assert!(calls().contains(&"pools-kept".into()));
         assert!(!calls().contains(&"pools-freed".into()));
         assert_eq!(unsafe { CURRENT_UVM_FILE }, 0);

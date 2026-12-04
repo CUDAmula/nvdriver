@@ -44,7 +44,7 @@ struct nv_rs_pci { struct pci_dev *pdev; bool removed; };
 #define dev_err(...) ((void)0)
 #define pr_warn_ratelimited(...) ((void)0)
 #define pr_err(...) ((void)0)
-static struct mutex runtime_owner_lock, nv_rs_rmapi_lock, nv_rs_rmapi_gpu_dev_lock;
+static struct mutex runtime_owner_lock, nv_rs_rmapi_lock, nv_rs_rmapi_gpu_dev_lock, nv_rs_uvm_lock;
 static struct nv_rs_gpu_owner *nv_rs_runtime_owners[NV_RS_MAX_RUNTIME_OWNERS];
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 static wait_queue_head_t nv_rs_rmapi_owner_wq;
@@ -64,7 +64,7 @@ static int driver_base, registry_retires, node_deactivations, revokes, deregiste
 static int proc_removes, waits, retire_calls, native_calls, unmaps, uvm_unmaps;
 static int modeset_removes, cookie_releases, pci_removes, releases, operation_drains;
 static int event_clock, drain_at, native_at, unmap_at, cookie_at, pci_at, release_at;
-static void mutex_lock(struct mutex *m) { assert(!m->held);m->held=true; }
+static void mutex_lock(struct mutex *m) { assert(!m->held); if(m==&nv_rs_uvm_lock) assert(nv_rs_rmapi_lock.held); m->held=true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held);m->held=false; }
 static void atomic_inc(atomic_t *a) {a->value++;}
 static int atomic_read(const atomic_t *a) {return a->value;}
@@ -161,6 +161,13 @@ static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *o,bool re
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o);
 int nv_rs_rmapi_node_gpu_remove(struct pci_dev *dev,struct nv_rs_gpu_owner *o);
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *o);
+static int uvm_retire_error;
+static bool uvm_retire_stopped;
+static int nv_rs_uvm_retire_gpu_locked(u32 gpu_id, u64 epoch, bool stopped) {
+    assert(nv_rs_rmapi_lock.held && nv_rs_uvm_lock.held && gpu_id==7 && epoch==99);
+    uvm_retire_stopped=stopped;
+    return uvm_retire_error;
+}
 #include "gpu_removal_production.inc"
 static int run_thread(void) {
     if (!setjmp(thread_exit)) {
@@ -194,6 +201,14 @@ static void retry(void) {
     assert(pending==&owner.retirement);pending=NULL;retirement_worker(&owner.retirement.work);
 }
 int main(void) {
+    mutex_lock(&nv_rs_rmapi_lock);
+    uvm_retire_error=-EBUSY;
+    assert(nv_rs_uvm_retire_gpu(7,99,false)==-EBUSY);
+    assert(!uvm_retire_stopped && !nv_rs_uvm_lock.held && nv_rs_rmapi_lock.held);
+    uvm_retire_error=0;
+    assert(nv_rs_uvm_retire_gpu(7,99,true)==0);
+    assert(uvm_retire_stopped && !nv_rs_uvm_lock.held && nv_rs_rmapi_lock.held);
+    mutex_unlock(&nv_rs_rmapi_lock);
     reset();nv_rs_gpu_owner_remove(&owner);retained();
     assert(pending && owner.runtime_stopping && !owner.runtime_started && owner.runtime_stop_req);
     assert(!nv_rs_rmapi_gpu_nodes[0].live && !nv_rs_rmapi_gpu_nodes[0].userd_runtime_live);
@@ -253,6 +268,6 @@ int main(void) {
     /* Shutdown cannot veto reboot; it retains memory and still clears mastering. */
     reset();run_thread();rust_retire_error=-EBUSY;nv_rs_shutdown(&pdev);
     assert(owner.runtime_stopping && master_clears==1);retained();
-    puts("GPU removal production C: completion join including NULL-task tail, retained runtime/native failures, queued retry, exact owner/device isolation, single unpublish/release and drain-before-unmap/PCI release, PM abort, AER refusal and shutdown retention passed");
+    puts("GPU removal production C: completion join including NULL-task tail, retained runtime/native failures, queued retry, exact owner/device isolation, single unpublish/release and drain-before-unmap/PCI release, PM abort, AER refusal and shutdown retention, RM-to-UVM lock order and retirement result propagation passed");
     return 0;
 }

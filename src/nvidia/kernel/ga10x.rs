@@ -34,6 +34,7 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_uvm_retire_gpu(gpu_id: u32, epoch: u64, stopped: bool) -> i32;
 }
 
 const MAX_GPUS: usize = 8;
@@ -54,6 +55,9 @@ struct Slot {
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
     pending_hbm_baseline: AtomicU32,
+    epoch: AtomicU64,
+    retiring: AtomicBool,
+    uvm_pending: AtomicBool,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -65,8 +69,49 @@ const EMPTY: Slot = Slot {
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
+    epoch: AtomicU64::new(0),
+    retiring: AtomicBool::new(false),
+    uvm_pending: AtomicBool::new(false),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// A runtime boot has a unique identity, even across PM restart on the same PCI
+/// object. Never wrap an identity into one an old page tree could still hold.
+fn reserve_epoch() -> Option<u64> {
+    let mut current = NEXT_EPOCH.load(Ordering::Acquire);
+    loop {
+        let next = current.checked_add(1)?;
+        match NEXT_EPOCH.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(current),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// Admission requires a live runtime which has not begun retirement.
+pub(crate) fn mapping_epoch(gpu_id: u32) -> Option<u64> {
+    SLOTS
+        .iter()
+        .find(|s| {
+            s.state.load(Ordering::Acquire) == ACTIVE
+                && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+                && !s.retiring.load(Ordering::Acquire)
+        })
+        .map(|s| s.epoch.load(Ordering::Relaxed))
+        .filter(|&e| e != 0)
+}
+
+/// Retiring runtimes remain reachable for checked unmap/flush until DMA stops.
+pub(crate) fn flush_epoch(gpu_id: u32) -> Option<u64> {
+    SLOTS
+        .iter()
+        .find(|s| {
+            s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+        })
+        .map(|s| s.epoch.load(Ordering::Relaxed))
+        .filter(|&e| e != 0)
+}
 
 /// GR context buffers of a GA102 by `NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID` (GRAPHICS 0,
 /// GRAPHICS_PM 9, PATCH 0x10, BUNDLE_CB 0x11, PAGEPOOL_GLOBAL 0x12, ATTRIBUTE_CB 0x13, RTV_CB_GLOBAL 0x14,
@@ -1361,6 +1406,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             );
             return Err(EBUSY);
         }
+        if o.uvm_pending.load(Ordering::Acquire) {
+            return Err(EBUSY);
+        }
         let pending = o.pending_hbm_baseline.load(Ordering::Acquire);
         if pending == 0 {
             continue;
@@ -1427,6 +1475,13 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         slot.state.store(FREE, Ordering::Release);
         return Err(EBUSY);
     }
+    let Some(epoch) = reserve_epoch() else {
+        slot.state.store(FREE, Ordering::Release);
+        return Err(EBUSY);
+    };
+    slot.epoch.store(epoch, Ordering::Relaxed);
+    slot.retiring.store(false, Ordering::Relaxed);
+    slot.uvm_pending.store(false, Ordering::Relaxed);
     let r = (|| -> Result<*mut Ga10xGpu, (i32, bool, u32)> {
         // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
         let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false, 0))?;
@@ -1551,7 +1606,6 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
 /// and module-exit join until this succeeds; pending slots keep their identity.
 #[inline(never)]
 pub(crate) fn end(gpu_id: u32) -> Result<(), i32> {
-    unsafe { crate::rmapi_node::ga10x_clear_peer_window(gpu_id) };
     let mut result = Ok(());
     for s in SLOTS.iter() {
         if s.gpu_id.load(Ordering::Acquire) != gpu_id {
@@ -1561,6 +1615,9 @@ pub(crate) fn end(gpu_id: u32) -> Result<(), i32> {
         if state == FREE {
             continue;
         }
+        // Claim the slot before reading its epoch or changing admission. Boot's
+        // quarantine/HBM retry also uses this transition, so it cannot replace
+        // the runtime underneath an incoming-map walk.
         if !matches!(state, ACTIVE | QUARANTINED)
             || s.state
                 .compare_exchange(state, ENDING, Ordering::AcqRel, Ordering::Acquire)
@@ -1569,6 +1626,23 @@ pub(crate) fn end(gpu_id: u32) -> Result<(), i32> {
             result = Err(EBUSY);
             continue;
         }
+        // A boot can reuse a formerly free slot between the initial identity
+        // read and the claim. Never retire that other GPU's new runtime.
+        if s.gpu_id.load(Ordering::Acquire) != gpu_id {
+            s.state.store(state, Ordering::Release);
+            continue;
+        }
+        let epoch = s.epoch.load(Ordering::Acquire);
+        s.retiring.store(true, Ordering::Release);
+        // Keep BAR1 and native ownership intact until other GPUs confirm their
+        // incoming mappings are gone. No stop has occurred on this failure, so
+        // restore the prior runtime state for flush/retry, keeping admission shut.
+        if unsafe { nv_rs_uvm_retire_gpu(gpu_id, epoch, false) } != 0 {
+            s.state.store(state, Ordering::Release);
+            result = Err(EBUSY);
+            continue;
+        }
+        unsafe { crate::rmapi_node::ga10x_clear_peer_window(gpu_id) };
         let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
         let mut dma_retained = s.dma_leaked.load(Ordering::Acquire);
         let mut pending_hbm = s.pending_hbm_baseline.load(Ordering::Acquire);
@@ -1592,7 +1666,13 @@ pub(crate) fn end(gpu_id: u32) -> Result<(), i32> {
         {
             pending_hbm = 0;
         }
-        let pending = dma_retained || pending_hbm != 0;
+        // Only verified whole-runtime DMA stop permits retiring its own page
+        // trees without a hardware flush. A failed native release keeps the
+        // slot identity and PCI owner through another cleanup attempt.
+        let uvm_pending =
+            !dma_retained && unsafe { nv_rs_uvm_retire_gpu(gpu_id, epoch, true) } != 0;
+        s.uvm_pending.store(uvm_pending, Ordering::Release);
+        let pending = dma_retained || pending_hbm != 0 || uvm_pending;
         s.pci_token.store(
             if pending { pci_raw as usize } else { 0 },
             Ordering::Relaxed,

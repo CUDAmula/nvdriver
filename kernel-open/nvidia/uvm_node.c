@@ -42,6 +42,17 @@ extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *repla
                                                u64 *cancelled_va_out);
 
 static DEFINE_MUTEX(nv_rs_uvm_lock);
+extern int nv_rs_uvm_retire_gpu_locked(u32 gpu_id, u64 epoch, bool stopped);
+
+/* Caller already holds the RM-node mutex. Preserve RM -> UVM lock ordering. */
+int nv_rs_uvm_retire_gpu(u32 gpu_id, u64 epoch, bool stopped)
+{
+    int result;
+    mutex_lock(&nv_rs_uvm_lock);
+    result = nv_rs_uvm_retire_gpu_locked(gpu_id, epoch, stopped);
+    mutex_unlock(&nv_rs_uvm_lock);
+    return result;
+}
 /* rmapi_node.c's lock, taken BEFORE nv_rs_uvm_lock where GPU state changes: UVM calls reach the RM objects of a GPU
  * run by GSP-RM (src/nvidia/kernel/gsp_route.rs) and GSP-RM's RPC channel, which the RM API node uses under its lock.
  * The RM API node pins user pages under its lock (nv_rs_rmapi_os_lock_user_pages: rmapi -> mmap_lock), and the kernel
