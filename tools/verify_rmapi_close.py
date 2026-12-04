@@ -40,7 +40,7 @@ def main():
     rust_names = ['find', 'find_root', 'add', 'finish_reservation', 'client_pending',
                   'pending_pre', 'ensure_client', 'alloc_device_mirror', 'post_alloc_failed',
                   'post_dup_object', 'duplicate_mirror', 'is_ga10x_ambiguous_staged',
-                  'private_uvm_source_ready', 'private_uvm_alloc_device', 'private_uvm_duplicate',
+                  'private_uvm_source_ready', 'private_uvm_alloc_device', 'private_uvm_alloc_subdevice', 'alloc_subdevice_mirror', 'private_uvm_duplicate',
                   'private_uvm_object_pending', 'private_uvm_root_pending', 'private_uvm_free_leaf', 'private_uvm_free_root',
                   'drop_subtree', 'drop_client', 'free_client', 'free_client_on_gpu',
                   'free_memory_users', 'prepare_object_free', 'free_mirrored_object',

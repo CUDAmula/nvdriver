@@ -818,10 +818,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     pub fn has_children(&self, client: u32, parent: u32) -> bool {
+        self.has_children_except(client, parent, 0)
+    }
+
+    /// Exclude one cache-owned child when checking for externally retained users.
+    /// Handle zero is never allocated and therefore excludes nothing.
+    pub fn has_children_except(&self, client: u32, parent: u32, excluded: u32) -> bool {
         self.resources
             .iter()
             .flatten()
-            .any(|r| r.client == client && r.parent == parent)
+            .any(|r| r.client == client && r.parent == parent && r.handle != excluded)
     }
 
     /// Only after all native devices/references and firmware roots are retired.

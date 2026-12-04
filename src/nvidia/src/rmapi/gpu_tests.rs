@@ -6203,3 +6203,64 @@ fn private_uvm_space_survives_user_alias_and_client_close() {
     assert_eq!(node.gpu_release(0), 0);
     assert_eq!(node.gpus.last_release_gpu(0), None);
 }
+
+#[test]
+fn private_uvm_subdevice_hierarchy_is_checked_and_cache_owned() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let user = caller(7, false, 1);
+    let client = root(&mut node, &user);
+    let private = node.server.create_private_client().unwrap();
+    let device = node.create_private_device(private, 0xb300).unwrap();
+    assert_eq!(
+        node.create_private_subdevice(client, device),
+        Err(status::INVALID_CLIENT)
+    );
+    assert_eq!(
+        node.create_private_subdevice(private, private),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    let sub = node.create_private_subdevice(private, device).unwrap();
+    let e = node.classes.find(private, sub).unwrap();
+    assert_eq!(
+        (e.kind, e.parent, e.gpu_id, e.instance),
+        (super::gpu::Kind::Subdevice, device, 0xb300, 0)
+    );
+    assert!(node.server.has_children(private, device));
+    assert!(!node.server.has_children_except(private, device, sub));
+    assert!(node.server.has_children_except(private, device, sub + 123));
+    assert!(!node.server.has_children_except(client, device, sub));
+    assert_eq!(
+        node.create_private_subdevice(private, device),
+        Err(status::INSUFFICIENT_RESOURCES)
+    );
+    assert_eq!(
+        node.create_private_subdevice(private, sub),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    assert_eq!(
+        node.release_private_device_after_retirement(private, device),
+        status::IN_USE
+    );
+    assert_eq!(
+        node.release_private_subdevice_after_retirement(client, device, sub),
+        status::INVALID_CLIENT
+    );
+    assert_eq!(
+        node.release_private_subdevice_after_retirement(private, sub, device),
+        status::INVALID_OBJECT_PARENT
+    );
+    assert_eq!(node.close(user.owner), 1);
+    assert!(node.classes.find(private, sub).is_some());
+    assert_eq!(
+        node.release_private_subdevice_after_retirement(private, device, sub),
+        status::OK
+    );
+    assert!(!node.server.has_children(private, device));
+    assert_eq!(
+        node.release_private_device_after_retirement(private, device),
+        status::OK
+    );
+    assert_eq!(node.server.release_private_client(private), status::OK);
+}

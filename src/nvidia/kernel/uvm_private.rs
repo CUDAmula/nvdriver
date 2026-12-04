@@ -18,6 +18,8 @@ struct Device {
     gpu: u32,
     epoch: u64,
     handle: u32,
+    subdevice: u32,
+    subdevice_retired: bool,
     firmware_retired: bool,
     root_retired: bool,
 }
@@ -66,6 +68,8 @@ impl Session {
             }
             if !d.firmware_retired
                 && !d.root_retired
+                && !d.subdevice_retired
+                && Self::subdevice_ready(node, self.client, &d)
                 && gsp_route::private_uvm_object_pending(
                     gpu,
                     self.client,
@@ -104,6 +108,8 @@ impl Session {
             gpu,
             epoch,
             handle,
+            subdevice: 0,
+            subdevice_retired: true,
             firmware_retired: false,
             root_retired: false,
         });
@@ -121,11 +127,41 @@ impl Session {
             gsp_route::private_uvm_object_pending(gpu, self.client, self.client, handle, 0x80)
                 .is_none();
         d.root_retired = gsp_route::private_uvm_root_pending(gpu, self.client).is_none();
+        if st != status::OK {
+            return Err(st);
+        }
+        let subdevice = node.create_private_subdevice(self.client, handle)?;
+        // Publish its native ownership into the cache before firmware allocation.
+        d.subdevice = subdevice;
+        d.subdevice_retired = false;
+        let st = NvStatus(gsp_route::private_uvm_alloc_subdevice(
+            gpu,
+            epoch,
+            self.client,
+            handle,
+            subdevice,
+        ));
+        d.subdevice_retired =
+            gsp_route::private_uvm_object_pending(gpu, self.client, handle, subdevice, 0x2080)
+                .is_none();
         if st == status::OK {
             Ok(handle)
         } else {
             Err(st)
         }
+    }
+
+    fn subdevice_ready(node: &Node, client: u32, d: &Device) -> bool {
+        d.subdevice != 0
+            && !d.subdevice_retired
+            && node.classes.find(client, d.subdevice).is_some_and(|e| {
+                e.kind == Kind::Subdevice
+                    && e.parent == d.handle
+                    && e.gpu_id == d.gpu
+                    && e.instance == 0
+            })
+            && gsp_route::private_uvm_object_pending(d.gpu, client, d.handle, d.subdevice, 0x2080)
+                == Some(false)
     }
 
     /// `held` is durable storage owned by the page tree before firmware DUP.
@@ -218,11 +254,22 @@ impl Session {
         retiring: bool,
     ) -> Result<(u32, u32, u64), NvStatus> {
         let h = held.native;
+        let Some(d) = self
+            .devices
+            .iter()
+            .flatten()
+            .find(|d| d.gpu == gpu && d.epoch == epoch && d.handle == h.device)
+        else {
+            return Err(status::INVALID_STATE);
+        };
         if h.client != self.client
             || h.gpu_id != gpu
             || held.epoch != epoch
             || !held.ready
             || held.firmware_retired
+            || d.firmware_retired
+            || d.root_retired
+            || !Self::subdevice_ready(node, self.client, d)
             || epoch == 0
             || (if retiring {
                 ga10x::flush_epoch(gpu)
@@ -299,8 +346,38 @@ impl Session {
         } {
             return status::INVALID_STATE;
         }
-        if node.server.has_children(self.client, d.handle) {
+        if node
+            .server
+            .has_children_except(self.client, d.handle, d.subdevice)
+        {
             return status::IN_USE;
+        }
+        if d.subdevice != 0 {
+            if node.server.has_children(self.client, d.subdevice) {
+                return status::IN_USE;
+            }
+            if !d.subdevice_retired {
+                let st = NvStatus(gsp_route::private_uvm_free_leaf(
+                    &mut node.gpu_nice,
+                    d.gpu,
+                    d.epoch,
+                    self.client,
+                    d.handle,
+                    d.subdevice,
+                    0x2080,
+                    stopped,
+                ));
+                if st != status::OK {
+                    return st;
+                }
+                d.subdevice_retired = true;
+            }
+            let st =
+                node.release_private_subdevice_after_retirement(self.client, d.handle, d.subdevice);
+            if st != status::OK {
+                return st;
+            }
+            d.subdevice = 0;
         }
         if !d.firmware_retired {
             let st = NvStatus(gsp_route::private_uvm_free_leaf(
@@ -359,7 +436,11 @@ impl Session {
         if d.epoch != epoch {
             return status::INVALID_STATE;
         }
-        if !stopped && node.server.has_children(self.client, d.handle) {
+        if !stopped
+            && node
+                .server
+                .has_children_except(self.client, d.handle, d.subdevice)
+        {
             return status::OK;
         }
         self.retire_device(node, index, stopped)

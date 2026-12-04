@@ -1743,6 +1743,68 @@ pub(crate) fn private_uvm_alloc_device(gpu: u32, epoch: u64, client: u32, device
     alloc_device_mirror(g, client, client, device, &params, 0)
 }
 
+/// Private subdevice publication uses the same reserved mirror transaction as
+/// public allocation. The native cache owns its handle before entering here.
+pub(crate) fn private_uvm_alloc_subdevice(
+    gpu: u32,
+    epoch: u64,
+    client: u32,
+    device: u32,
+    object: u32,
+) -> u32 {
+    if epoch == 0
+        || ga10x::mapping_epoch(gpu) != Some(epoch)
+        || !find_root(gpu, client).is_some_and(|r| r.owner == 0 && !r.pending)
+        || private_uvm_object_pending(gpu, client, client, device, 0x80) != Some(false)
+    {
+        return ST_INVALID_STATE;
+    }
+    let Some(g) = ga10x::get(gpu) else {
+        return ST_INVALID_STATE;
+    };
+    alloc_subdevice_mirror(g, client, device, object, 0)
+}
+
+fn alloc_subdevice_mirror(
+    g: &mut Ga10xGpu,
+    client: u32,
+    device: u32,
+    object: u32,
+    owner: u64,
+) -> u32 {
+    if object == 0
+        || object == client
+        || object == device
+        || client_pending(client)
+        || find(client, object).is_some()
+        || !find_root(g.gpu_id, client).is_some_and(|r| !r.pending)
+        || !find(client, device).is_some_and(|m| {
+            m.gpu == g.gpu_id && m.class == 0x80 && m.parent == client && !m.pending
+        })
+    {
+        return ST_INVALID_STATE;
+    }
+    let m = Mirror {
+        used: true,
+        pending: true,
+        gpu: g.gpu_id,
+        owner,
+        client,
+        parent: device,
+        object,
+        class: 0x2080,
+    };
+    if !add(m) {
+        return ST_NO_MEMORY;
+    }
+    // NV2080_ALLOC_PARAMETERS.subDeviceId = 0; every GSP exposes one device.
+    let result = g.rm_alloc_staged(client, device, object, 0x2080, &mut [0; 4]);
+    if !is_ga10x_ambiguous_staged(result) {
+        finish_reservation(m, result == Ok(0));
+    }
+    status(result.map_err(|(e, _)| e))
+}
+
 /// Source permission and private native identity must already be validated by
 /// the native adapter. The same publication transaction serves public and UVM
 /// duplication, but UVM always uses REJECT_KERNEL_DUP_PRIVILEGE (NVOS55 flag 1).
@@ -1813,9 +1875,9 @@ pub(crate) fn private_uvm_free_leaf(
     if epoch == 0
         || object == 0
         || object == client
-        || !matches!(class, 0x80 | 0x90f1)
+        || !matches!(class, 0x80 | 0x2080 | 0x90f1)
         || (class == 0x80 && parent != client)
-        || (class == 0x90f1 && (parent == client || parent == object || parent == 0))
+        || (class != 0x80 && (parent == client || parent == object || parent == 0))
     {
         return ST_INVALID_STATE;
     }
@@ -2002,19 +2064,7 @@ fn post_alloc(
         0x2080 => {
             let dev = find(client, parent)?;
             let g = ga10x::get(dev.gpu)?;
-            let p = scratch(4); // NV2080_ALLOC_PARAMETERS: subDeviceId 0
-            let r = g.rm_alloc(client, parent, object, class, p);
-            trace(
-                b"alloc subdevice (client, object, class, status)\0",
-                client,
-                object,
-                class,
-                err(r),
-            );
-            if r != Ok(0) {
-                return Some(status(r));
-            }
-            Some(record(g, mirror(dev.gpu)).err().unwrap_or(0))
+            Some(alloc_subdevice_mirror(g, client, parent, object, owner))
         }
         // FERMI_VASPACE_A: forwarded with the user's parameters (NV_VASPACE_ALLOCATION_PARAMETERS, 0x38 bytes). One
         // UVM will own (flags IS_EXTERNALLY_OWNED 0x8) gets its page directory from UVM later

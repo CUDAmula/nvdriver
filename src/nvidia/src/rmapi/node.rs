@@ -941,6 +941,69 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Native NV20_SUBDEVICE_0 owned by UVM's cached device. These hosts use
+    /// one subdevice per device (instance zero), as does the GSP bridge.
+    pub fn create_private_subdevice(&mut self, client: u32, device: u32) -> Result<u32, NvStatus> {
+        if !self.server.is_private_client(client) {
+            return Err(status::INVALID_CLIENT);
+        }
+        if !self
+            .classes
+            .find(client, device)
+            .is_some_and(|e| e.kind == Kind::Device && e.parent == client)
+        {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
+        let mut request = Alloc {
+            root: client,
+            parent: device,
+            new: 0,
+            class: 0x2080,
+            flags: 0,
+        };
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        let st = self.server.alloc(
+            &server::PRIVATE_CALLER,
+            &mut request,
+            true,
+            &mut [0; 4],
+            &mut bound,
+        );
+        if st == status::OK {
+            Ok(request.new)
+        } else {
+            Err(st)
+        }
+    }
+
+    /// Requires confirmed firmware free or exact runtime stop before native free.
+    pub fn release_private_subdevice_after_retirement(
+        &mut self,
+        client: u32,
+        device: u32,
+        handle: u32,
+    ) -> NvStatus {
+        if !self.server.is_private_client(client) {
+            return status::INVALID_CLIENT;
+        }
+        if !self
+            .classes
+            .find(client, handle)
+            .is_some_and(|e| e.kind == Kind::Subdevice && e.parent == device && e.instance == 0)
+        {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        self.release_private_leaf(client, handle)
+    }
+
     /// Native half of nvGpuOpsDupAddressSpace. Source permissions use the actual
     /// invoking caller, independently of the private destination's owner zero.
     /// The kernel's eventual firmware DUP must use REJECT_KERNEL_DUP_PRIVILEGE.

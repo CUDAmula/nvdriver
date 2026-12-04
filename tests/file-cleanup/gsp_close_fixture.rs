@@ -45,6 +45,7 @@ struct Ga10xGpu {
     objs: Objects,
     alloc_result: Option<Result<u32, (i32, bool)>>,
     device_result: Option<Result<u32, (i32, bool)>>,
+    subdevice_result: Option<Result<u32, (i32, bool)>>,
     device_params: Vec<Vec<u8>>,
     dup_result: Option<Result<u32, (i32, bool)>>,
     alloc_calls: usize,
@@ -83,6 +84,12 @@ impl Ga10xGpu {
             assert_eq!(rd(params, 0), c);
             assert!(find_root(self.gpu_id, c).unwrap().pending);
             self.alloc_result.unwrap_or(Ok(0))
+        } else if class == 0x2080 {
+            assert_eq!(params, &[0; 4]);
+            let m = find(c, o).unwrap();
+            assert!(m.pending && m.parent == p && m.gpu == self.gpu_id);
+            assert_eq!(find(c, p).unwrap().class, 0x80);
+            self.subdevice_result.unwrap_or(Ok(0))
         } else {
             assert_eq!((p, class, params.len(), rd(params, 0)), (c, 0x80, 56, 0));
             let mirror = find(c, o).unwrap();
@@ -420,6 +427,7 @@ fn object_free_cases() {
     assert!(gpu(0).calls.is_empty());
 }
 fn main() {
+    private_subdevice_cases();
     private_uvm_bridge_cases();
     for failure in [Err(-5), Ok(0x65), Ok(0x40)] {
         let mut nice = reset();
@@ -996,4 +1004,144 @@ fn private_uvm_bridge_cases() {
         ST_INVALID_STATE
     );
     println!("Private UVM firmware bridge: exact runtime/source/device/root, flag1, staged outcomes, original-client close, retained failed free, child guards, absent-mirror refusal, verified-stop cleanup and multi-GPU root isolation passed");
+}
+
+fn private_subdevice_cases() {
+    // No mirror capacity means no firmware publication, even with valid parents.
+    let _n = node();
+    fixture_client(200, 0, 0);
+    gpu(0).epoch = 10;
+    assert_eq!(
+        private_uvm_alloc_subdevice(0, 10, 200, 201, 202),
+        ST_NO_MEMORY
+    );
+    assert_eq!(gpu(0).alloc_calls, 0);
+    // Native sharing policy may authorize a different invoking file owner for
+    // public allocation. Only the private entry point requires private parents.
+    let mut n = node();
+    reserve_room(1);
+    assert_eq!(alloc_subdevice_mirror(gpu(0), 100, 101, 102, 9), 0);
+    assert_eq!(find(100, 102).unwrap().owner, 9);
+    assert_eq!(
+        free_mirrored_object(&mut n.gpu_nice, find(100, 102).unwrap()),
+        Ok(())
+    );
+    for outcome in [
+        Ok(0),
+        Ok(0x56),
+        Err((-5, false)),
+        Err((-5, true)),
+        Err((-110, true)),
+        Err((-71, true)),
+    ] {
+        let mut n = node();
+        fixture_client(200, 0, 0);
+        gpu(0).epoch = 10;
+        reserve_room(1);
+        gpu(0).subdevice_result = Some(outcome);
+        let st = private_uvm_alloc_subdevice(0, 10, 200, 201, 202);
+        assert_eq!(st, status(outcome.map_err(|(e, _)| e)));
+        let kept = outcome == Ok(0) || is_ga10x_ambiguous_staged(outcome);
+        assert_eq!(
+            private_uvm_object_pending(0, 200, 201, 202, 0x2080),
+            kept.then_some(outcome != Ok(0))
+        );
+        if kept {
+            assert_eq!(
+                private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 200, 201, 0x80, false),
+                ST_INVALID_STATE
+            );
+            gpu(0).result.0 = Some(Err(-5));
+            assert_ne!(
+                private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 201, 202, 0x2080, false),
+                0
+            );
+            assert!(find(200, 202).is_some());
+            gpu(0).result.0 = Some(Ok(0));
+            assert_eq!(
+                private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 201, 202, 0x2080, false),
+                0
+            );
+        }
+        assert_eq!(
+            private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 200, 201, 0x80, false),
+            0
+        );
+        assert_eq!(private_uvm_free_root(&mut n.gpu_nice, 0, 10, 200, false), 0);
+    }
+    for scenario in 0..10 {
+        let _n = node();
+        fixture_client(200, 0, 0);
+        gpu(0).epoch = 10;
+        reserve_room(1);
+        match scenario {
+            0 => gpu(0).epoch += 1,
+            1 => gpu(0).retiring = true,
+            2 => gpu(0).available = false,
+            3 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 200 && m.class == CLASS_ROOT)
+                    .unwrap()
+                    .owner = 7
+            }
+            4 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 200 && m.object == 201)
+                    .unwrap()
+                    .pending = true
+            }
+            5 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 200 && m.object == 201)
+                    .unwrap()
+                    .class = 0x2080
+            }
+            6 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 200 && m.object == 201)
+                    .unwrap()
+                    .gpu = 1
+            }
+            7..=9 => (),
+            _ => unreachable!(),
+        }
+        let object = match scenario {
+            7 => 0,
+            8 => 200,
+            9 => 201,
+            _ => 202,
+        };
+        assert_eq!(
+            private_uvm_alloc_subdevice(0, 10, 200, 201, object),
+            ST_INVALID_STATE
+        );
+        assert_eq!(gpu(0).alloc_calls, 0);
+    }
+    let mut n = node();
+    fixture_client(200, 0, 0);
+    gpu(0).epoch = 10;
+    reserve_room(1);
+    assert_eq!(private_uvm_alloc_subdevice(0, 10, 200, 201, 202), 0);
+    let before = gpu(0).alloc_calls;
+    assert_eq!(
+        private_uvm_alloc_subdevice(0, 10, 200, 201, 202),
+        ST_INVALID_STATE
+    );
+    assert_eq!(gpu(0).alloc_calls, before);
+    gpu(0).stopped = true;
+    let before = gpu(0).object_calls.len();
+    assert_ne!(
+        private_uvm_free_leaf(&mut n.gpu_nice, 0, 11, 200, 201, 202, 0x2080, true),
+        0
+    );
+    assert_eq!(
+        private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 201, 202, 0x2080, true),
+        0
+    );
+    assert_eq!(gpu(0).object_calls.len(), before);
+    println!("Private subdevice bridge: staged allocation/free, parent/epoch/owner guards and exact-stop cleanup pass");
 }

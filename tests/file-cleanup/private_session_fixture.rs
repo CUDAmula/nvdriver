@@ -67,6 +67,9 @@ struct World {
     device_result: u32,
     root_pending: bool,
     device_pending: bool,
+    subdevice_result: u32,
+    subdevice_pending: bool,
+    native_oom_after_device: bool,
     dup_result: u32,
     dup_pending: bool,
     fail_free: bool,
@@ -186,6 +189,20 @@ mod gsp_route {
             if dp || st == 0 {
                 w.mirrors.insert((g, c, h), (c, 0x80, dp));
             }
+            w.native_oom = w.native_oom_after_device;
+            st
+        })
+    }
+    pub fn private_uvm_alloc_subdevice(g: u32, e: u64, c: u32, d: u32, h: u32) -> u32 {
+        assert_eq!(ga10x::mapping_epoch(g), Some(e));
+        assert_eq!(private_uvm_object_pending(g, c, c, d, 0x80), Some(false));
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.calls.push("subdevice");
+            let (st, pending) = (w.subdevice_result, w.subdevice_pending);
+            if st == 0 || pending {
+                w.mirrors.insert((g, c, h), (d, 0x2080, pending));
+            }
             st
         })
     }
@@ -219,8 +236,11 @@ mod gsp_route {
         });
         WORLD.with(|w| {
             let mut w = w.borrow_mut();
-            w.calls
-                .push(if k == 0x80 { "free-device" } else { "free-va" });
+            w.calls.push(match k {
+                0x80 => "free-device",
+                0x2080 => "free-subdevice",
+                _ => "free-va",
+            });
             if w.fail_free && !stop {
                 return status::INVALID_STATE.0;
             }
@@ -377,7 +397,7 @@ fn main() {
         s.retain(&mut n, &who, c, h, GPU, epoch(), &mut b),
         status::OK
     );
-    assert_eq!(calls(), ["device", "dup", "dup"]);
+    assert_eq!(calls(), ["device", "subdevice", "dup", "dup"]);
     let (pc, ph, id) = s
         .resolve(&n, a.as_ref().unwrap(), GPU, epoch(), false)
         .unwrap();
@@ -400,7 +420,7 @@ fn main() {
         Ok((pc, ph, id))
     );
     assert_eq!(s.retire_gpu(&mut n, GPU, epoch(), false), status::OK);
-    assert_eq!(calls(), ["device", "dup", "dup"]);
+    assert_eq!(calls(), ["device", "subdevice", "dup", "dup"]);
     let dir = nv_rs_core::rmapi::channel::PageDir {
         address: 0x80000,
         entries: 512,
@@ -544,7 +564,7 @@ fn main() {
             status::INVALID_STATE
         );
         assert_eq!(a.is_some(), pending);
-        assert_eq!(n.server.resource_count(), before + 1 + usize::from(pending));
+        assert_eq!(n.server.resource_count(), before + 2 + usize::from(pending));
         if pending {
             assert!(s
                 .resolve(&n, a.as_ref().unwrap(), GPU, epoch(), false)
@@ -583,6 +603,100 @@ fn main() {
         WORLD.with(|w| w.borrow_mut().epoch_delta = 0);
         finish(&mut s, &mut n);
     }
+    // A native subdevice failure follows the published device, and both
+    // definite and ambiguous firmware failures retain native cache ownership.
+    for scenario in 0..3 {
+        let (mut n, user, c, h) = setup();
+        let mut s = Session::new();
+        let mut a = None;
+        let before = n.server.resource_count();
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.native_oom_after_device = scenario == 0;
+            w.subdevice_result = status::INVALID_STATE.0;
+            w.subdevice_pending = scenario == 2;
+        });
+        assert_eq!(
+            s.retain(&mut n, &user, c, h, GPU, epoch(), &mut a),
+            if scenario == 0 {
+                status::INSUFFICIENT_RESOURCES
+            } else {
+                status::INVALID_STATE
+            }
+        );
+        assert!(a.is_none());
+        assert!(!calls().contains(&"dup"));
+        assert_eq!(
+            n.server.resource_count(),
+            before + if scenario == 0 { 1 } else { 2 }
+        );
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.native_oom = false;
+            w.fail_free = true;
+        });
+        assert_eq!(
+            s.retire_gpu(&mut n, GPU, epoch(), false),
+            status::INVALID_STATE
+        );
+        assert_eq!(s.finish(&mut n), status::IN_USE);
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.fail_free = false;
+        });
+        finish(&mut s, &mut n);
+        assert_eq!(n.server.resource_count(), before);
+        assert_eq!(
+            calls().iter().filter(|c| **c == "free-subdevice").count(),
+            if scenario == 2 { 2 } else { 0 }
+        );
+    }
+    // Native descendants of the cached subdevice retain it and the GPU hold.
+    let (mut n, user, c, h) = setup();
+    let mut s = Session::new();
+    let mut a = None;
+    assert_eq!(
+        s.retain(&mut n, &user, c, h, GPU, epoch(), &mut a),
+        status::OK
+    );
+    let (pc, ph, _) = s
+        .resolve(&n, a.as_ref().unwrap(), GPU, epoch(), false)
+        .unwrap();
+    let pd = n.classes.find(pc, ph).unwrap().parent;
+    let sub = WORLD.with(|w| {
+        w.borrow()
+            .mirrors
+            .iter()
+            .find_map(|((_, c, h), (p, k, _))| (*c == pc && *p == pd && *k == 0x2080).then_some(*h))
+            .unwrap()
+    });
+    let mut req = nv_rs_core::rmapi::server::Alloc {
+        root: pc,
+        parent: sub,
+        new: 0,
+        class: 2,
+        flags: 0,
+    };
+    assert_eq!(
+        n.server
+            .alloc(&PRIVATE_CALLER, &mut req, true, &mut [0; 32], &mut Child),
+        status::OK
+    );
+    assert_eq!(s.release(&mut n, &mut a, false), status::OK);
+    let before = calls().len();
+    assert_eq!(s.retire_gpu(&mut n, GPU, epoch(), false), status::IN_USE);
+    assert_eq!(calls().len(), before);
+    assert_eq!(
+        n.server
+            .free(&PRIVATE_CALLER, pc, req.new, &mut Child)
+            .status,
+        status::OK
+    );
+    finish(&mut s, &mut n);
+    assert_eq!(
+        &calls()[calls().len() - 3..],
+        ["free-subdevice", "free-device", "free-root"]
+    );
     // Device-cache allocation fails before native/firmware ownership changes.
     for native in [false, true] {
         let (mut n, user, c, h) = setup();
