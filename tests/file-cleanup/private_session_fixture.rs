@@ -73,6 +73,8 @@ struct World {
     channel_fail_at: Option<usize>,
     channel_pending: bool,
     channel_source_live: bool,
+    stop_replies: Vec<(bool, bool)>,
+    stop_calls: Vec<(bool, bool, bool)>,
 
     device_result: u32,
     root_pending: bool,
@@ -251,6 +253,32 @@ mod gsp_route {
                 channel: sh,
                 live: w.channel_source_live,
             })
+        })
+    }
+    pub fn private_uvm_stop_channel(
+        g: u32,
+        e: u64,
+        c: u32,
+        sub: u32,
+        ret: u32,
+        inst: u64,
+        chid: u32,
+        space: u64,
+        stop: bool,
+        evict: bool,
+        immediate: bool,
+    ) -> (bool, bool) {
+        let pin = private_uvm_retained_channel(g, e, c, ret).unwrap();
+        assert_eq!((pin.instance, pin.chid, pin.space_id), (inst, chid, space));
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            assert_eq!(w.mirrors.get(&(g, c, sub)).unwrap().1, 0x2080);
+            w.stop_calls.push((stop, evict, immediate));
+            if w.stop_replies.is_empty() {
+                (true, true)
+            } else {
+                w.stop_replies.remove(0)
+            }
         })
     }
     pub fn private_uvm_source_ready(g: u32, e: u64, c: u32, h: u32) -> bool {
@@ -696,6 +724,11 @@ fn channel_session_cases() {
             .instance,
         0x40000
     );
+    assert_eq!(unsafe { uvm_private_channel_tree(7, token) }, Some(8));
+    assert_eq!(
+        unsafe { uvm_stop_private_channel(7, 8, token, false) },
+        Ok(nv_rs_core::uvm::channel_stop::ChannelStop::Stopped)
+    );
     assert!(!unsafe { uvm_release_private_channel(9, 8, token, false) });
     assert!(unsafe { uvm_release_private_channel(7, 8, token, false) });
     assert!(unsafe { uvm_release_private_space(&mut held, false) });
@@ -710,8 +743,113 @@ fn channel_session_cases() {
     let _ = user;
     println!("Private channel Session: Device/TSG parents, source close, owner/tree guards, failed publication/free, child-first retry and failed registration ownership passed");
 }
+fn channel_stop_retry_cases() {
+    use nv_rs_core::uvm::channel_stop::ChannelStop;
+    for native_failure in [false, true] {
+        let (mut n, user, c, h, ch) = channel_fixture_setup(true);
+        let mut s = Session::new();
+        let mut held = None;
+        assert_eq!(
+            s.retain(&mut n, &user, c, h, GPU, epoch(), &mut held),
+            status::OK
+        );
+        let t = s
+            .retain_channel(&mut n, &user, held.as_ref().unwrap(), 7, 8, c, ch)
+            .unwrap();
+        let id = s.channel_identity(&n, 7, 8, t, false).unwrap();
+        assert_eq!(s.channel_tree(7, t), Some(8));
+        assert_eq!(s.channel_tree(9, t), None);
+        assert!(s.stop_channel(&n, 9, 8, t, false).is_err());
+        assert!(s.stop_channel(&n, 7, 9, t, false).is_err());
+        WORLD.with(|w| w.borrow_mut().stop_replies = vec![(true, false), (true, true)]);
+        assert_eq!(
+            s.stop_channel(&n, 7, 8, t, false),
+            Ok(ChannelStop::Unconfirmed)
+        );
+        assert!(s.channel_identity(&n, 7, 8, t, false).is_err());
+        assert!(s.channel_identity(&n, 7, 8, t, true).is_ok());
+        assert_eq!(s.release_channel(&mut n, 7, 8, t, false), status::IN_USE);
+        assert!(s.channel_identity(&n, 7, 8, t, true).is_ok());
+        assert_eq!(s.stop_channel(&n, 7, 8, t, true), Ok(ChannelStop::Stopped));
+        assert_eq!(
+            WORLD.with(|w| w.borrow().stop_calls.clone()),
+            [(false, false, false), (true, false, true)]
+        );
+        let mut req = nv_rs_core::rmapi::server::Alloc {
+            root: id.client,
+            parent: id.retainer,
+            new: 0,
+            class: 2,
+            flags: 0,
+        };
+        if native_failure {
+            assert_eq!(
+                n.server
+                    .alloc(&PRIVATE_CALLER, &mut req, true, &mut [0; 32], &mut Child),
+                status::OK
+            );
+        } else {
+            WORLD.with(|w| w.borrow_mut().fail_free = true);
+        }
+        assert_ne!(s.release_channel(&mut n, 7, 8, t, false), status::OK);
+        assert!(s.channel_identity(&n, 7, 8, t, true).is_err());
+        // stop + release retry remains valid after ready=false, including after
+        // the c574 firmware mirror/pin was already removed by successful FREE.
+        for _ in 0..2 {
+            assert_eq!(s.stop_channel(&n, 7, 8, t, true), Ok(ChannelStop::Stopped));
+            assert_ne!(s.release_channel(&mut n, 7, 8, t, false), status::OK);
+        }
+        assert_eq!(WORLD.with(|w| w.borrow().stop_calls.len()), 2);
+        WORLD.with(|w| w.borrow_mut().epoch_delta = 1);
+        assert!(s.stop_channel(&n, 7, 8, t, true).is_err());
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.epoch_delta = 0;
+            w.fail_free = false;
+        });
+        if native_failure {
+            assert_eq!(
+                n.server
+                    .free(&PRIVATE_CALLER, id.client, req.new, &mut Child)
+                    .status,
+                status::OK
+            );
+        }
+        assert_eq!(s.release_channel(&mut n, 7, 8, t, false), status::OK);
+        assert_eq!(s.channel_tree(7, t), None);
+        assert!(s.stop_channel(&n, 7, 8, t, false).is_err());
+        assert_eq!(s.release(&mut n, &mut held, false), status::OK);
+        finish(&mut s, &mut n);
+    }
+    // A missing retainer before a stop is never proof. Exact whole-runtime stop
+    // remains an independent positive proof, including a non-ready record.
+    let (mut n, user, c, h, ch) = channel_fixture_setup(false);
+    let mut s = Session::new();
+    let mut held = None;
+    assert_eq!(
+        s.retain(&mut n, &user, c, h, GPU, epoch(), &mut held),
+        status::OK
+    );
+    let t = s
+        .retain_channel(&mut n, &user, held.as_ref().unwrap(), 7, 8, c, ch)
+        .unwrap();
+    WORLD.with(|w| w.borrow_mut().channel_pins.clear());
+    assert!(s.stop_channel(&n, 7, 8, t, false).is_err());
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        w.stopped = true;
+        w.epoch_delta = 1;
+    });
+    assert!(s.stop_channel(&n, 7, 8, t, false).is_err());
+    WORLD.with(|w| w.borrow_mut().epoch_delta = 0);
+    assert_eq!(s.stop_channel(&n, 7, 8, t, false), Ok(ChannelStop::Stopped));
+    assert_eq!(s.release(&mut n, &mut held, true), status::OK);
+    finish(&mut s, &mut n);
+    println!("Private Session stop progress: partial stop/evict, native and firmware free failures, repeated stop/release, exact epochs, missing retainer and stale token passed");
+}
 fn main() {
     channel_session_cases();
+    channel_stop_retry_cases();
     let who = unsafe { uvm_rm_caller(7) };
     assert_eq!(
         (who.owner, who.pid, who.admin, who.gpu_access),

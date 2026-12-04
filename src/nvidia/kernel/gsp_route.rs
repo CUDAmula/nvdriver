@@ -1994,6 +1994,76 @@ pub(crate) fn private_uvm_retained_channel(
     objs::retained_channel(ga10x::get(gpu)?, client, handle)
 }
 
+/// Stop only the canonical instance pinned by this private retainer. Success of
+/// each control is a separate durable fact; an error reply or missing object is
+/// not a stop proof. The Session stores the returned progress before any free.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn private_uvm_stop_channel(
+    gpu: u32,
+    epoch: u64,
+    client: u32,
+    subdevice: u32,
+    retainer: u32,
+    instance: u64,
+    chid: u32,
+    space_id: u64,
+    stop_done: bool,
+    evict_done: bool,
+    immediate: bool,
+) -> (bool, bool) {
+    let unchanged = (stop_done, evict_done);
+    let Some(channel) = private_uvm_retained_channel(gpu, epoch, client, retainer) else {
+        return unchanged;
+    };
+    if instance == 0
+        || space_id == 0
+        || channel.instance != instance
+        || channel.chid != chid
+        || channel.space_id != space_id
+        || !find(client, subdevice)
+            .is_some_and(|m| m.gpu == gpu && m.owner == 0 && m.class == 0x2080 && !m.pending)
+    {
+        return unchanged;
+    }
+    // This is explicit host lifetime state on a still-retained canonical slot:
+    // obj_free/client_free cleared live only after confirmed firmware retirement.
+    // An absent retainer above must never take this path.
+    if !channel.live {
+        return (true, true);
+    }
+    if !find(channel.client, channel.channel)
+        .is_some_and(|m| m.gpu == gpu && !m.pending && is_gsp_channel_class(m.class))
+    {
+        return unchanged;
+    }
+    let Some(g) = ga10x::get(gpu) else {
+        return unchanged;
+    };
+    let mut stop = stop_done;
+    if !stop {
+        let mut params = [u8::from(immediate)];
+        stop =
+            g.rm_control_staged(channel.client, channel.channel, 0xa06f_0112, &mut params) == Ok(0);
+    }
+    // nvGpuOpsStopChannel sends eviction after STOP even if STOP returned an
+    // error. Only GR needs it; SEC2/CE have no GR context to evict.
+    let mut evict = evict_done || !(1..=8).contains(&channel.engine);
+    if !evict {
+        let mut params = [0u8; 20];
+        for (at, value) in [
+            (0, 1),
+            (4, client),
+            (12, channel.client),
+            (16, channel.channel),
+        ] {
+            wr(&mut params, at, value);
+        }
+        evict = g.rm_control_staged(client, subdevice, 0x2080_012c, &mut params) == Ok(0);
+    }
+    (stop, evict)
+}
+
 /// Creation-time observation under the RM lock, used by the private session to
 /// distinguish a never-published root from retained ready/pending ownership.
 pub(crate) fn private_uvm_root_pending(gpu: u32, client: u32) -> Option<bool> {

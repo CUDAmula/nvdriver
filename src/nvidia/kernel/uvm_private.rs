@@ -4,6 +4,7 @@ use super::Node;
 use crate::{ga10x, gsp_route, kernel_vec::KernelVec};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::{gpu::Kind, node::PrivateVaSpace, server::Caller, status};
+use nv_rs_core::uvm::channel_stop::ChannelStop;
 
 #[derive(Clone, Copy)]
 pub(crate) struct HeldSpace {
@@ -51,6 +52,9 @@ struct HeldChannel {
     instance: u64,
     chid: u32,
     leaves: [ChannelLeaf; 3],
+    stopping: bool,
+    stop_confirmed: bool,
+    evict_confirmed: bool,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct ChannelIdentity {
@@ -378,6 +382,9 @@ impl Session {
             instance: source.instance,
             chid: source.chid,
             leaves: [ChannelLeaf::EMPTY; 3],
+            stopping: false,
+            stop_confirmed: false,
+            evict_confirmed: false,
         });
         let result =
             self.acquire_channel_leaves(node, caller, position, source.group, source.share);
@@ -505,7 +512,7 @@ impl Session {
             .find(|c| c.token == token && c.owner == owner && c.tree == tree)
             .ok_or(status::INVALID_OBJECT_HANDLE)?;
         let h = c.space.native;
-        if !c.ready {
+        if !c.ready || (!retiring && c.stopping) {
             return Err(status::INVALID_STATE);
         }
         let (_, _, space_id) = self.resolve(node, &c.space, h.gpu_id, c.space.epoch, retiring)?;
@@ -543,6 +550,72 @@ impl Session {
         })
     }
 
+    /// Scope lookup remains available after partial leaf retirement. It grants
+    /// no identity or stop proof; the backend still checks this file's page tree.
+    pub(crate) fn channel_tree(&self, owner: u64, token: u64) -> Option<u64> {
+        self.channels
+            .iter()
+            .flatten()
+            .find(|c| c.owner == owner && c.token == token)
+            .map(|c| c.tree)
+    }
+
+    /// A completed stop survives partial firmware/native free. Requiring a live
+    /// c574 on that retry would strand the record after its own successful free.
+    pub(crate) fn stop_channel(
+        &mut self,
+        node: &Node,
+        owner: u64,
+        tree: u64,
+        token: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, NvStatus> {
+        let i = self
+            .channels
+            .iter()
+            .position(|c| c.is_some_and(|c| c.owner == owner && c.tree == tree && c.token == token))
+            .ok_or(status::INVALID_OBJECT_HANDLE)?;
+        let c = self.channels.as_slice()[i].unwrap();
+        let h = c.space.native;
+        if h.client != self.client || c.space.epoch == 0 {
+            return Err(status::INVALID_STATE);
+        }
+        let runtime_stopped = ga10x::stopped_epoch_matches(h.gpu_id, c.space.epoch);
+        if !runtime_stopped && ga10x::flush_epoch(h.gpu_id) != Some(c.space.epoch) {
+            return Err(status::INVALID_STATE);
+        }
+        if runtime_stopped || (c.stop_confirmed && c.evict_confirmed) {
+            let state = self.channels.as_mut_slice()[i].as_mut().unwrap();
+            state.stopping = true;
+            state.stop_confirmed = true;
+            state.evict_confirmed = true;
+            return Ok(ChannelStop::Stopped);
+        }
+        let id = self.channel_identity(node, owner, tree, token, true)?;
+        self.channels.as_mut_slice()[i].as_mut().unwrap().stopping = true;
+        let (stop, evict) = gsp_route::private_uvm_stop_channel(
+            id.gpu,
+            id.epoch,
+            id.client,
+            id.subdevice,
+            id.retainer,
+            id.instance,
+            id.chid,
+            id.space_id,
+            c.stop_confirmed,
+            c.evict_confirmed,
+            immediate,
+        );
+        let state = self.channels.as_mut_slice()[i].as_mut().unwrap();
+        state.stop_confirmed = stop;
+        state.evict_confirmed = evict;
+        Ok(if stop && evict {
+            ChannelStop::Stopped
+        } else {
+            ChannelStop::Unconfirmed
+        })
+    }
+
     /// Caller must first retire retained descriptors and mapped/bound resources.
     /// Native frees can fail independently after firmware frees; flags survive.
     pub(crate) fn release_channel(
@@ -573,6 +646,9 @@ impl Session {
             })
         {
             return status::INVALID_STATE;
+        }
+        if c.stopping && !(c.stop_confirmed && c.evict_confirmed) && !stopped {
+            return status::IN_USE;
         }
         c.ready = false;
         // Retainer, context share, then group: exact child-before-parent order.

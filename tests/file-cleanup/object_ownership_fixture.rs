@@ -522,6 +522,15 @@ fn channel_retainer_cases() {
         Ok(())
     );
     assert_eq!(retained_channel(&g, 200, 204).unwrap().instance, 0x30000);
+    let slot = retained_channel(&g, 200, 204).unwrap().group_slot.unwrap();
+    for engine in [0, 1, 9, 0x26] {
+        g.objs.tsg[slot].engine = engine;
+        assert_eq!(
+            retained_channel(&g, 200, 204).unwrap().engine,
+            if engine == 0 { 1 } else { engine }
+        );
+    }
+    g.objs.tsg[slot].engine = 0;
     client_free(&mut g, 100);
     assert!(g.mem.freed.is_empty() && g.sys.freed.is_empty() && g.roots.is_empty());
     assert!(g.objs.chid_used(8));

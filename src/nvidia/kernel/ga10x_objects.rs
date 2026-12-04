@@ -668,6 +668,7 @@ pub(crate) struct RetainedChannel {
     pub instance: u64,
     pub space_id: u64,
     pub chid: u32,
+    pub engine: u32,
     pub group_slot: Option<usize>,
     pub share_slot: Option<usize>,
 }
@@ -678,6 +679,10 @@ pub(crate) fn retained_channel(g: &Ga10xGpu, client: u32, handle: u32) -> Option
         return None;
     }
     let ch = g.objs.chan[a.slot];
+    let engine = ch
+        .tsg_slot
+        .checked_sub(1)
+        .map_or(ch.engine, |t| g.objs.tsg[t].engine);
     Some(RetainedChannel {
         client: ch.client,
         channel: ch.handle,
@@ -685,6 +690,8 @@ pub(crate) fn retained_channel(g: &Ga10xGpu, client: u32, handle: u32) -> Option
         instance: ch.inst,
         space_id: ch.space_id,
         chid: ch.chid,
+        // Retain canonical group identity; zero is the default GR engine.
+        engine: if engine == 0 { 1 } else { engine },
         group_slot: ch.tsg_slot.checked_sub(1),
         share_slot: ch.share_slot.checked_sub(1),
     })

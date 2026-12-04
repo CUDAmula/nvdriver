@@ -68,6 +68,10 @@ struct Ga10xGpu {
     object_calls: Vec<(u32, u32, u32)>,
     users: Vec<(u32, u32, u32)>, // channel, group, memory (client 100)
     fail_object: Option<u32>,
+    control_replies: Vec<Result<u32, (i32, bool)>>,
+    control_calls: Vec<(u32, u32, u32, Vec<u8>)>,
+    retained_live: Option<bool>,
+    retained_engine: Option<u32>,
 }
 #[derive(Default)]
 struct ResultStatus(Option<Result<u32, i32>>);
@@ -83,6 +87,20 @@ struct RootOwner {
     flcn_map_root: u64,
 }
 impl Ga10xGpu {
+    fn rm_control_staged(
+        &mut self,
+        c: u32,
+        o: u32,
+        cmd: u32,
+        p: &mut [u8],
+    ) -> Result<u32, (i32, bool)> {
+        self.control_calls.push((c, o, cmd, p.to_vec()));
+        if self.control_replies.is_empty() {
+            Ok(0)
+        } else {
+            self.control_replies.remove(0)
+        }
+    }
     fn rm_alloc_staged(
         &mut self,
         c: u32,
@@ -207,6 +225,11 @@ mod objs {
     pub struct RetainedChannel {
         pub live: bool,
         pub instance: u64,
+        pub chid: u32,
+        pub space_id: u64,
+        pub client: u32,
+        pub channel: u32,
+        pub engine: u32,
     }
     pub fn channel_retain(
         g: &mut Ga10xGpu,
@@ -227,8 +250,13 @@ mod objs {
         g.object_aliases
             .contains(&(c, h, 0xc574))
             .then_some(RetainedChannel {
-                live: true,
+                live: g.retained_live.unwrap_or(true),
                 instance: 0x30000,
+                chid: 7,
+                space_id: 9,
+                client: 100,
+                channel: 103,
+                engine: g.retained_engine.unwrap_or(1),
             })
     }
     const ENOSPC: i32 = -28;
@@ -523,8 +551,121 @@ fn private_channel_source_cases() {
         .pending = true;
     assert!(private_uvm_channel_source(0, 10, 100, 103).is_none());
 }
+fn private_channel_stop_cases() {
+    fn setup() {
+        let _ = node();
+        fixture_client(200, 0, 0);
+        gpu(0).epoch = 10;
+        object(103, 101, 0xc46f);
+        reserve_room(2);
+        assert_eq!(
+            private_uvm_alloc_channel_retainer(0, 10, 200, 201, 204, 100, 103),
+            0
+        );
+        assert_eq!(private_uvm_alloc_subdevice(0, 10, 200, 201, 205), 0);
+    }
+    let outcomes = [
+        Ok(0),
+        Ok(0x1f),
+        Ok(0x65),
+        Err((-5, false)),
+        Err((-5, true)),
+        Err((-110, true)),
+    ];
+    for stop in outcomes {
+        for evict in outcomes {
+            setup();
+            gpu(0).control_replies = vec![stop, evict];
+            let result =
+                private_uvm_stop_channel(0, 10, 200, 205, 204, 0x30000, 7, 9, false, false, true);
+            assert_eq!(result, (stop == Ok(0), evict == Ok(0)));
+            let calls = &gpu(0).control_calls;
+            assert_eq!(calls[0], (100, 103, 0xa06f0112, vec![1]));
+            let mut expected = vec![0u8; 20];
+            for (at, v) in [(0, 1), (4, 200), (12, 100), (16, 103)] {
+                wr(&mut expected, at, v);
+            }
+            assert_eq!(calls[1], (200, 205, 0x2080012c, expected));
+            gpu(0).control_calls.clear();
+            assert_eq!(
+                private_uvm_stop_channel(
+                    0, 10, 200, 205, 204, 0x30000, 7, 9, result.0, result.1, false
+                ),
+                (true, true)
+            );
+            assert_eq!(
+                gpu(0).control_calls.len(),
+                usize::from(!result.0) + usize::from(!result.1)
+            );
+        }
+    }
+    for engine in [9, 10, 0x26] {
+        setup();
+        gpu(0).retained_engine = Some(engine);
+        assert_eq!(
+            private_uvm_stop_channel(0, 10, 200, 205, 204, 0x30000, 7, 9, false, false, false),
+            (true, true)
+        );
+        assert_eq!(gpu(0).control_calls, vec![(100, 103, 0xa06f0112, vec![0])]);
+    }
+    for engine in 1..=8 {
+        setup();
+        gpu(0).retained_engine = Some(engine);
+        assert_eq!(
+            private_uvm_stop_channel(0, 10, 200, 205, 204, 0x30000, 7, 9, false, false, false),
+            (true, true)
+        );
+        assert_eq!(gpu(0).control_calls.len(), 2);
+    }
+    for bad in 0..10 {
+        setup();
+        let (mut epoch, mut sub, mut ret, mut inst, mut chid, mut space) =
+            (10, 205, 204, 0x30000, 7, 9);
+        match bad {
+            0 => epoch = 11,
+            1 => sub = 999,
+            2 => ret = 999,
+            3 => inst += 0x1000,
+            4 => chid += 1,
+            5 => space += 1,
+            6 => find_mut_for_test(200, 205).pending = true,
+            7 => find_mut_for_test(200, 205).owner = 7,
+            8 => find_mut_for_test(100, 103).pending = true,
+            9 => gpu(0).available = false,
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            private_uvm_stop_channel(
+                0, epoch, 200, sub, ret, inst, chid, space, false, false, false
+            ),
+            (false, false)
+        );
+        assert!(gpu(0).control_calls.is_empty());
+    }
+    setup();
+    gpu(0).retained_live = Some(false);
+    find_mut_for_test(100, 103).used = false; // Explicit canonical retired state, not absence alone.
+    assert_eq!(
+        private_uvm_stop_channel(0, 10, 200, 205, 204, 0x30000, 7, 9, false, false, false),
+        (true, true)
+    );
+    assert!(gpu(0).control_calls.is_empty());
+    gpu(0).object_aliases.clear();
+    assert_eq!(
+        private_uvm_stop_channel(0, 10, 200, 205, 204, 0x30000, 7, 9, false, false, false),
+        (false, false)
+    );
+    println!("Private retained stop bridge: 36 status/publication pairs, exact private-subdevice ABI, durable per-control progress, CE/SEC2, stale identity and explicit canonical retirement passed");
+}
+fn find_mut_for_test(c: u32, h: u32) -> &'static mut Mirror {
+    table()
+        .iter_mut()
+        .find(|m| m.used && m.client == c && m.object == h)
+        .unwrap()
+}
 fn main() {
     private_channel_source_cases();
+    private_channel_stop_cases();
     group_duplicate_cases();
     private_channel_retainer_cases();
     private_subdevice_cases();

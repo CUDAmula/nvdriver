@@ -855,6 +855,25 @@ pub(crate) unsafe fn uvm_private_channel_identity(
         unsafe { RMAPI_NODE_PTR.as_ref() }.ok_or(nv_rs_core::rmapi::status::INVALID_STATE)?;
     unsafe { (&*ptr::addr_of!(PRIVATE_UVM)).channel_identity(node, owner, tree, token, retiring) }
 }
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_private_channel_tree(owner: u64, token: u64) -> Option<u64> {
+    unsafe { (&*ptr::addr_of!(PRIVATE_UVM)).channel_tree(owner, token) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_stop_private_channel(
+    owner: u64,
+    tree: u64,
+    token: u64,
+    immediate: bool,
+) -> Result<nv_rs_core::uvm::channel_stop::ChannelStop, nv_rs_abi::NvStatus> {
+    let node =
+        unsafe { RMAPI_NODE_PTR.as_ref() }.ok_or(nv_rs_core::rmapi::status::INVALID_STATE)?;
+    unsafe {
+        (&mut *ptr::addr_of_mut!(PRIVATE_UVM)).stop_channel(node, owner, tree, token, immediate)
+    }
+}
+
 /// Descriptors/mappings must already be retired, or the exact runtime stopped.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_release_private_channel(
