@@ -2945,6 +2945,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if request.object == request.client
             && request.cmd != memory::CMD_ADDR_SPACE_TYPE
             && request.cmd != 0x275
+            && request.cmd != 0x104
         {
             if matches!(
                 request.cmd,
