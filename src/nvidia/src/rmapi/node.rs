@@ -86,6 +86,17 @@ pub struct Call {
     pub control_node: bool,
 }
 
+/// A native VA alias owned by UVM's private RM hierarchy. The kernel adapter
+/// must retain the matching firmware object and epoch before using its directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateVaSpace {
+    pub client: u32,
+    pub device: u32,
+    pub handle: u32,
+    pub gpu_id: u32,
+    pub identity: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// The request is complete; return this value after copying the escape block back.
@@ -884,6 +895,177 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `NV_ESC_RM_DUP_OBJECT` (`_nv000655rm`, NVOS55_PARAMETERS): duplicates a resource
     /// (including `Kind::Memory` VRAM/sysmem objects for CUDA IPC) into another client.
     fn dup_object(&mut self, caller: &Caller, top: &mut [u8]) -> NvStatus {
+        self.dup_object_to(caller, top, false)
+    }
+
+    /// Allocate the native NV01_DEVICE_0 under a protected private session.
+    /// Firmware creation is a separate checked transaction in the kernel adapter.
+    pub fn create_private_device(&mut self, client: u32, gpu_id: u32) -> Result<u32, NvStatus> {
+        if !self.server.is_private_client(client) {
+            return Err(status::INVALID_CLIENT);
+        }
+        let instance = self
+            .gpus
+            .instance_of(gpu_id)
+            .ok_or(status::INVALID_DEVICE)?;
+        let mut params = [0u8; 56];
+        set_word(&mut params, 0, instance);
+        set_word(&mut params, 4, client); // nvGpuOpsRmDeviceCreate: hClientShare = session.
+        let mut request = Alloc {
+            root: client,
+            parent: client,
+            new: 0,
+            class: 0x80,
+            flags: 0,
+        };
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        let st = self.server.alloc(
+            &server::PRIVATE_CALLER,
+            &mut request,
+            true,
+            &mut params,
+            &mut bound,
+        );
+        if st == status::OK {
+            Ok(request.new)
+        } else {
+            Err(st)
+        }
+    }
+
+    /// Native half of nvGpuOpsDupAddressSpace. Source permissions use the actual
+    /// invoking caller, independently of the private destination's owner zero.
+    /// The kernel's eventual firmware DUP must use REJECT_KERNEL_DUP_PRIVILEGE.
+    pub fn retain_private_space(
+        &mut self,
+        caller: &Caller,
+        client: u32,
+        device: u32,
+        src_client: u32,
+        src_handle: u32,
+        gpu_id: u32,
+    ) -> Result<PrivateVaSpace, NvStatus> {
+        if !self.server.is_private_client(client) {
+            return Err(status::INVALID_CLIENT);
+        }
+        if self.server.client_owner(src_client).is_none() {
+            return Err(status::INVALID_CLIENT);
+        }
+        self.server.may_share(caller, src_client, src_handle)?;
+        let identity = self
+            .classes
+            .external_space_identity(src_client, src_handle, gpu_id)?;
+        let parent = self
+            .classes
+            .find(client, device)
+            .ok_or(status::INVALID_OBJECT_PARENT)?;
+        if parent.kind != Kind::Device || parent.parent != client {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
+        if parent.gpu_id != gpu_id {
+            return Err(status::OTHER_DEVICE_FOUND);
+        }
+        let mut top = [0u8; 28];
+        for (i, value) in [client, device, 0, src_client, src_handle, 1, 0]
+            .iter()
+            .enumerate()
+        {
+            set_word(&mut top, 4 * i, *value);
+        }
+        let st = self.dup_object_to(caller, &mut top, true);
+        if st != status::OK {
+            return Err(st);
+        }
+        Ok(PrivateVaSpace {
+            client,
+            device,
+            handle: word(&top, 8),
+            gpu_id,
+            identity,
+        })
+    }
+
+    /// Resolve the retained alias, never an application handle that may be reused.
+    pub fn private_space_identity(&self, held: &PrivateVaSpace) -> Result<u64, NvStatus> {
+        if !self.server.is_private_client(held.client) {
+            return Err(status::INVALID_CLIENT);
+        }
+        let entry = self
+            .classes
+            .find(held.client, held.handle)
+            .ok_or(status::INVALID_OBJECT_HANDLE)?;
+        if entry.parent != held.device {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
+        let identity =
+            self.classes
+                .external_space_identity(held.client, held.handle, held.gpu_id)?;
+        if identity != held.identity {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(identity)
+    }
+
+    /// Requires checked firmware free or verified matching-runtime stop first.
+    /// No GPU operations occur here. A still-parented resource keeps the alias.
+    pub fn release_private_space_after_retirement(&mut self, held: &PrivateVaSpace) -> NvStatus {
+        if let Err(st) = self.private_space_identity(held) {
+            return st;
+        }
+        self.release_private_leaf(held.client, held.handle)
+    }
+
+    /// Requires checked device firmware free/stop and no remaining private VA.
+    pub fn release_private_device_after_retirement(
+        &mut self,
+        client: u32,
+        device: u32,
+    ) -> NvStatus {
+        if !self.server.is_private_client(client) {
+            return status::INVALID_CLIENT;
+        }
+        if !self
+            .classes
+            .find(client, device)
+            .is_some_and(|e| e.kind == Kind::Device && e.parent == client)
+        {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        self.release_private_leaf(client, device)
+    }
+
+    fn release_private_leaf(&mut self, client: u32, handle: u32) -> NvStatus {
+        if self.server.has_children(client, handle) {
+            return status::IN_USE;
+        }
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        self.server
+            .free(&server::PRIVATE_CALLER, client, handle, &mut bound)
+            .status
+    }
+
+    fn dup_object_to(
+        &mut self,
+        caller: &Caller,
+        top: &mut [u8],
+        private_destination: bool,
+    ) -> NvStatus {
         let dst_client = word(top, 0);
         let dst_parent = word(top, 4);
         let mut dst_handle = word(top, 8);
@@ -903,14 +1085,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let obj = match self.server.dup_resource(
-            caller,
-            dst_client,
-            dst_parent,
-            &mut dst_handle,
-            src_client,
-            src_handle,
-        ) {
+        let result = if private_destination {
+            self.server.dup_into_private(
+                caller,
+                dst_client,
+                dst_parent,
+                &mut dst_handle,
+                src_client,
+                src_handle,
+            )
+        } else {
+            self.server.dup_resource(
+                caller,
+                dst_client,
+                dst_parent,
+                &mut dst_handle,
+                src_client,
+                src_handle,
+            )
+        };
+        let obj = match result {
             Ok(obj) => obj,
             Err(st) => return st,
         };

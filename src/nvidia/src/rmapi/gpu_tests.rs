@@ -5946,3 +5946,251 @@ fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
     let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     assert_eq!(gv100.power_limit_mw, 300_000);
 }
+
+#[test]
+fn private_uvm_space_survives_user_alias_and_client_close() {
+    use super::node::PrivateVaSpace;
+    use super::server::PRIVATE_CALLER;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let user = Caller {
+        pid: 4242,
+        ..caller(7, false, 1)
+    };
+    let client = root(&mut node, &user);
+    let (st, device) = alloc(
+        &mut node,
+        &user,
+        client,
+        CLASS_DEVICE,
+        &device_block(client),
+    );
+    assert_eq!(st, 0);
+    let mut params = [0u8; 56];
+    params[4..8].copy_from_slice(&super::vaspace::FLAG_EXTERNALLY_OWNED.to_le_bytes());
+    let (st, space) = alloc(&mut node, &user, device, 0x90f1, &params);
+    assert_eq!(st, 0);
+    let gpu = 0xb300;
+    let identity = node
+        .classes
+        .external_space_identity(client, space, gpu)
+        .unwrap();
+    let private = node.server.create_private_client().unwrap();
+    assert!(node.server.is_private_client(private));
+    assert_eq!(node.server.client_owner(private), Some(0));
+    assert_eq!(node.server.client_pid(private), Some(0));
+    assert_eq!(
+        node.create_private_device(client, gpu),
+        Err(status::INVALID_CLIENT)
+    );
+    assert_eq!(
+        node.create_private_device(private, gpu + 1),
+        Err(status::INVALID_DEVICE)
+    );
+    let private_device = node.create_private_device(private, gpu).unwrap();
+    let mut other_gpu = v100(1);
+    other_gpu.card.gpu_id = gpu + 1;
+    other_gpu.card.pci_info.bus += 1;
+    node.gpus.add(other_gpu).unwrap();
+    node.gpu_open(1).unwrap();
+    let other_device = node.create_private_device(private, gpu + 1).unwrap();
+    assert_eq!(
+        node.retain_private_space(&user, private, other_device, client, space, gpu),
+        Err(status::OTHER_DEVICE_FOUND)
+    );
+    assert_eq!(
+        node.release_private_device_after_retirement(private, other_device),
+        status::OK
+    );
+    let (st, managed_space) = alloc(&mut node, &user, device, 0x90f1, &[0; 56]);
+    assert_eq!(st, 0);
+    assert_eq!(
+        node.retain_private_space(&user, private, private_device, client, managed_space, gpu),
+        Err(status::INVALID_FLAGS)
+    );
+    let stranger = Caller {
+        owner: 8,
+        pid: 43,
+        ..user
+    };
+    let admin = Caller {
+        admin: true,
+        ..stranger
+    };
+    let before = node.server.resource_count();
+    assert_eq!(
+        node.retain_private_space(&stranger, private, private_device, client, space, gpu),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert_eq!(
+        node.retain_private_space(&user, client, device, client, space, gpu),
+        Err(status::INVALID_CLIENT)
+    );
+    assert_eq!(
+        node.retain_private_space(&user, private, private_device, client + 77, space, gpu),
+        Err(status::INVALID_CLIENT)
+    );
+    assert_eq!(
+        node.retain_private_space(&user, private, private_device, client, device, gpu),
+        Err(status::INVALID_OBJECT)
+    );
+    assert_eq!(
+        node.retain_private_space(&user, private, private_device, client, space, gpu + 1),
+        Err(status::OTHER_DEVICE_FOUND)
+    );
+    assert_eq!(
+        node.retain_private_space(&user, private, private, client, space, gpu),
+        Err(status::INVALID_OBJECT_PARENT)
+    );
+    assert_eq!(node.server.resource_count(), before);
+    let held = node
+        .retain_private_space(&user, private, private_device, client, space, gpu)
+        .unwrap();
+    assert_eq!(held.identity, identity);
+    assert_eq!(node.private_space_identity(&held), Ok(identity));
+    assert_eq!(node.server.release_private_client(private), status::IN_USE);
+    assert_eq!(
+        node.release_private_device_after_retirement(private, private_device),
+        status::IN_USE
+    );
+    for who in [user, stranger, admin] {
+        assert_eq!(
+            node.server.may_share(&who, private, held.handle),
+            Err(status::INSUFFICIENT_PERMISSIONS)
+        );
+        assert!(!node.server.may_dup_from(&who, private, held.handle));
+        assert_eq!(
+            node.retain_private_space(&who, private, private_device, private, held.handle, gpu),
+            Err(status::INSUFFICIENT_PERMISSIONS)
+        );
+    }
+    assert_eq!(
+        node.server.may_share(&PRIVATE_CALLER, private, held.handle),
+        Ok(())
+    );
+    // A resource-level grant cannot undo the private client's default revoke.
+    assert_eq!(
+        node.server
+            .share_resource(&PRIVATE_CALLER, private, held.handle, 0, 1, 1),
+        status::OK
+    );
+    assert_eq!(
+        node.server.may_share(&admin, private, held.handle),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // Cross-process explicit sharing and same-PID access keep normal semantics
+    // for the application source; kernel destination ownership grants no rights.
+    let same_pid = Caller {
+        pid: user.pid,
+        ..stranger
+    };
+    let second = node
+        .retain_private_space(&same_pid, private, private_device, client, space, gpu)
+        .unwrap();
+    assert_eq!(
+        node.server
+            .share_resource(&user, client, space, stranger.pid, 5, 1),
+        status::OK
+    );
+    let third = node
+        .retain_private_space(&stranger, private, private_device, client, space, gpu)
+        .unwrap();
+    assert_eq!(
+        node.release_private_space_after_retirement(&second),
+        status::OK
+    );
+    assert_eq!(
+        node.release_private_space_after_retirement(&third),
+        status::OK
+    );
+    let directory = super::channel::PageDir {
+        address: 0x1234_0000,
+        entries: 512,
+        sysmem: true,
+    };
+    assert_eq!(
+        node.classes
+            .set_page_directory(private, held.handle, Some(directory)),
+        status::OK
+    );
+    assert_eq!(node.classes.page_directory(client, space), Some(directory));
+    // Free the user's handle, then allocate a new VA at the same numeric handle.
+    let mut free = [0u8; 16];
+    free[..4].copy_from_slice(&client.to_le_bytes());
+    free[8..12].copy_from_slice(&space.to_le_bytes());
+    let call = Call {
+        caller: user,
+        escape: escape::RM_FREE,
+        control_node: true,
+    };
+    let (rc, reply) = escape_call(&mut node, &call, &free, &mut Vec::new());
+    assert_eq!((rc, word(&reply, 12)), (0, 0));
+    let mut request = [0u8; 48];
+    for (offset, value) in [
+        (0, client),
+        (4, device),
+        (8, space),
+        (12, 0x90f1),
+        (16, 0x1000),
+    ] {
+        request[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let call = Call {
+        caller: user,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let (rc, reply) = escape_call(&mut node, &call, &request, &mut params.to_vec());
+    assert_eq!((rc, word(&reply, 40)), (0, 0));
+    let replacement_id = node
+        .classes
+        .external_space_identity(client, space, gpu)
+        .unwrap();
+    assert_ne!(replacement_id, identity);
+    assert_eq!(node.classes.page_directory(client, space), None);
+    assert_eq!(node.private_space_identity(&held), Ok(identity));
+    assert_eq!(
+        node.classes.page_directory(private, held.handle),
+        Some(directory)
+    );
+    assert_eq!(node.close(user.owner), 1);
+    assert_eq!(node.private_space_identity(&held), Ok(identity));
+    assert!(node.server.object(private, private_device).is_some());
+    for stale in [
+        PrivateVaSpace {
+            identity: replacement_id,
+            ..held
+        },
+        PrivateVaSpace {
+            device: private_device + 99,
+            ..held
+        },
+        PrivateVaSpace {
+            gpu_id: gpu + 1,
+            ..held
+        },
+    ] {
+        assert_ne!(
+            node.release_private_space_after_retirement(&stale),
+            status::OK
+        );
+        assert_eq!(node.private_space_identity(&held), Ok(identity));
+    }
+    // This CPU-only test supplies the caller's retirement precondition. It is
+    // not evidence that firmware stopped or that real page-table DMA completed.
+    assert_eq!(
+        node.classes.set_page_directory(private, held.handle, None),
+        status::OK
+    );
+    assert_eq!(
+        node.release_private_space_after_retirement(&held),
+        status::OK
+    );
+    assert_eq!(
+        node.release_private_device_after_retirement(private, private_device),
+        status::OK
+    );
+    assert_eq!(node.server.release_private_client(private), status::OK);
+    assert_eq!((node.classes.len(), node.server.resource_count()), (0, 0));
+}

@@ -58,6 +58,15 @@ pub struct Caller {
     pub pinned: bool,
 }
 
+/// RM-internal ownership. A userspace control file never has owner zero.
+pub const PRIVATE_CALLER: Caller = Caller {
+    owner: 0,
+    pid: 0,
+    admin: true,
+    gpu_access: u32::MAX,
+    pinned: false,
+};
+
 /// One object as class code sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ObjectRef {
@@ -189,6 +198,9 @@ struct Client {
     /// RsClient+0xb8: next generated resource index.
     generator: u32,
     share: ShareList,
+    /// UVM's internal session revokes default DUP_OBJECT sharing. Keep this
+    /// separate from administrator privilege on ordinary application clients.
+    private: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -400,6 +412,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// admin, or explicitly shared via `NV_ESC_RM_SHARE` (`_nv000663rm`). `src` is the
     /// source object when this table holds it; without it only the client-level rules apply.
     fn may_share_from(&self, caller: &Caller, src_client: u32, src: Option<&Resource>) -> bool {
+        if self.is_private_client(src_client) {
+            return caller.owner == PRIVATE_CALLER.owner;
+        }
         let src_pid = self.client_pid(src_client).unwrap_or(0);
         self.client_owned_by(src_client, caller)
             || caller.admin
@@ -443,17 +458,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(res) = self.resources[slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        let src_owner = self.client_owner(client);
-        let src_pid = self
-            .client_slot(client)
-            .and_then(|s| self.clients[s])
-            .map_or(0, |c| c.pid);
-        let allowed = src_owner == Some(caller.owner)
-            || caller.admin
-            || (caller.pid != 0 && src_pid == caller.pid)
-            || res.shared_all
-            || (res.shared_pid != 0 && caller.pid != 0 && res.shared_pid == caller.pid);
-        if !allowed {
+        if !self.may_share_from(caller, client, Some(&res)) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
         }
         Ok(slot)
@@ -477,10 +482,57 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_client: u32,
         src_handle: u32,
     ) -> Result<ObjectRef, NvStatus> {
+        self.dup_resource_as(
+            caller,
+            caller.owner,
+            dst_client,
+            dst_parent,
+            dst_handle,
+            src_client,
+            src_handle,
+        )
+    }
+
+    /// Retain an application resource in a private session while checking the
+    /// original application's permissions, without kernel/admin substitution.
+    pub fn dup_into_private(
+        &mut self,
+        caller: &Caller,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        src_client: u32,
+        src_handle: u32,
+    ) -> Result<ObjectRef, NvStatus> {
+        if !self.is_private_client(dst_client) {
+            return Err(status::INVALID_CLIENT);
+        }
+        self.dup_resource_as(
+            caller,
+            PRIVATE_CALLER.owner,
+            dst_client,
+            dst_parent,
+            dst_handle,
+            src_client,
+            src_handle,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dup_resource_as(
+        &mut self,
+        caller: &Caller,
+        destination_owner: u64,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        src_client: u32,
+        src_handle: u32,
+    ) -> Result<ObjectRef, NvStatus> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
         };
-        if self.clients[dst_client_slot].is_none_or(|c| c.owner != caller.owner) {
+        if self.clients[dst_client_slot].is_none_or(|c| c.owner != destination_owner) {
             return Err(status::INVALID_CLIENT);
         }
         if !self.object_exists(dst_client, dst_parent) {
@@ -706,6 +758,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         caller: &Caller,
         request: &mut Alloc,
         params: &mut [u8],
+        private: bool,
     ) -> NvStatus {
         let Some(slot) = self.clients.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
@@ -733,9 +786,55 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             pid: caller.pid,
             generator: 0,
             share: ShareList::new(),
+            private,
         });
         if params.len() >= 4 {
             params[..4].copy_from_slice(&handle.to_le_bytes());
+        }
+        status::OK
+    }
+
+    /// Native half of nvGpuOpsCreateClient plus its root DUP_OBJECT revoke.
+    /// Both changes occur under the caller's RM lock before the client escapes.
+    pub fn create_private_client(&mut self) -> Result<u32, NvStatus> {
+        let mut request = Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: ROOT_CLASS,
+            flags: 0,
+        };
+        let st = self.alloc_client(&PRIVATE_CALLER, &mut request, &mut [], true);
+        if st != status::OK {
+            return Err(st);
+        }
+        Ok(request.new)
+    }
+
+    pub fn is_private_client(&self, client: u32) -> bool {
+        self.client_slot(client)
+            .and_then(|slot| self.clients[slot])
+            .is_some_and(|c| c.private && c.owner == PRIVATE_CALLER.owner)
+    }
+
+    pub fn has_children(&self, client: u32, parent: u32) -> bool {
+        self.resources
+            .iter()
+            .flatten()
+            .any(|r| r.client == client && r.parent == parent)
+    }
+
+    /// Only after all native devices/references and firmware roots are retired.
+    /// Refuse to silently destroy a still-used session hierarchy.
+    pub fn release_private_client(&mut self, client: u32) -> NvStatus {
+        if !self.is_private_client(client) {
+            return status::INVALID_CLIENT;
+        }
+        if self.resources.iter().flatten().any(|r| r.client == client) {
+            return status::IN_USE;
+        }
+        if let Some(slot) = self.client_slot(client) {
+            self.clients[slot] = None;
         }
         status::OK
     }
@@ -788,7 +887,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::LIB_RM_VERSION_MISMATCH;
         }
         if escape::is_client_class(request.class) {
-            return self.alloc_client(caller, request, params);
+            return self.alloc_client(caller, request, params, false);
         }
         let Some(descriptor) = resources::lookup(request.class) else {
             return status::INVALID_CLASS;
