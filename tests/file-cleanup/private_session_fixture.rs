@@ -13,6 +13,12 @@ use nv_rs_core::rmapi::{
 };
 use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr};
 mod kernel_vec;
+mod ga10x_objects {
+    pub mod resources {
+        include!("resources_api.inc");
+    }
+}
+
 #[path = "uvm_private.rs"]
 mod private;
 use private as private_uvm;
@@ -65,6 +71,13 @@ impl<T> VecStorage<T> for Values<T> {
 }
 #[derive(Default)]
 struct World {
+    leases: HashMap<u64, (ga10x_objects::resources::ResourceKey, bool)>,
+    next_lease: u64,
+    resource_acquire_fail: bool,
+    resource_publish_fail: bool,
+    resource_release_fail: bool,
+    resource_releases: usize,
+
     directory_result: Option<Result<u32, (i32, bool)>>,
     directory_calls: usize,
     mirrors: HashMap<(u32, u32, u32), (u32, u32, bool)>,
@@ -170,6 +183,96 @@ mod ga10x {
 }
 mod gsp_route {
     use super::*;
+    pub fn private_uvm_acquire_resources(
+        g: u32,
+        e: u64,
+        c: u32,
+        h: u32,
+        space: u64,
+    ) -> Result<
+        (
+            crate::ga10x_objects::resources::ResourceKey,
+            crate::ga10x_objects::resources::ResourceSet,
+        ),
+        u32,
+    > {
+        use crate::ga10x_objects::resources::{ResourceKey, ResourceSet};
+        let ch = private_uvm_retained_channel(g, e, c, h).ok_or(status::INVALID_STATE.0)?;
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.calls.push("acquire-resources");
+            if w.resource_acquire_fail {
+                return Err(status::NO_MEMORY.0);
+            }
+            assert!(!w
+                .leases
+                .values()
+                .any(|(key, _)| key.client == c && key.retainer == h));
+            w.next_lease += 1;
+            let key = ResourceKey {
+                gpu: g,
+                epoch: e,
+                client: c,
+                retainer: h,
+                space,
+                lease: w.next_lease,
+            };
+            let set = ResourceSet {
+                lease: key.lease,
+                count: 2,
+                engine: 1,
+                instance: ch.instance,
+                space_id: space,
+                chid: ch.chid,
+                runlist: 3,
+                has_group: true,
+                group: 0,
+                subcontext: None,
+            };
+            w.leases.insert(key.lease, (key, false));
+            Ok((key, set))
+        })
+    }
+    pub fn private_uvm_resources_publishing(
+        key: &crate::ga10x_objects::resources::ResourceKey,
+    ) -> Result<(), u32> {
+        assert_eq!(ga10x::mapping_epoch(key.gpu), Some(key.epoch));
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.calls.push("publish-resources");
+            if w.resource_publish_fail {
+                return Err(status::INVALID_STATE.0);
+            }
+            let (saved, published) = w.leases.get_mut(&key.lease).unwrap();
+            assert_eq!(saved, key);
+            *published = true;
+            Ok(())
+        })
+    }
+    pub fn private_uvm_release_resources(
+        key: &crate::ga10x_objects::resources::ResourceKey,
+        evidence: crate::ga10x_objects::resources::Retirement,
+    ) -> Result<(), u32> {
+        use crate::ga10x_objects::resources::Retirement;
+        assert_eq!(ga10x::flush_epoch(key.gpu), Some(key.epoch));
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.calls.push("release-resources");
+            let (saved, published) = w.leases.get(&key.lease).unwrap();
+            assert_eq!(saved, key);
+            assert!(
+                evidence != Retirement::Uncertain
+                    && !(evidence == Retirement::Unpublished && *published)
+            );
+            if w.resource_release_fail {
+                return Err(status::INVALID_STATE.0);
+            }
+            w.leases.remove(&key.lease);
+            w.resource_releases += 1;
+            Ok(())
+        })
+    }
+
     pub fn ga10x_page_directory(
         g: u32,
         c: u32,
@@ -411,6 +514,15 @@ mod gsp_route {
             });
             if w.fail_free && !stop {
                 return status::INVALID_STATE.0;
+            }
+            if !stop {
+                assert!(!w
+                    .leases
+                    .values()
+                    .any(|(key, _)| key.gpu == g && key.client == c && key.retainer == h));
+            } else {
+                w.leases
+                    .retain(|_, (key, _)| !(key.gpu == g && key.client == c && key.retainer == h));
             }
             let found = w.mirrors.remove(&(g, c, h));
             w.channel_pins.remove(&(g, c, h));
@@ -781,6 +893,7 @@ fn channel_session_cases() {
     println!("Private channel Session: Device/TSG parents, source close, owner/tree guards, failed publication/free, child-first retry and failed registration ownership passed");
 }
 fn channel_stop_retry_cases() {
+    use ga10x_objects::resources::Retirement;
     use nv_rs_core::uvm::channel_stop::ChannelStop;
     for native_failure in [false, true] {
         let (mut n, user, c, h, ch) = channel_fixture_setup(true);
@@ -794,6 +907,16 @@ fn channel_stop_retry_cases() {
             .retain_channel(&mut n, &user, held.as_ref().unwrap(), 7, 8, c, ch)
             .unwrap();
         let id = s.channel_identity(&n, 7, 8, t, false).unwrap();
+        s.acquire_resources(&n, 7, 8, t).unwrap();
+        assert_eq!(s.publish_resources(&n, 7, 8, t), status::OK);
+        assert_eq!(
+            s.retire_resources(7, 8, t, Retirement::Unpublished),
+            status::IN_USE
+        );
+        assert_eq!(
+            s.retire_resources(7, 8, t, Retirement::Retired),
+            status::IN_USE
+        );
         assert_eq!(s.channel_tree(7, t), Some(8));
         assert_eq!(s.channel_tree(9, t), None);
         assert!(s.stop_channel(&n, 9, 8, t, false).is_err());
@@ -812,6 +935,17 @@ fn channel_stop_retry_cases() {
             WORLD.with(|w| w.borrow().stop_calls.clone()),
             [(false, false, false), (true, false, true)]
         );
+        // Confirmed stop alone cannot silently discard published mappings.
+        assert_eq!(s.release_channel(&mut n, 7, 8, t, false), status::IN_USE);
+        WORLD.with(|w| w.borrow_mut().resource_release_fail = true);
+        assert_eq!(
+            s.retire_resources(7, 8, t, Retirement::Retired),
+            status::INVALID_STATE
+        );
+        assert_eq!(WORLD.with(|w| w.borrow().resource_releases), 0);
+        WORLD.with(|w| w.borrow_mut().resource_release_fail = false);
+        assert_eq!(s.retire_resources(7, 8, t, Retirement::Retired), status::OK);
+        assert_eq!(WORLD.with(|w| w.borrow().resource_releases), 1);
         let mut req = nv_rs_core::rmapi::server::Alloc {
             root: id.client,
             parent: id.retainer,
@@ -834,6 +968,8 @@ fn channel_stop_retry_cases() {
         // the c574 firmware mirror/pin was already removed by successful FREE.
         for _ in 0..2 {
             assert_eq!(s.stop_channel(&n, 7, 8, t, true), Ok(ChannelStop::Stopped));
+            assert_eq!(s.retire_resources(7, 8, t, Retirement::Retired), status::OK);
+            assert_eq!(WORLD.with(|w| w.borrow().resource_releases), 1);
             assert_ne!(s.release_channel(&mut n, 7, 8, t, false), status::OK);
         }
         assert_eq!(WORLD.with(|w| w.borrow().stop_calls.len()), 2);
@@ -962,6 +1098,7 @@ fn directory_ownership() {
     }
 }
 fn main() {
+    channel_resource_cases();
     directory_ownership();
     channel_session_cases();
     channel_stop_retry_cases();
@@ -1355,4 +1492,131 @@ fn main() {
         finish(&mut s, &mut n);
     }
     println!("Actual private Session/native RM: caller policy, one cached device, source-client/GPU-file close, pending versus rejected DUP, directory guard, native failure after firmware retirement, failed root/device ownership, exact stop and allocation exhaustion passed");
+}
+
+fn channel_resource_cases() {
+    use ga10x_objects::resources::Retirement;
+    // Rejection before lease acquisition, then saved ownership on success.
+    for fail_publication in [false, true] {
+        let (mut n, user, c, h, ch) = channel_fixture_setup(true);
+        let mut s = Session::new();
+        let mut held = None;
+        assert_eq!(
+            s.retain(&mut n, &user, c, h, GPU, epoch(), &mut held),
+            status::OK
+        );
+        let t = s
+            .retain_channel(&mut n, &user, held.as_ref().unwrap(), 7, 8, c, ch)
+            .unwrap();
+        WORLD.with(|w| w.borrow_mut().resource_acquire_fail = true);
+        assert_eq!(s.acquire_resources(&n, 7, 8, t), Err(status::NO_MEMORY));
+        assert!(WORLD.with(|w| w.borrow().leases.is_empty()));
+        WORLD.with(|w| w.borrow_mut().resource_acquire_fail = false);
+        let set = s.acquire_resources(&n, 7, 8, t).unwrap();
+        let (key, saved) = s.channel_resources(&n, 7, 8, t, false).unwrap();
+        assert_eq!(set, saved);
+        assert_eq!(key.lease, set.lease);
+        assert_eq!(s.acquire_resources(&n, 7, 8, t), Err(status::IN_USE));
+        for (owner, tree, token) in [(9, 8, t), (7, 9, t), (7, 8, t + 1)] {
+            assert!(s.channel_resources(&n, owner, tree, token, false).is_err());
+            assert_ne!(s.publish_resources(&n, owner, tree, token), status::OK);
+            assert_ne!(
+                s.retire_resources(owner, tree, token, Retirement::Retired),
+                status::OK
+            );
+        }
+        assert_eq!(
+            s.retire_resources(7, 8, t, Retirement::Uncertain),
+            status::IN_USE
+        );
+        if fail_publication {
+            WORLD.with(|w| w.borrow_mut().resource_publish_fail = true);
+            assert_eq!(s.publish_resources(&n, 7, 8, t), status::INVALID_STATE);
+        }
+        // No PTE/PROMOTE was permitted; no STOP needed for the lease. A failed
+        // descriptor release must block c574 FREE and remain retryable.
+        WORLD.with(|w| w.borrow_mut().resource_release_fail = true);
+        let before = calls();
+        assert_eq!(
+            s.release_channel(&mut n, 7, 8, t, false),
+            status::INVALID_STATE
+        );
+        assert!(!calls()[before.len()..].contains(&"free-retainer"));
+        assert_eq!(WORLD.with(|w| w.borrow().leases.len()), 1);
+        WORLD.with(|w| w.borrow_mut().resource_release_fail = false);
+        assert_eq!(s.release_channel(&mut n, 7, 8, t, false), status::OK);
+        assert_eq!(WORLD.with(|w| w.borrow().resource_releases), 1);
+        assert_eq!(s.release(&mut n, &mut held, false), status::OK);
+        finish(&mut s, &mut n);
+    }
+    // Published leases survive an unrelated epoch. Exact whole-runtime stop
+    // retires the arena without looking up/releasing a key in another runtime.
+    let (mut n, user, c, h, ch) = channel_fixture_setup(false);
+    let mut s = Session::new();
+    let mut held = None;
+    assert_eq!(
+        s.retain(&mut n, &user, c, h, GPU, epoch(), &mut held),
+        status::OK
+    );
+    let t = s
+        .retain_channel(&mut n, &user, held.as_ref().unwrap(), 7, 8, c, ch)
+        .unwrap();
+    s.acquire_resources(&n, 7, 8, t).unwrap();
+    assert_eq!(s.publish_resources(&n, 7, 8, t), status::OK);
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        w.stopped = true;
+        w.epoch_delta = 1;
+    });
+    let before = calls();
+    assert_eq!(
+        s.release_channel(&mut n, 7, 8, t, true),
+        status::INVALID_STATE
+    );
+    assert_eq!(calls(), before);
+    WORLD.with(|w| w.borrow_mut().epoch_delta = 0);
+    assert_eq!(s.release(&mut n, &mut held, true), status::OK);
+    assert_eq!(WORLD.with(|w| w.borrow().resource_releases), 0);
+    assert!(!calls()[before.len()..].contains(&"release-resources"));
+    finish(&mut s, &mut n);
+    // Actual global adapters retain the same scope and publication ordering.
+    let (mut n, _user, c, h, ch) = channel_fixture_setup(true);
+    let mut held = None;
+    unsafe {
+        RMAPI_NODE_PTR = &mut *n;
+    }
+    assert_eq!(
+        unsafe { uvm_retain_private_space(7, c, h, GPU, epoch(), &mut held) },
+        status::OK
+    );
+    let t = unsafe { uvm_retain_private_channel(held.as_ref().unwrap(), 7, 8, 7, c, ch) }.unwrap();
+    let set = unsafe { uvm_acquire_private_resources(7, 8, t) }.unwrap();
+    assert_eq!(
+        unsafe { uvm_private_resources(7, 8, t, false) }.unwrap().1,
+        set
+    );
+    assert_eq!(
+        unsafe { uvm_publish_private_resources(7, 8, t) },
+        status::OK
+    );
+    assert!(!unsafe { uvm_release_private_channel(7, 8, t, false) });
+    assert_eq!(
+        unsafe { uvm_stop_private_channel(7, 8, t, true) },
+        Ok(nv_rs_core::uvm::channel_stop::ChannelStop::Stopped)
+    );
+    assert_eq!(
+        unsafe { uvm_retire_private_resources(7, 8, t, Retirement::Retired) },
+        status::OK
+    );
+    assert!(unsafe { uvm_release_private_channel(7, 8, t, false) });
+    assert!(unsafe { uvm_release_private_space(&mut held, false) });
+    assert!(unsafe { uvm_retire_private_gpu(GPU, epoch(), false) });
+    assert_eq!(
+        unsafe { (&mut *ptr::addr_of_mut!(PRIVATE_UVM)).finish(&mut n) },
+        status::OK
+    );
+    unsafe {
+        RMAPI_NODE_PTR = ptr::null_mut();
+    }
+    println!("Actual Session descriptor ownership: durable acquisition, exact scope/runtime, publication, unpublished rollback, explicit retirement, failure/retry, no double release and stopped-arena cleanup passed");
 }

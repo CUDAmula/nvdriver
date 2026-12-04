@@ -874,6 +874,55 @@ pub(crate) unsafe fn uvm_stop_private_channel(
     }
 }
 
+/// The private Session commits the returned descriptor lease before use.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_acquire_private_resources(
+    owner: u64,
+    tree: u64,
+    token: u64,
+) -> Result<crate::ga10x_objects::resources::ResourceSet, nv_rs_abi::NvStatus> {
+    let node =
+        unsafe { RMAPI_NODE_PTR.as_ref() }.ok_or(nv_rs_core::rmapi::status::INVALID_STATE)?;
+    unsafe { (&mut *ptr::addr_of_mut!(PRIVATE_UVM)).acquire_resources(node, owner, tree, token) }
+}
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_private_resources(
+    owner: u64,
+    tree: u64,
+    token: u64,
+    retiring: bool,
+) -> Result<
+    (
+        crate::ga10x_objects::resources::ResourceKey,
+        crate::ga10x_objects::resources::ResourceSet,
+    ),
+    nv_rs_abi::NvStatus,
+> {
+    let node =
+        unsafe { RMAPI_NODE_PTR.as_ref() }.ok_or(nv_rs_core::rmapi::status::INVALID_STATE)?;
+    unsafe { (&*ptr::addr_of!(PRIVATE_UVM)).channel_resources(node, owner, tree, token, retiring) }
+}
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_publish_private_resources(
+    owner: u64,
+    tree: u64,
+    token: u64,
+) -> nv_rs_abi::NvStatus {
+    let Some(node) = (unsafe { RMAPI_NODE_PTR.as_ref() }) else {
+        return nv_rs_core::rmapi::status::INVALID_STATE;
+    };
+    unsafe { (&mut *ptr::addr_of_mut!(PRIVATE_UVM)).publish_resources(node, owner, tree, token) }
+}
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_retire_private_resources(
+    owner: u64,
+    tree: u64,
+    token: u64,
+    evidence: crate::ga10x_objects::resources::Retirement,
+) -> nv_rs_abi::NvStatus {
+    unsafe { (&mut *ptr::addr_of_mut!(PRIVATE_UVM)).retire_resources(owner, tree, token, evidence) }
+}
+
 /// Descriptors/mappings must already be retired, or the exact runtime stopped.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_release_private_channel(

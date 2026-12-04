@@ -1,6 +1,7 @@
 //! One protected UVM RM session with per-runtime firmware devices. All callers
 //! hold RM then UVM locks. Native and firmware retirement are separate proofs.
 use super::Node;
+use crate::ga10x_objects::resources::{ResourceKey, ResourceSet, Retirement};
 use crate::{ga10x, gsp_route, kernel_vec::KernelVec};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::{gpu::Kind, node::PrivateVaSpace, server::Caller, status};
@@ -41,6 +42,14 @@ impl ChannelLeaf {
     };
 }
 #[derive(Clone, Copy)]
+struct HeldResources {
+    key: ResourceKey,
+    set: ResourceSet,
+    published: bool,
+    retired: bool,
+}
+
+#[derive(Clone, Copy)]
 struct HeldChannel {
     token: u64,
     owner: u64,
@@ -55,6 +64,7 @@ struct HeldChannel {
     stopping: bool,
     stop_confirmed: bool,
     evict_confirmed: bool,
+    resources: Option<HeldResources>,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct ChannelIdentity {
@@ -385,6 +395,7 @@ impl Session {
             stopping: false,
             stop_confirmed: false,
             evict_confirmed: false,
+            resources: None,
         });
         let result =
             self.acquire_channel_leaves(node, caller, position, source.group, source.share);
@@ -550,6 +561,174 @@ impl Session {
         })
     }
 
+    /// Acquire once and commit the lease before metadata lookup or PTE writes.
+    /// A failed later step must retire this saved record, not reacquire a lease.
+    pub(crate) fn acquire_resources(
+        &mut self,
+        node: &Node,
+        owner: u64,
+        tree: u64,
+        token: u64,
+    ) -> Result<ResourceSet, NvStatus> {
+        let id = self.channel_identity(node, owner, tree, token, false)?;
+        let index = self.channel_index(owner, tree, token)?;
+        if self.channels.as_slice()[index].unwrap().resources.is_some() {
+            return Err(status::IN_USE);
+        }
+        let (key, set) = gsp_route::private_uvm_acquire_resources(
+            id.gpu,
+            id.epoch,
+            id.client,
+            id.retainer,
+            id.space_id,
+        )
+        .map_err(NvStatus)?;
+        self.channels.as_mut_slice()[index]
+            .as_mut()
+            .unwrap()
+            .resources = Some(HeldResources {
+            key,
+            set,
+            published: false,
+            retired: false,
+        });
+        // Ownership is already saved if a malformed lower-layer result appears.
+        if set.lease != key.lease
+            || set.instance != id.instance
+            || set.chid != id.chid
+            || set.space_id != id.space_id
+            || key.gpu != id.gpu
+            || key.epoch != id.epoch
+            || key.client != id.client
+            || key.retainer != id.retainer
+            || key.space != id.space_id
+        {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(set)
+    }
+
+    fn channel_index(&self, owner: u64, tree: u64, token: u64) -> Result<usize, NvStatus> {
+        self.channels
+            .iter()
+            .position(|c| c.is_some_and(|c| c.owner == owner && c.tree == tree && c.token == token))
+            .ok_or(status::INVALID_OBJECT_HANDLE)
+    }
+
+    /// Exact private scope and canonical channel still gate metadata/mapping.
+    /// Cached retirement is deliberately handled separately below: partial FREE
+    /// may already have removed the ready c574 by the time cleanup retries.
+    pub(crate) fn channel_resources(
+        &self,
+        node: &Node,
+        owner: u64,
+        tree: u64,
+        token: u64,
+        retiring: bool,
+    ) -> Result<(ResourceKey, ResourceSet), NvStatus> {
+        let id = self.channel_identity(node, owner, tree, token, retiring)?;
+        let c = self.channels.as_slice()[self.channel_index(owner, tree, token)?].unwrap();
+        let r = c.resources.ok_or(status::INVALID_STATE)?;
+        if r.retired
+            || r.key.gpu != id.gpu
+            || r.key.epoch != id.epoch
+            || r.key.client != id.client
+            || r.key.retainer != id.retainer
+            || r.key.space != id.space_id
+        {
+            return Err(status::INVALID_STATE);
+        }
+        Ok((r.key, r.set))
+    }
+
+    /// Call before the first potentially visible PTE/PROMOTE. On success both
+    /// Session and native alias own publication; retries cannot downgrade it.
+    pub(crate) fn publish_resources(
+        &mut self,
+        node: &Node,
+        owner: u64,
+        tree: u64,
+        token: u64,
+    ) -> NvStatus {
+        let (key, _) = match self.channel_resources(node, owner, tree, token, false) {
+            Ok(value) => value,
+            Err(st) => return st,
+        };
+        if let Err(st) = gsp_route::private_uvm_resources_publishing(&key) {
+            return NvStatus(st);
+        }
+        let index = self.channel_index(owner, tree, token).unwrap();
+        self.channels.as_mut_slice()[index]
+            .as_mut()
+            .unwrap()
+            .resources
+            .as_mut()
+            .unwrap()
+            .published = true;
+        status::OK
+    }
+
+    /// Retired is trusted evidence from the mapping owner of COMPLETE range and
+    /// binding retirement. Successful channel STOP/eviction alone does not call
+    /// this or authorize dropping still-published mappings. Save success before
+    /// any separately fallible firmware/native FREE.
+    pub(crate) fn retire_resources(
+        &mut self,
+        owner: u64,
+        tree: u64,
+        token: u64,
+        evidence: Retirement,
+    ) -> NvStatus {
+        let index = match self.channel_index(owner, tree, token) {
+            Ok(i) => i,
+            Err(st) => return st,
+        };
+        self.retire_resources_at(index, evidence, false)
+    }
+
+    fn retire_resources_at(
+        &mut self,
+        index: usize,
+        evidence: Retirement,
+        stopped: bool,
+    ) -> NvStatus {
+        let c = self.channels.as_mut_slice()[index].as_mut().unwrap();
+        let h = c.space.native;
+        if h.client != self.client
+            || c.space.epoch == 0
+            || (if stopped {
+                !ga10x::stopped_epoch_matches(h.gpu_id, c.space.epoch)
+            } else {
+                ga10x::flush_epoch(h.gpu_id) != Some(c.space.epoch)
+            })
+        {
+            return status::INVALID_STATE;
+        }
+        let Some(r) = c.resources.as_mut() else {
+            return status::OK;
+        };
+        if r.retired {
+            return status::OK;
+        }
+        if stopped {
+            // Exact whole-runtime stop owns retirement of the complete native
+            // arena. Never resolve this old key on an absent/replacement runtime.
+            r.retired = true;
+            return status::OK;
+        }
+        if evidence == Retirement::Uncertain
+            || (r.published && evidence == Retirement::Unpublished)
+            || (r.published && !(c.stop_confirmed && c.evict_confirmed))
+        {
+            return status::IN_USE;
+        }
+        if let Err(st) = gsp_route::private_uvm_release_resources(&r.key, evidence) {
+            return NvStatus(st);
+        }
+        r.retired = true;
+        status::OK
+    }
+
     /// Scope lookup remains available after partial leaf retirement. It grants
     /// no identity or stop proof; the backend still checks this file's page tree.
     pub(crate) fn channel_tree(&self, owner: u64, token: u64) -> Option<u64> {
@@ -635,6 +814,12 @@ impl Session {
     }
 
     fn retire_channel(&mut self, node: &mut Node, index: usize, stopped: bool) -> NvStatus {
+        // Only an unpublished lease can be discarded implicitly. Published
+        // mappings/binding need explicit callback retirement, even after STOP.
+        let st = self.retire_resources_at(index, Retirement::Unpublished, stopped);
+        if st != status::OK {
+            return st;
+        }
         let c = self.channels.as_mut_slice()[index].as_mut().unwrap();
         let h = c.space.native;
         if h.client != self.client
