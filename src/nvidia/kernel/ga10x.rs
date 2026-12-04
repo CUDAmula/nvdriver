@@ -153,6 +153,18 @@ pub(crate) fn flush_epoch(gpu_id: u32) -> Option<u64> {
         .filter(|&e| e != 0)
 }
 
+/// Exact runtime stop evidence while its UVM ownership is being retired. A
+/// different/new runtime, an absent slot or a failed stop cannot discharge it.
+pub(crate) fn stopped_epoch_matches(gpu_id: u32, epoch: u64) -> bool {
+    epoch != 0
+        && SLOTS.iter().any(|s| {
+            matches!(s.state.load(Ordering::Acquire), ENDING | QUARANTINED)
+                && s.gpu_id.load(Ordering::Acquire) == gpu_id
+                && s.epoch.load(Ordering::Acquire) == epoch
+                && s.cache_stopped.load(Ordering::Acquire)
+        })
+}
+
 /// Durable evidence of verified stop permits native backing release after its
 /// runtime slot is reused. A new or unconfirmed runtime always vetoes that proof.
 /// The caller holds the RM lock, excluding new native mappings of that backing.

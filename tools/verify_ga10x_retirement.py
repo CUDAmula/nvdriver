@@ -48,7 +48,7 @@ def main():
         if not match:
             raise ValueError('Missing production slot state: ' + pattern)
         parts.append(match[0])
-    functions = ['reserve_epoch', 'mapping_epoch', 'flush_epoch', 'reserve_cache_lifetime', 'record_cache_stop', 'cache_stop_confirmed', 'end', 'end_all', 'nv_rs_ga10x_retry_retire']
+    functions = ['reserve_epoch', 'mapping_epoch', 'flush_epoch', 'stopped_epoch_matches', 'reserve_cache_lifetime', 'record_cache_stop', 'cache_stop_confirmed', 'end', 'end_all', 'nv_rs_ga10x_retry_retire']
     for name in functions:
         match = re.search(r'^(?:pub\(crate\) |pub )?(?:unsafe extern "C" )?fn ' + name +
                           r'\([^{}]*?\{.*?^\}', code, re.M | re.S)

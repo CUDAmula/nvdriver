@@ -38,7 +38,8 @@ def main():
         raise ValueError('Missing actual mirror')
     rust_parts = ['#[derive(Clone, Copy)]\n' + mirror[0]]
     rust_names = ['find', 'find_root', 'add', 'finish_reservation', 'client_pending',
-                  'pending_pre', 'ensure_client', 'post_dup_object', 'is_ga10x_ambiguous_staged',
+                  'pending_pre', 'ensure_client', 'alloc_device_mirror', 'post_alloc_failed',
+                  'post_dup_object', 'is_ga10x_ambiguous_staged',
                   'drop_subtree', 'drop_client', 'free_client', 'free_client_on_gpu',
                   'free_memory_users', 'prepare_object_free', 'free_mirrored_object',
                   'needs_preflight', 'sync_gpu', 'close', 'prepare_gpu_close']
@@ -89,6 +90,8 @@ def main():
     node_source = root / 'src/nvidia/kernel/rmapi_node.rs'
     if 'if crate::gsp_route::needs_preflight(escape) {' not in node_source.read_text():
         raise ValueError('RM execution bypasses the checked preflight predicate')
+    if 'post_alloc_failed(node, os, owner, client, object);' not in rust_code:
+        raise ValueError('Allocation post path bypasses retained native ownership')
     with tempfile.TemporaryDirectory(prefix='rmapi-close-') as tmp:
         tmp = Path(tmp)
         (tmp / 'rmapi_close_production.inc').write_text('\n'.join(parts) + '\n')

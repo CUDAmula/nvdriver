@@ -631,6 +631,57 @@ pub(crate) fn uvm_flush_epoch_matches(gpu_id: u32, epoch: u64) -> bool {
     epoch == 0 || crate::ga10x::flush_epoch(gpu_id) == Some(epoch)
 }
 
+/// A UVM registration must keep native devices alive after the application's
+/// final GPU-file close. Admission already established the runtime; this adds
+/// its native open reference under the existing RM lock without starting it.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_retain_native_gpu(minor: u8, gpu_id: u32, epoch: u64) -> bool {
+    if epoch == 0 {
+        return true; // Legacy ownership is outside this unified-GSP contract.
+    }
+    let Some(node) = (unsafe { RMAPI_NODE_PTR.as_mut() }) else {
+        return false;
+    };
+    node.gpus.gpu_id_of_minor(u32::from(minor)) == Some(gpu_id)
+        && crate::ga10x::mapping_epoch(gpu_id) == Some(epoch)
+        && node.gpu_open(u32::from(minor)).is_ok()
+}
+
+/// Balance one registration's native reference only after its trees/incoming
+/// mappings retire. A failed final firmware close leaves the count unchanged.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_release_native_gpu(minor: u8, gpu_id: u32, epoch: u64) -> bool {
+    if epoch == 0 {
+        return true;
+    }
+    let node = unsafe { RMAPI_NODE_PTR };
+    if node.is_null()
+        || unsafe { (&*node).gpus.gpu_id_of_minor(u32::from(minor)) } != Some(gpu_id)
+        || crate::ga10x::flush_epoch(gpu_id) != Some(epoch)
+    {
+        return false;
+    }
+    unsafe { nv_rs_rmapi_gpu_release(node, u32::from(minor)) >= 0 }
+}
+
+/// Runtime retirement has stopped DMA and is releasing every matching tree.
+/// Decrement the native open reference without issuing another hardware close;
+/// the surrounding runtime-removal path owns final native object destruction.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_release_native_gpu_after_stop(minor: u8, gpu_id: u32, epoch: u64) -> bool {
+    if !crate::ga10x::stopped_epoch_matches(gpu_id, epoch) {
+        return false;
+    }
+    let Some(node) = (unsafe { RMAPI_NODE_PTR.as_mut() }) else {
+        return false;
+    };
+    if node.gpus.gpu_id_of_minor(u32::from(minor)) != Some(gpu_id) {
+        return false;
+    }
+    let _ = node.gpus.release(u32::from(minor));
+    true
+}
+
 /// Returns the allocation page size (in bytes) of a `0x40` video memory object.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_video_page_size(client: u32, handle: u32) -> Option<u64> {

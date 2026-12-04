@@ -24,7 +24,10 @@ unsafe fn nv_rs_rmapi_node_unlock() {
         w.locked = false;
     });
 }
-unsafe fn nv_rs_uvm_retire_gpu(_: u32, _epoch: u64, stopped: bool) -> i32 {
+unsafe fn nv_rs_uvm_retire_gpu(gpu: u32, epoch: u64, stopped: bool) -> i32 {
+    if stopped {
+        assert!(stopped_epoch_matches(gpu, epoch));
+    }
     event(if stopped {
         "uvm-after-stop"
     } else {
@@ -474,6 +477,8 @@ fn check_peer_retirement_gate() {
     reset_world();
     let held = install_slot(0, 7, 0x1000, Ga10xGsp::new(Family::Turing));
     let epoch = mapping_epoch(7).unwrap();
+    assert!(!stopped_epoch_matches(7, epoch));
+    assert!(!stopped_epoch_matches(7, 0));
     assert!(!cache_stop_confirmed(7));
     assert!(!cache_stop_confirmed(999));
     WORLD.with(|w| w.borrow_mut().uvm_begin_fail = true);
@@ -494,6 +499,9 @@ fn check_peer_retirement_gate() {
     assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
     assert!(SLOTS[0].uvm_pending.load(Ordering::Acquire));
     assert!(cache_stop_confirmed(7));
+    assert!(stopped_epoch_matches(7, epoch));
+    assert!(!stopped_epoch_matches(7, epoch + 1));
+    assert!(!stopped_epoch_matches(8, epoch));
     assert_eq!(SLOTS[0].pci_token.load(Ordering::Acquire), 0x1000);
     let trace = events();
     assert!(
@@ -511,10 +519,12 @@ fn check_peer_retirement_gate() {
     assert_eq!(end(7), Ok(()));
     assert_eq!(count("pool-free"), 1);
     assert_eq!(flush_epoch(7), None);
+    assert!(!stopped_epoch_matches(7, epoch));
     assert!(cache_stop_confirmed(7));
     install_slot(0, 7, 0x1000, Ga10xGsp::new(Family::Ampere));
     assert!(!cache_stop_confirmed(7));
     assert_ne!(mapping_epoch(7), Some(epoch));
+    assert!(!stopped_epoch_matches(7, epoch));
     assert_eq!(end(7), Ok(()));
     NEXT_EPOCH.store(u64::MAX, Ordering::Release);
     assert_eq!(reserve_epoch(), None);

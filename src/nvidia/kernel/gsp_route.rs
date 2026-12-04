@@ -1543,7 +1543,7 @@ pub(crate) fn post(
             let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
             if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
                 if st != 0 {
-                    node.drop_failed_alloc(os, owner, client, object);
+                    post_alloc_failed(node, os, owner, client, object);
                     wr(top, st_off, st);
                 }
             }
@@ -1699,6 +1699,88 @@ fn post_dup_object(
     Some(status(r.map_err(|(e, _)| e)))
 }
 
+/// An uncertain firmware allocation owns the native handle until checked free
+/// or verified runtime retirement. Never turn that object into a dangling mirror.
+fn post_alloc_failed(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    owner: u64,
+    client: u32,
+    object: u32,
+) {
+    if !find(client, object).is_some_and(|m| m.pending) {
+        node.drop_failed_alloc(os, owner, client, object);
+    }
+}
+
+/// Shared device-creation transaction for public allocation and private UVM
+/// session devices. Native ownership already exists; reserve the firmware mirror
+/// before publication. Caller retains native state while this mirror is pending.
+#[inline(never)]
+fn alloc_device_mirror(
+    g: &mut Ga10xGpu,
+    client: u32,
+    parent: u32,
+    object: u32,
+    params: &[u8],
+    owner: u64,
+) -> u32 {
+    if params.len() != 56 || parent != client {
+        return ST_INVALID_ARGUMENT;
+    }
+    if client_pending(client) || find(client, object).is_some() {
+        return ST_INVALID_STATE;
+    }
+    if !ensure_client(g, client, owner) {
+        return ST_INVALID_STATE;
+    }
+    let m = Mirror {
+        used: true,
+        pending: true,
+        gpu: g.gpu_id,
+        owner,
+        client,
+        parent,
+        object,
+        class: 0x80,
+    };
+    if !add(m) {
+        return ST_NO_MEMORY;
+    }
+    // GSP-RM has one device. Keep self-share or another ready root on this
+    // GPU; find() intentionally excludes roots and cannot validate hClientShare.
+    let p = scratch(56);
+    fw::copy(p, params);
+    wr(p, 0, 0);
+    let share = rd(p, 4);
+    if share != 0
+        && share != client
+        && !find_root(g.gpu_id, share).is_some_and(|root| !root.pending)
+    {
+        wr(p, 4, 0);
+    }
+    let (target_client, target_device) = (rd(p, 8), rd(p, 12));
+    if target_client != 0
+        && !find(target_client, target_device)
+            .is_some_and(|d| d.gpu == g.gpu_id && d.class == 0x80 && !d.pending)
+    {
+        wr(p, 8, 0);
+        wr(p, 12, 0);
+    }
+    let result = g.rm_alloc_staged(client, parent, object, 0x80, p);
+    trace(
+        b"alloc device (client, object, class, status)\0",
+        client,
+        object,
+        0x80,
+        err(result.map_err(|(e, _)| e)),
+    );
+    if !is_ga10x_ambiguous_staged(result) {
+        finish_reservation(m, result == Ok(0));
+    }
+    status(result.map_err(|(e, _)| e))
+}
+
 /// The mirror of an allocation; `Some(status)` when it concerned a GA10x GPU (non-zero: the escape fails).
 #[inline(never)]
 fn post_alloc(
@@ -1724,47 +1806,9 @@ fn post_alloc(
         0x80 => {
             let gpu = node.classes.find(client, object)?.gpu_id;
             let g = ga10x::get(gpu)?;
-            if !ensure_client(g, client, owner) {
-                return Some(ST_INVALID_STATE);
-            }
-            // NV0080_ALLOC_PARAMETERS (56 bytes): GSP-RM has one device (deviceId = 0).
-            // Preserve hClientShare when it refers to this client or another client already
-            // mirrored on this GPU (e.g. NVENC/NVDEC self-share `hClientShare == client` for
-            // a per-device default VA space, matching `deviceConstruct_IMPL`).
-            let p = scratch(56);
-            fw::copy(p, params);
-            wr(p, 0, 0);
-            let h_share = rd(p, 4);
-            if h_share != 0
-                && h_share != client
-                && !find(h_share, h_share).is_some_and(|m| m.gpu == gpu)
-            {
-                wr(p, 4, 0);
-            }
-            let (h_tgt_cli, h_tgt_dev) = (rd(p, 8), rd(p, 12));
-            if h_tgt_cli != 0 && !find(h_tgt_cli, h_tgt_dev).is_some_and(|m| m.gpu == gpu) {
-                wr(p, 8, 0);
-                wr(p, 12, 0);
-            }
-            let r = g.rm_alloc(client, parent, object, class, p);
-            trace(
-                b"alloc device (client, hClientShare, flags, vaMode)\0",
-                client,
-                rd(params, 4),
-                rd(params, 16),
-                rd(params, 48),
-            );
-            trace(
-                b"alloc device (client, object, class, status)\0",
-                client,
-                object,
-                class,
-                err(r),
-            );
-            if r != Ok(0) {
-                return Some(status(r));
-            }
-            Some(record(g, mirror(gpu)).err().unwrap_or(0))
+            Some(alloc_device_mirror(
+                g, client, parent, object, params, owner,
+            ))
         }
         0x2080 => {
             let dev = find(client, parent)?;

@@ -37,7 +37,7 @@ def main():
     sources.extend([vendor.resolve(), status_header.resolve()])
     names = ['map_peer_bar1', 'write_external_pte', 'map_external_pages', 'free_children', 'nv_rs_uvm_retire_gpu_locked', 'retain_gpu_registration', 'release_gpu_registration', 'finish_file_gpu_registrations', 'registered_gpu', 'disable_registered_peer_access', 'alloc_tree']
     methods = ['map_external', 'unmap_external', 'retain_gpu', 'release_gpu', 'disable_peer_access', 'create_gpu_va_space', 'set_page_directory', 'destroy_gpu_va_space']
-    rm_names = ['retain_uvm_memory', 'clone_uvm_memory', 'release_uvm_memory', 'visit_video_range', 'lookup_memory', 'uvm_gpu_epoch', 'uvm_flush_epoch_matches', 'uvm_external_space', 'uvm_external_cache_policy', 'evict_gpu_cache']
+    rm_names = ['retain_uvm_memory', 'clone_uvm_memory', 'release_uvm_memory', 'visit_video_range', 'lookup_memory', 'uvm_gpu_epoch', 'uvm_flush_epoch_matches', 'uvm_retain_native_gpu', 'uvm_release_native_gpu', 'uvm_release_native_gpu_after_stop', 'uvm_external_space', 'uvm_external_cache_policy', 'evict_gpu_cache']
     with tempfile.TemporaryDirectory(prefix='external-mapping-') as td:
         td = Path(td)
         vendor_code = vendor.read_text()

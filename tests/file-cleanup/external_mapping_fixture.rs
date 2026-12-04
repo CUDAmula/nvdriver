@@ -30,6 +30,11 @@ struct World {
     flush_fail: bool,
     cache_fail: bool,
     native_cache_fail: bool,
+    native_gpu_hold_fail: bool,
+    native_gpu_release_fail: bool,
+    native_gpu_opens: HashMap<u32, u32>,
+    native_gpu_hold_calls: usize,
+    native_gpu_release_calls: usize,
     pin_fail: bool,
     vector_fail: bool,
     dma_fail_at: Option<u64>,
@@ -91,6 +96,21 @@ struct Classes {
 }
 struct MockGpus;
 impl MockGpus {
+    fn gpu_id_of_minor(&self, minor: u32) -> Option<u32> {
+        (minor < 3).then_some(minor + 1)
+    }
+    fn release(&mut self, minor: u32) -> Option<u32> {
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            let count = w
+                .native_gpu_opens
+                .get_mut(&minor)
+                .expect("retained native GPU");
+            assert!(*count > 0);
+            *count -= 1;
+            (*count == 0).then_some(minor + 1)
+        })
+    }
     fn facts(&self, gpu: u32) -> Option<nv_rs_core::rmapi::gpu::GpuFacts> {
         let boot0 = match gpu {
             1 | 3 => 0x166000a1,
@@ -118,10 +138,39 @@ mod ga10x {
     pub fn flush_epoch(gpu: u32) -> Option<u64> {
         Some(u64::from(gpu) + 10 + WORLD.with(|w| w.borrow().epoch_delta))
     }
+    pub fn stopped_epoch_matches(gpu: u32, epoch: u64) -> bool {
+        // Slot-state checks execute separately in the production retirement fixture.
+        epoch != 0 && flush_epoch(gpu) == Some(epoch)
+    }
 }
 struct Node {
     gpus: MockGpus,
     classes: Classes,
+}
+impl Node {
+    fn gpu_open(&mut self, minor: u32) -> Result<(), i32> {
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.native_gpu_hold_calls += 1;
+            if w.native_gpu_hold_fail {
+                return Err(-16);
+            }
+            *w.native_gpu_opens.entry(minor).or_default() += 1;
+            Ok(())
+        })
+    }
+}
+unsafe fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) -> i32 {
+    let fail = WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        w.native_gpu_release_calls += 1;
+        w.native_gpu_release_fail
+    });
+    if fail {
+        return -16;
+    }
+    unsafe { (*node).gpus.release(minor) };
+    0
 }
 impl Classes {
     // The native class validation itself is exercised by the core RM tests.
@@ -804,6 +853,86 @@ fn check_address_space_identity() {
     assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
 }
 
+fn check_native_gpu_registration() {
+    WORLD.with(|w| *w.borrow_mut() = World::default());
+    let mut node = Node {
+        gpus: MockGpus,
+        classes: Classes {
+            memory: memory::Table::new(),
+        },
+    };
+    unsafe {
+        assert!((&*ptr::addr_of!(PAGE_TREES)).is_empty());
+        (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).clear_and_free();
+        RMAPI_NODE_PTR = &mut node;
+        CURRENT_UVM_FILE = 7;
+    }
+    let count = || WORLD.with(|w| w.borrow().native_gpu_opens.get(&1).copied().unwrap_or(0));
+    WORLD.with(|w| w.borrow_mut().vector_fail = true);
+    assert_eq!(retain_gpu_registration(1, 2, 12), status::NO_MEMORY);
+    assert_eq!(WORLD.with(|w| w.borrow().native_gpu_hold_calls), 0);
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        w.vector_fail = false;
+        w.native_gpu_hold_fail = true;
+    });
+    assert_eq!(retain_gpu_registration(1, 2, 12), status::INVALID_STATE);
+    assert!(registered_gpu(2, 12).is_none());
+    assert_eq!(count(), 0);
+    WORLD.with(|w| w.borrow_mut().native_gpu_hold_fail = false);
+    assert!(!unsafe { rmapi_node::uvm_retain_native_gpu(0, 2, 12) });
+    assert!(!unsafe { rmapi_node::uvm_retain_native_gpu(1, 2, 99) });
+    assert_eq!(retain_gpu_registration(1, 2, 12), status::OK);
+    assert_eq!(retain_gpu_registration(1, 2, 12), status::OK);
+    assert_eq!(count(), 1);
+    assert_eq!(release_gpu_registration(1), Ok(()));
+    assert_eq!(count(), 1);
+    WORLD.with(|w| w.borrow_mut().native_gpu_release_fail = true);
+    assert!(release_gpu_registration(1).is_err());
+    assert_eq!(count(), 1);
+    assert_eq!(registered_gpu(2, 12).unwrap().references, 1);
+    // Failed file cleanup disowns the retained reference, preserving retry
+    // storage even though there is no remaining page tree.
+    finish_file_gpu_registrations(7, false);
+    assert!(registered_gpu(2, 12).is_none());
+    assert_eq!(count(), 1);
+    assert!(!unsafe { rmapi_node::uvm_release_native_gpu_after_stop(1, 2, 99) });
+    assert_eq!(count(), 1);
+    // Verified stop uses the exact-epoch native decrement, not a failing
+    // second firmware close. Retrying retirement cannot decrement twice.
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(2, 12, true) }, 0);
+    assert_eq!(count(), 0);
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(2, 12, true) }, 0);
+    assert_eq!(count(), 0);
+    WORLD.with(|w| w.borrow_mut().native_gpu_release_fail = false);
+    assert_eq!(retain_gpu_registration(1, 2, 12), status::OK);
+    assert_eq!(count(), 1);
+    assert_eq!(release_gpu_registration(1), Ok(()));
+    assert_eq!(count(), 0);
+    assert!(registered_gpu(2, 12).is_none());
+    // Existing legacy/epoch-zero semantics neither acquire nor release a
+    // new native reference through this unified-GSP adapter.
+    let calls = WORLD.with(|w| {
+        (
+            w.borrow().native_gpu_hold_calls,
+            w.borrow().native_gpu_release_calls,
+        )
+    });
+    assert!(unsafe { rmapi_node::uvm_retain_native_gpu(1, 2, 0) });
+    assert!(unsafe { rmapi_node::uvm_release_native_gpu(1, 2, 0) });
+    assert_eq!(
+        calls,
+        WORLD.with(|w| (
+            w.borrow().native_gpu_hold_calls,
+            w.borrow().native_gpu_release_calls
+        ))
+    );
+    unsafe {
+        (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).clear_and_free();
+        RMAPI_NODE_PTR = ptr::null_mut();
+    }
+}
+
 fn check_mapping_eligibility() {
     for video in [false, true] {
         with_tree(video, |tree, node| {
@@ -1261,6 +1390,7 @@ fn main() {
     check_peer_graph_retirement();
     check_file_owner_lookup();
     check_file_gpu_registrations();
+    check_native_gpu_registration();
     // Real 2 MiB leaf: invalid partial split performs no write/flush; aligned
     // middle split retains two pins after the user's original handle closes.
     with_tree(true, |tree, node| {

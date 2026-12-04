@@ -194,6 +194,12 @@ unsafe extern "C" fn nv_rs_rmapi_node_unlock() {
 }
 mod rmapi_node {
     use super::*;
+    pub unsafe fn uvm_release_native_gpu_after_stop(_: u8, _: u32, _: u64) -> bool {
+        true // Native counts/epoch gating execute in the external/slot fixtures.
+    }
+    pub unsafe fn uvm_release_native_gpu(_: u8, _: u32, _: u64) -> bool {
+        true
+    }
     pub static mut LIVE_ENGINES: engines::LiveEnginePool = engines::LiveEnginePool::new();
     pub unsafe fn set_vaspace_page_directory(_: u32, _: u32, _: Option<u64>) -> u32 {
         event("unset");

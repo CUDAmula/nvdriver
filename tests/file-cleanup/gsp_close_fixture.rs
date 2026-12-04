@@ -44,6 +44,8 @@ struct Ga10xGpu {
     gpu_id: u32,
     objs: Objects,
     alloc_result: Option<Result<u32, (i32, bool)>>,
+    device_result: Option<Result<u32, (i32, bool)>>,
+    device_params: Vec<Vec<u8>>,
     dup_result: Option<Result<u32, (i32, bool)>>,
     alloc_calls: usize,
     dup_calls: usize,
@@ -71,11 +73,20 @@ impl Ga10xGpu {
         class: u32,
         params: &mut [u8],
     ) -> Result<u32, (i32, bool)> {
-        assert_eq!((c, p, o, class), (c, 0, c, CLASS_ROOT));
-        assert_eq!(rd(params, 0), c);
-        assert!(find_root(self.gpu_id, c).unwrap().pending);
         self.alloc_calls += 1;
-        self.alloc_result.unwrap_or(Ok(0))
+        if class == CLASS_ROOT {
+            assert_eq!((p, o), (0, c));
+            assert_eq!(rd(params, 0), c);
+            assert!(find_root(self.gpu_id, c).unwrap().pending);
+            self.alloc_result.unwrap_or(Ok(0))
+        } else {
+            assert_eq!((p, class, params.len(), rd(params, 0)), (c, 0x80, 56, 0));
+            let mirror = find(c, o).unwrap();
+            assert!(mirror.pending && mirror.gpu == self.gpu_id && mirror.parent == c);
+            assert!(!find_root(self.gpu_id, c).unwrap().pending);
+            self.device_params.push(params.to_vec());
+            self.device_result.unwrap_or(Ok(0))
+        }
     }
     fn rm_dup_object_staged(
         &mut self,
@@ -437,8 +448,110 @@ fn main() {
     assert!(nice.clients.is_empty()); // Other-GPU client ownership is retained.
     object_free_cases();
     duplicate_cases();
+    device_allocation_cases();
     println!("GSP close production helpers: transport/RM/timeout/unavailable retention, finite attempts, partial multi-GPU retry and last-device isolation passed");
     println!("GSP object-free production preflight: four object classes, error/timeout/absent-runtime retention, retry, owner gate, R620 null parent, descendant/sibling isolation, detached-device retry and dependent-memory partial cleanup passed");
+}
+
+fn device_allocation_cases() {
+    for outcome in [Ok(0), Ok(0x1f), Err((-5, false)), Err((-5, true)), Ok(0x65)] {
+        reset();
+        reserve_room(2);
+        let mut node = Node::default();
+        node.server.clients.push((200, 0));
+        node.classes.objects.push((200, 201));
+        gpu(0).device_result = Some(outcome);
+        let mut params = [0u8; 56];
+        wr(&mut params, 0, 7);
+        wr(&mut params, 4, 200);
+        wr(&mut params, 16, 0x1234);
+        wr(&mut params, 48, 9);
+        let st = alloc_device_mirror(gpu(0), 200, 200, 201, &params, 0);
+        assert_eq!(st, status(outcome.map_err(|(e, _)| e)));
+        if st != 0 {
+            post_alloc_failed(&mut node, &mut (), 0, 200, 201);
+        }
+        let retained = outcome == Ok(0) || is_ga10x_ambiguous_staged(outcome);
+        assert_eq!(node.classes.find(200, 201).is_some(), retained);
+        assert_eq!(find(200, 201).is_some(), retained);
+        assert_eq!(client_pending(200), is_ga10x_ambiguous_staged(outcome));
+        let mut expected = params;
+        wr(&mut expected, 0, 0);
+        assert_eq!(gpu(0).device_params, vec![expected.to_vec()]);
+        assert_eq!(gpu(0).alloc_calls, 2);
+        if retained {
+            // Repeating a creation never republishes an uncertain handle.
+            assert_eq!(
+                alloc_device_mirror(gpu(0), 200, 200, 201, &params, 0),
+                ST_INVALID_STATE
+            );
+            assert_eq!(gpu(0).alloc_calls, 2);
+            gpu(0).result.0 = Some(Err(-5));
+            assert_ne!(dispatch_client(&mut node, 0, 200, 201), 0);
+            assert!(find(200, 201).is_some() && node.classes.find(200, 201).is_some());
+            gpu(0).result.0 = Some(Ok(0));
+            assert_eq!(dispatch_client(&mut node, 0, 200, 201), 0);
+            assert!(find(200, 201).is_none() && node.classes.find(200, 201).is_none());
+        }
+    }
+    // All storage must exist before the corresponding firmware allocation.
+    for capacity in [0, 1] {
+        reset();
+        reserve_room(capacity);
+        let mut node = Node::default();
+        node.classes.objects.push((200, 201));
+        assert_ne!(alloc_device_mirror(gpu(0), 200, 200, 201, &[0; 56], 0), 0);
+        post_alloc_failed(&mut node, &mut (), 0, 200, 201);
+        assert!(node.classes.objects.is_empty() && gpu(0).device_params.is_empty());
+        assert_eq!(gpu(0).alloc_calls, capacity);
+        assert_eq!(find_root(0, 200).is_some(), capacity == 1);
+    }
+    // An uncertain root can remain, but the never-published native device goes.
+    reset();
+    reserve_room(2);
+    let mut node = Node::default();
+    node.classes.objects.push((200, 201));
+    gpu(0).alloc_result = Some(Err((-5, true)));
+    assert_eq!(
+        alloc_device_mirror(gpu(0), 200, 200, 201, &[0; 56], 0),
+        ST_INVALID_STATE
+    );
+    post_alloc_failed(&mut node, &mut (), 0, 200, 201);
+    assert!(node.classes.objects.is_empty() && gpu(0).device_params.is_empty());
+    assert!(find_root(0, 200).unwrap().pending);
+    // Validate share roots with find_root; find intentionally excludes roots.
+    for target_gpu in [0, 1] {
+        for pending in [false, true] {
+            reset();
+            fixture_client(300, target_gpu, 7);
+            reserve_room(2);
+            for mirror in table().iter_mut().filter(|m| m.client == 300) {
+                mirror.pending = pending;
+            }
+            let mut params = [0u8; 56];
+            wr(&mut params, 4, 300);
+            wr(&mut params, 8, 300);
+            wr(&mut params, 12, 301);
+            assert_eq!(alloc_device_mirror(gpu(0), 200, 200, 201, &params, 0), 0);
+            let expected = target_gpu == 0 && !pending;
+            let sent = &gpu(0).device_params[0];
+            assert_eq!(rd(sent, 4), if expected { 300 } else { 0 });
+            assert_eq!(rd(sent, 8), if expected { 300 } else { 0 });
+            assert_eq!(rd(sent, 12), if expected { 301 } else { 0 });
+        }
+    }
+    reset();
+    reserve_room(2);
+    assert_eq!(
+        alloc_device_mirror(gpu(0), 200, 199, 201, &[0; 56], 0),
+        ST_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        alloc_device_mirror(gpu(0), 200, 200, 201, &[0; 55], 0),
+        ST_INVALID_ARGUMENT
+    );
+    assert_eq!(gpu(0).alloc_calls, 0);
+    println!("Device allocation production transaction: prepublication capacity, ready/uncertain/rejected ownership, native retention, checked free retry, share-root/device translation and no repeated publication passed");
 }
 
 fn reserve_room(n: usize) {

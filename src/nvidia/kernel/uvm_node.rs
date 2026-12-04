@@ -1192,18 +1192,26 @@ fn retain_gpu_registration(minor: u8, gpu_id: u32, epoch: u64) -> NvStatus {
             return status::OK;
         }
     }
-    let registration = Some(GpuRegistration {
+    // Reserve failure storage before taking a native open reference. Duplicate
+    // logical retains above share the one native reference of this file/GPU.
+    let position = if let Some(position) = registrations.iter().position(Option::is_none) {
+        position
+    } else {
+        let Some(position) = registrations.push(None) else {
+            return status::NO_MEMORY;
+        };
+        position
+    };
+    if !unsafe { rmapi_node::uvm_retain_native_gpu(minor, gpu_id, epoch) } {
+        return status::INVALID_STATE;
+    }
+    registrations.as_mut_slice()[position] = Some(GpuRegistration {
         owner,
         minor,
         gpu_id,
         epoch,
         references: 1,
     });
-    if let Some(slot) = registrations.iter_mut().find(|slot| slot.is_none()) {
-        *slot = registration;
-    } else if registrations.push(registration).is_none() {
-        return status::NO_MEMORY;
-    }
     status::OK
 }
 
@@ -1245,6 +1253,15 @@ fn release_gpu_registration(minor: u8) -> Result<(), Unavailable> {
             }
         }
     }
+    if !unsafe {
+        rmapi_node::uvm_release_native_gpu(
+            registration.minor,
+            registration.gpu_id,
+            registration.epoch,
+        )
+    } {
+        return Err(Unavailable("native GPU reference could not be retired"));
+    }
     *slot = None;
     Ok(())
 }
@@ -1253,7 +1270,15 @@ fn finish_file_gpu_registrations(owner: usize, kept: bool) {
     let registrations = unsafe { &mut *ptr::addr_of_mut!(GPU_REGISTRATIONS) };
     for slot in registrations.iter_mut() {
         if let Some(registration) = slot.as_mut().filter(|r| r.owner == owner) {
-            if kept {
+            if kept
+                || !unsafe {
+                    rmapi_node::uvm_release_native_gpu(
+                        registration.minor,
+                        registration.gpu_id,
+                        registration.epoch,
+                    )
+                }
+            {
                 // Never attach abandoned references to a reused file address.
                 registration.owner = KEPT_OWNER;
             } else {
@@ -2583,8 +2608,14 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_locked(
     if stopped && result == 0 {
         let registrations = unsafe { &mut *ptr::addr_of_mut!(GPU_REGISTRATIONS) };
         for slot in registrations.iter_mut() {
-            if slot.is_some_and(|r| r.gpu_id == gpu_id && r.epoch == epoch) {
-                *slot = None;
+            if let Some(registration) = slot.filter(|r| r.gpu_id == gpu_id && r.epoch == epoch) {
+                if unsafe {
+                    rmapi_node::uvm_release_native_gpu_after_stop(registration.minor, gpu_id, epoch)
+                } {
+                    *slot = None;
+                } else {
+                    result = -16;
+                }
             }
         }
     }
