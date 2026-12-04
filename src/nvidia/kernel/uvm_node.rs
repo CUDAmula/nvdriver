@@ -99,6 +99,8 @@ struct SysmemPageTree {
     /// loses no file-wide mapping (`TreeHold`).
     hold: TreeHold,
     token: u64,
+    /// Native RM identity shared across duplicate VA-space handles.
+    rm_space_id: u64,
     owner: usize,
     gpu_id: u32,
     epoch: u64,
@@ -119,6 +121,7 @@ impl SysmemPageTree {
             globals_mapped: false,
             hold: TreeHold::Normal,
             token: 0,
+            rm_space_id: 0,
             owner: 0,
             gpu_id: 0,
             epoch: 0,
@@ -879,23 +882,32 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
     true
 }
 
-fn alloc_tree(token: u64, gpu_id: u32) -> Option<&'static mut SysmemPageTree> {
+fn alloc_tree(
+    token: u64,
+    gpu_id: u32,
+    rm_space_id: u64,
+) -> Result<&'static mut SysmemPageTree, NvStatus> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-    if let Some(pos) = trees.iter().position(|t| {
-        t.active && t.token == token && t.owner == unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) }
-    }) {
-        return Some(&mut trees.as_mut_slice()[pos]);
+    // RM rejects registering one underlying space in multiple UVM VA spaces.
+    // Returning an existing tree would let duplicate cleanup destroy its owner.
+    if rm_space_id == 0
+        || trees
+            .iter()
+            .any(|t| t.active && (t.rm_space_id == rm_space_id || t.token == token))
+    {
+        return Err(status::INVALID_DEVICE);
     }
     let pos = if let Some(pos) = trees.iter().position(|t| !t.active) {
         pos
     } else {
-        trees.push(SysmemPageTree::new())?
+        trees.push(SysmemPageTree::new()).ok_or(status::NO_MEMORY)?
     };
     let slice = trees.as_mut_slice();
     if slice[pos].init(token, gpu_id) {
-        Some(&mut slice[pos])
+        slice[pos].rm_space_id = rm_space_id;
+        Ok(&mut slice[pos])
     } else {
-        None
+        Err(status::NO_MEMORY)
     }
 }
 
@@ -1086,6 +1098,64 @@ struct GpuRegistration {
 
 static mut GPU_REGISTRATIONS: KernelVec<Option<GpuRegistration>> = KernelVec::new();
 
+fn registered_gpu(gpu_id: u32, epoch: u64) -> Option<GpuRegistration> {
+    let owner = unsafe { CURRENT_UVM_FILE };
+    if owner == 0 || owner == KEPT_OWNER {
+        return None;
+    }
+    unsafe {
+        (&*ptr::addr_of!(GPU_REGISTRATIONS))
+            .iter()
+            .flatten()
+            .find(|r| {
+                r.owner == owner && r.gpu_id == gpu_id && r.epoch == epoch && r.references != 0
+            })
+            .copied()
+    }
+}
+
+fn disable_registered_peer_access(gpu_a: u8, gpu_b: u8) -> Result<(), Unavailable> {
+    let owner = unsafe { CURRENT_UVM_FILE };
+    if owner == 0 || owner == KEPT_OWNER {
+        return Err(Unavailable("peer disable requires a live UVM file"));
+    }
+    let lookup = |minor| unsafe {
+        (&*ptr::addr_of!(GPU_REGISTRATIONS))
+            .iter()
+            .flatten()
+            .find(|r| r.owner == owner && r.minor == minor && r.references != 0)
+            .copied()
+    };
+    let a = lookup(gpu_a).ok_or(Unavailable("peer source registration is missing"))?;
+    let b = lookup(gpu_b).ok_or(Unavailable("peer target registration is missing"))?;
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    for tree in trees.iter_mut().filter(|t| t.active && t.owner == owner) {
+        let target = if tree.gpu_id == a.gpu_id && tree.epoch == a.epoch {
+            b
+        } else if tree.gpu_id == b.gpu_id && tree.epoch == b.epoch {
+            a
+        } else {
+            continue;
+        };
+        for index in 0..tree.external.len() {
+            let Some(map) = tree.external.as_slice()[index] else {
+                continue;
+            };
+            if map.memory.gpu == target.gpu_id
+                && map.owner_epoch == target.epoch
+                && matches!(
+                    map.memory.backing,
+                    nv_rs_core::rmapi::memory::Backing::Video { .. }
+                )
+                && tree.unmap_external_range(map.range.start, map.range.length())? != status::OK
+            {
+                return Err(Unavailable("peer mapping retirement was not confirmed"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn retain_gpu_registration(minor: u8, gpu_id: u32, epoch: u64) -> NvStatus {
     let owner = unsafe { CURRENT_UVM_FILE };
     if owner == 0
@@ -1219,6 +1289,10 @@ impl Backend for KernelUvmBackend {
         release_gpu_registration(gpu)
     }
 
+    fn disable_peer_access(&mut self, gpu_a: u8, gpu_b: u8) -> Result<(), Unavailable> {
+        disable_registered_peer_access(gpu_a, gpu_b)
+    }
+
     fn create_gpu_va_space(
         &mut self,
         gpu: u8,
@@ -1232,11 +1306,23 @@ impl Backend for KernelUvmBackend {
         let Some(gpu_id) = (unsafe { rmapi_node::gpu_id_of_minor(gpu) }) else {
             return Ok(Err(status::INVALID_DEVICE));
         };
-        if let Err(st) = unsafe { rmapi_node::uvm_gpu_epoch(gpu_id) } {
-            return Ok(Err(st));
+        let epoch = match unsafe { rmapi_node::uvm_gpu_epoch(gpu_id) } {
+            Ok(epoch) => epoch,
+            Err(st) => return Ok(Err(st)),
+        };
+        if registered_gpu(gpu_id, epoch).is_none_or(|r| r.minor != gpu) {
+            return Ok(Err(status::INVALID_DEVICE));
         }
-        if alloc_tree(token, gpu_id).is_none() {
-            return Ok(Err(status::NO_MEMORY));
+        let (rm_space_id, bound) =
+            match unsafe { rmapi_node::uvm_external_space(gpu_id, rm.client, rm.object) } {
+                Ok(identity) => identity,
+                Err(st) => return Ok(Err(st)),
+            };
+        if bound {
+            return Ok(Err(status::INVALID_DEVICE));
+        }
+        if let Err(st) = alloc_tree(token, gpu_id, rm_space_id) {
+            return Ok(Err(st));
         }
         Ok(Ok(token))
     }
@@ -1250,6 +1336,11 @@ impl Backend for KernelUvmBackend {
         }
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
+        if !unsafe { rmapi_node::uvm_external_space(tree.gpu_id, client, handle) }
+            .is_ok_and(|(identity, _)| identity == tree.rm_space_id)
+        {
+            return Ok(status::INVALID_STATE);
+        }
         Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) })
     }
 
@@ -1262,6 +1353,13 @@ impl Backend for KernelUvmBackend {
         }
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
+        if !unsafe { rmapi_node::uvm_external_space(tree.gpu_id, client, handle) }
+            .is_ok_and(|(identity, _)| identity == tree.rm_space_id)
+        {
+            return Err(Unavailable(
+                "page tree no longer names its original RM address space",
+            ));
+        }
         let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
         // When UNSET fails on any build (not only GA10x), GPU channels or deferred
         // `vma_closed` drains may still rely on this tree to flush pending translations
@@ -1312,6 +1410,7 @@ impl Backend for KernelUvmBackend {
         length: u64,
         offset: u64,
         attributes: &MappingAttributes,
+        enabled_peers: u32,
     ) -> Result<NvStatus, Unavailable> {
         let st = unsafe {
             rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
@@ -1332,6 +1431,9 @@ impl Backend for KernelUvmBackend {
         if !tree.can_map() {
             return Ok(status::INVALID_STATE);
         }
+        if registered_gpu(tree.gpu_id, tree.epoch).is_none() {
+            return Ok(status::INVALID_DEVICE);
+        }
         // Includes retained failed attempts which the core never published.
         let st = tree.unmap_external_range(base, length)?;
         if st != status::OK {
@@ -1340,7 +1442,7 @@ impl Backend for KernelUvmBackend {
         let Some(slot) = tree.external_slot() else {
             return Ok(status::NO_MEMORY);
         };
-        let Some((_, owner_gpu, _, _, _)) =
+        let Some((is_video, owner_gpu, _, _, _)) =
             (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
         else {
             return Ok(status::INVALID_ARGUMENT);
@@ -1349,6 +1451,12 @@ impl Backend for KernelUvmBackend {
             Ok(epoch) => epoch,
             Err(st) => return Ok(st),
         };
+        let Some(owner) = registered_gpu(owner_gpu, owner_epoch) else {
+            return Ok(status::INVALID_DEVICE);
+        };
+        if is_video && owner_gpu != tree.gpu_id && enabled_peers & (1u32 << owner.minor) == 0 {
+            return Ok(status::INVALID_DEVICE);
+        }
         let object = match unsafe { rmapi_node::retain_uvm_memory(memory.client, memory.object) } {
             Ok(object) => object,
             Err(st) => return Ok(st),

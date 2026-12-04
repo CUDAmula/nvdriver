@@ -16,6 +16,7 @@ use kernel_vec::KernelVec;
 const PAGE_4K: u64 = 4096;
 const PAGE_2M: u64 = 2 * 1024 * 1024;
 const KEPT_OWNER: usize = usize::MAX;
+include!("location_oracle.inc");
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HugeMapResult {
     Mapped,
@@ -34,6 +35,7 @@ struct World {
     pt_allocs: usize,
     epoch_delta: u64,
     retiring: Option<u32>,
+    spaces: HashMap<(u32, u32), (u32, u64, bool)>,
 }
 thread_local! { static WORLD:RefCell<World>=RefCell::new(World::default()); }
 fn event(e: &'static str) {
@@ -117,6 +119,32 @@ struct Node {
     gpus: MockGpus,
     classes: Classes,
 }
+impl Classes {
+    // The native class validation itself is exercised by the core RM tests.
+    fn external_space_identity(&self, client: u32, handle: u32, gpu: u32) -> Result<u64, NvStatus> {
+        WORLD.with(|w| {
+            let w = w.borrow();
+            let (owner, id, _) = w
+                .spaces
+                .get(&(client, handle))
+                .ok_or(status::INVALID_DEVICE)?;
+            if *owner != gpu {
+                return Err(nv_rs_core::rmapi::status::OTHER_DEVICE_FOUND);
+            }
+            Ok(*id)
+        })
+    }
+    fn page_directory(&self, client: u32, handle: u32) -> Option<()> {
+        WORLD
+            .with(|w| {
+                w.borrow()
+                    .spaces
+                    .get(&(client, handle))
+                    .is_some_and(|s| s.2)
+            })
+            .then_some(())
+    }
+}
 struct KernelOs;
 include!("os.inc");
 static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
@@ -139,6 +167,28 @@ mod rmapi_node {
     pub unsafe fn gpu_arch_of_minor(_: u8) -> u32 {
         0x170
     }
+    pub unsafe fn gpu_id_of_minor(minor: u8) -> Option<u32> {
+        (minor < 3).then_some(u32::from(minor) + 1)
+    }
+    pub unsafe fn set_vaspace_page_directory(
+        client: u32,
+        handle: u32,
+        root: Option<u64>,
+    ) -> NvStatus {
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            let Some((_, identity, _)) = w.spaces.get(&(client, handle)).copied() else {
+                return status::INVALID_STATE;
+            };
+            for (_, id, bound) in w.spaces.values_mut() {
+                if *id == identity {
+                    *bound = root.is_some();
+                }
+            }
+            w.events.push(if root.is_some() { "set" } else { "unset" });
+            status::OK
+        })
+    }
     pub unsafe fn nvlink_link_count(_: u32, _: u32) -> u32 {
         0
     }
@@ -158,8 +208,23 @@ mod gsp_route {
 fn v3_tables(_: u32) -> bool {
     false
 }
-fn find_tree_mut(_: u64) -> Option<&'static mut SysmemPageTree> {
-    unsafe { CURRENT_TREE.as_mut() }
+fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
+    unsafe {
+        if CURRENT_TREE.is_null() {
+            global_find_tree_mut(token)
+        } else {
+            CURRENT_TREE.as_mut()
+        }
+    }
+}
+fn find_tree(token: u64) -> Option<&'static SysmemPageTree> {
+    unsafe {
+        if CURRENT_TREE.is_null() {
+            global_find_tree(token)
+        } else {
+            CURRENT_TREE.as_ref()
+        }
+    }
 }
 struct Backend;
 include!("uvm.inc");
@@ -290,6 +355,8 @@ fn with_tree(video: bool, run: impl FnOnce(&mut SysmemPageTree, &mut Node)) {
         CURRENT_TREE = &mut tree;
     }
     assert!(tree.init(1, 1));
+    assert_eq!(retain_gpu_registration(0, 1, 11), status::OK);
+    assert_eq!(retain_gpu_registration(1, 2, 12), status::OK);
     assert_eq!(unsafe { rmapi_node::uvm_gpu_epoch(0) }, Ok(0));
     assert_eq!(unsafe { rmapi_node::uvm_gpu_epoch(4) }, Ok(0));
     assert_eq!(
@@ -305,6 +372,9 @@ fn with_tree(video: bool, run: impl FnOnce(&mut SysmemPageTree, &mut Node)) {
     });
     assert!(tree.release_external_backing());
     tree.destroy();
+    unsafe {
+        (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).clear_and_free();
+    }
     assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
     unsafe {
         RMAPI_NODE_PTR = ptr::null_mut();
@@ -351,6 +421,12 @@ fn check_peer_graph_retirement() {
         RMAPI_NODE_PTR = &mut node;
         CURRENT_UVM_FILE = 7;
     }
+    for gpu in [1, 2, 3] {
+        assert_eq!(
+            retain_gpu_registration((gpu - 1) as u8, gpu, u64::from(gpu) + 10),
+            status::OK
+        );
+    }
     for gpu in [1, 3, 2] {
         let mut tree = SysmemPageTree::new();
         assert!(tree.init(u64::from(gpu), gpu));
@@ -358,7 +434,15 @@ fn check_peer_graph_retirement() {
             CURRENT_TREE = &mut tree;
         }
         assert_eq!(
-            Backend.map_external(u64::from(gpu), &request(), PAGE_2M, PAGE_2M, 0, &attrs()),
+            Backend.map_external(
+                u64::from(gpu),
+                &request(),
+                PAGE_2M,
+                PAGE_2M,
+                0,
+                &attrs(),
+                u32::MAX
+            ),
             Ok(status::OK)
         );
         if gpu == 3 {
@@ -400,6 +484,7 @@ fn check_peer_graph_retirement() {
         );
     }
     unsafe {
+        (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).clear_and_free();
         (&mut *ptr::addr_of_mut!(PAGE_TREES)).clear_and_free();
         RMAPI_NODE_PTR = ptr::null_mut();
     }
@@ -502,13 +587,17 @@ fn check_file_gpu_registrations() {
         if owner == 8 {
             assert_eq!(retain_gpu_registration(1, 2, 12), status::OK);
         }
+        assert_eq!(
+            retain_gpu_registration((source - 1) as u8, source as u32, source + 10),
+            status::OK
+        );
         let mut tree = SysmemPageTree::new();
         assert!(tree.init(source, source as u32));
         unsafe {
             CURRENT_TREE = &mut tree;
         }
         assert_eq!(
-            Backend.map_external(source, &request(), PAGE_2M, PAGE_2M, 0, &attrs()),
+            Backend.map_external(source, &request(), PAGE_2M, PAGE_2M, 0, &attrs(), u32::MAX),
             Ok(status::OK)
         );
         unsafe {
@@ -529,6 +618,7 @@ fn check_file_gpu_registrations() {
         (&*ptr::addr_of!(GPU_REGISTRATIONS))
             .iter()
             .flatten()
+            .filter(|r| r.gpu_id == 2)
             .map(|r| r.references)
             .sum::<u32>()
     };
@@ -570,9 +660,8 @@ fn check_file_gpu_registrations() {
     unsafe {
         CURRENT_UVM_FILE = 7;
     }
-    assert_eq!(retain_gpu_registration(0, 1, 11), status::OK);
     assert!(release_gpu_registration(0).is_err());
-    assert_eq!(refs(), 1);
+    assert!(registered_gpu(1, 11).is_some());
     assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(1, 11, true) }, 0);
     assert_eq!(refs(), 0);
     assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(3, 13, true) }, 0);
@@ -584,7 +673,313 @@ fn check_file_gpu_registrations() {
     assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
 }
 
+fn check_address_space_identity() {
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        *w = World::default();
+        w.spaces.extend([
+            ((1, 100), (1, 900, false)),
+            ((2, 200), (1, 900, false)),
+            ((1, 101), (2, 901, false)),
+            ((1, 102), (1, 902, true)),
+        ]);
+    });
+    let mut node = Node {
+        gpus: MockGpus,
+        classes: Classes {
+            memory: memory::Table::new(),
+        },
+    };
+    unsafe {
+        RMAPI_NODE_PTR = &mut node;
+        CURRENT_UVM_FILE = 7;
+        CURRENT_TREE = ptr::null_mut();
+    }
+    let mut rm = request();
+    rm.client = 1;
+    rm.object = 100;
+    assert_eq!(
+        Backend.create_gpu_va_space(0, &rm),
+        Ok(Err(status::INVALID_DEVICE))
+    );
+    assert_eq!(retain_gpu_registration(0, 1, 11), status::OK);
+    assert_eq!(retain_gpu_registration(1, 2, 12), status::OK);
+    assert_eq!(
+        Backend.create_gpu_va_space(1, &rm),
+        Ok(Err(nv_rs_core::rmapi::status::OTHER_DEVICE_FOUND))
+    );
+    let token = Backend.create_gpu_va_space(0, &rm).unwrap().unwrap();
+    let root = global_find_tree(token).unwrap().root_phys;
+    assert_eq!(
+        Backend.create_gpu_va_space(0, &rm),
+        Ok(Err(status::INVALID_DEVICE))
+    );
+    unsafe {
+        CURRENT_UVM_FILE = 8;
+    }
+    assert_eq!(retain_gpu_registration(0, 1, 11), status::OK);
+    let mut alias = rm;
+    alias.client = 2;
+    alias.object = 200;
+    assert_eq!(
+        Backend.create_gpu_va_space(0, &alias),
+        Ok(Err(status::INVALID_DEVICE))
+    );
+    unsafe {
+        CURRENT_UVM_FILE = 7;
+    }
+    assert_eq!(global_find_tree(token).unwrap().root_phys, root);
+    assert_eq!(Backend.set_page_directory(token), Ok(status::OK));
+    assert_eq!(
+        Backend.create_gpu_va_space(0, &rm),
+        Ok(Err(status::INVALID_DEVICE))
+    );
+    let mut bound = rm;
+    bound.object = 102;
+    assert_eq!(
+        Backend.create_gpu_va_space(0, &bound),
+        Ok(Err(status::INVALID_DEVICE))
+    );
+    // Recycled user handles cannot revoke or overwrite the old tree's identity.
+    WORLD.with(|w| w.borrow_mut().spaces.get_mut(&(1, 100)).unwrap().1 = 999);
+    let before = events();
+    assert!(Backend.destroy_gpu_va_space(token).is_err());
+    assert_eq!(Backend.set_page_directory(token), Ok(status::INVALID_STATE));
+    assert_eq!(events(), before);
+    assert_eq!(global_find_tree(token).unwrap().root_phys, root);
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        w.spaces.get_mut(&(1, 100)).unwrap().1 = 900;
+        w.flush_fail = true;
+    });
+    assert!(Backend.destroy_gpu_va_space(token).is_err());
+    // UNSET succeeded, but failed invalidate still owns the underlying space.
+    unsafe {
+        CURRENT_UVM_FILE = 8;
+    }
+    assert_eq!(
+        Backend.create_gpu_va_space(0, &alias),
+        Ok(Err(status::INVALID_DEVICE))
+    );
+    unsafe {
+        CURRENT_UVM_FILE = 7;
+    }
+    WORLD.with(|w| w.borrow_mut().flush_fail = false);
+    assert_eq!(Backend.destroy_gpu_va_space(token), Ok(()));
+    unsafe {
+        CURRENT_UVM_FILE = 8;
+    }
+    let alias_token = Backend.create_gpu_va_space(0, &alias).unwrap().unwrap();
+    assert_eq!(Backend.set_page_directory(alias_token), Ok(status::OK));
+    assert_eq!(Backend.destroy_gpu_va_space(alias_token), Ok(()));
+    for gpu in [1, 2] {
+        assert_eq!(
+            unsafe { nv_rs_uvm_retire_gpu_locked(gpu, u64::from(gpu) + 10, true) },
+            0
+        );
+    }
+    unsafe {
+        (&mut *ptr::addr_of_mut!(PAGE_TREES)).clear_and_free();
+        (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).clear_and_free();
+        RMAPI_NODE_PTR = ptr::null_mut();
+        CURRENT_UVM_FILE = 7;
+    }
+    assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
+}
+
+fn check_mapping_eligibility() {
+    for video in [false, true] {
+        with_tree(video, |tree, node| {
+            let map =
+                |mask| Backend.map_external(1, &request(), PAGE_2M, PAGE_4K, 0, &attrs(), mask);
+            assert_eq!(
+                map(0),
+                Ok(if video {
+                    status::INVALID_DEVICE
+                } else {
+                    status::OK
+                })
+            );
+            assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_4K), Ok(status::OK));
+            if video {
+                assert_eq!(map(1 << 2), Ok(status::INVALID_DEVICE));
+            }
+            assert_eq!(map(1 << 1), Ok(status::OK));
+            assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_4K), Ok(status::OK));
+            // Even system memory needs its actual owning GPU registered here.
+            unsafe {
+                for r in (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).iter_mut() {
+                    if r.is_some_and(|r| r.gpu_id == 2) {
+                        *r = None;
+                    }
+                }
+            }
+            assert_eq!(map(u32::MAX), Ok(status::INVALID_DEVICE));
+            unsafe {
+                CURRENT_UVM_FILE = 8;
+            }
+            assert_eq!(retain_gpu_registration(1, 2, 12), status::OK);
+            unsafe {
+                CURRENT_UVM_FILE = 7;
+            }
+            assert_eq!(map(u32::MAX), Ok(status::INVALID_DEVICE));
+            assert!(tree.external.iter().flatten().next().is_none());
+            let mut obj = node.classes.memory.remove(1, 2).unwrap();
+            assert!(!node.classes.memory.has_backing_ref(obj.gpu, obj.backing));
+            obj.gpu = 1;
+            node.classes.memory.insert(obj).unwrap();
+            assert_eq!(map(0), Ok(status::OK)); // local allocation requires no peer bit
+            assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_4K), Ok(status::OK));
+            finish_file_gpu_registrations(7, false);
+            assert_eq!(map(u32::MAX), Ok(status::INVALID_DEVICE));
+        });
+    }
+}
+
+fn check_peer_disable() {
+    WORLD.with(|w| *w.borrow_mut() = World::default());
+    let mut node = Node {
+        gpus: MockGpus,
+        classes: Classes {
+            memory: memory::Table::new(),
+        },
+    };
+    node.classes.memory.insert(object(true)).unwrap();
+    let mut local = object(true);
+    local.gpu = 1;
+    local.handle = 3;
+    node.classes.memory.insert(local).unwrap();
+    let mut sys = object(false);
+    sys.handle = 4;
+    node.classes.memory.insert(sys).unwrap();
+    unsafe {
+        RMAPI_NODE_PTR = &mut node;
+    }
+    for owner in [7, 8] {
+        unsafe {
+            CURRENT_UVM_FILE = owner;
+        }
+        for gpu in [1, 2] {
+            assert_eq!(
+                retain_gpu_registration((gpu - 1) as u8, gpu, u64::from(gpu) + 10),
+                status::OK
+            );
+        }
+    }
+    for (owner, source) in [(7, 1), (7, 2), (8, 1)] {
+        unsafe {
+            CURRENT_UVM_FILE = owner;
+        }
+        let mut tree = SysmemPageTree::new();
+        assert!(tree.init(source, source as u32));
+        unsafe {
+            CURRENT_TREE = &mut tree;
+        }
+        let mut rm = request();
+        if source == 2 {
+            rm.object = 3;
+        }
+        assert_eq!(
+            Backend.map_external(source, &rm, PAGE_2M, PAGE_2M, 0, &attrs(), u32::MAX),
+            Ok(status::OK)
+        );
+        if owner == 7 && source == 1 {
+            rm.object = 3;
+            assert_eq!(
+                Backend.map_external(source, &rm, 2 * PAGE_2M, PAGE_2M, 0, &attrs(), 0),
+                Ok(status::OK)
+            );
+            rm.object = 4;
+            assert_eq!(
+                Backend.map_external(source, &rm, 3 * PAGE_2M, PAGE_4K, 0, &attrs(), 0),
+                Ok(status::OK)
+            );
+        }
+        unsafe {
+            (&mut *ptr::addr_of_mut!(PAGE_TREES)).push(tree).unwrap();
+        }
+    }
+    unsafe {
+        CURRENT_UVM_FILE = 7;
+        CURRENT_TREE = ptr::null_mut();
+    }
+    let maps = || unsafe {
+        (&*ptr::addr_of!(PAGE_TREES))
+            .iter()
+            .map(|t| t.external.iter().flatten().count())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(maps(), [3, 1, 1]);
+    WORLD.with(|w| w.borrow_mut().flush_fail = true);
+    assert!(Backend.disable_peer_access(0, 1).is_err());
+    assert_eq!(maps(), [3, 1, 1]);
+    WORLD.with(|w| w.borrow_mut().flush_fail = false);
+    assert_eq!(Backend.disable_peer_access(0, 1), Ok(()));
+    assert_eq!(maps(), [2, 0, 1]); // local, sysmem and another file's peer survive
+    assert_eq!(Backend.disable_peer_access(0, 1), Ok(()));
+    for gpu in [2, 1] {
+        assert_eq!(
+            unsafe { nv_rs_uvm_retire_gpu_locked(gpu, u64::from(gpu) + 10, true) },
+            0
+        );
+    }
+    unsafe {
+        (&mut *ptr::addr_of_mut!(PAGE_TREES)).clear_and_free();
+        (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).clear_and_free();
+        RMAPI_NODE_PTR = ptr::null_mut();
+    }
+    assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
+}
+
+fn check_vendor_location_policy() {
+    for [registered, video, local, peer, expected] in VENDOR_LOCATION_CASES {
+        with_tree(video != 0, |tree, node| {
+            let owner = if local != 0 { 1 } else { 2 };
+            if local != 0 {
+                let mut obj = node.classes.memory.remove(1, 2).unwrap();
+                obj.gpu = owner;
+                node.classes.memory.insert(obj).unwrap();
+            }
+            if registered == 0 {
+                unsafe {
+                    for slot in (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).iter_mut() {
+                        if slot.is_some_and(|r| r.gpu_id == owner) {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+            let result = Backend.map_external(
+                1,
+                &request(),
+                PAGE_2M,
+                PAGE_4K,
+                0,
+                &attrs(),
+                if peer != 0 { 1 << 1 } else { 0 },
+            );
+            assert_eq!(
+                result,
+                Ok(NvStatus(expected)),
+                "vendor policy: registered={registered}, video={video}, local={local}, peer={peer}"
+            );
+            if expected == 0 {
+                assert_eq!(
+                    tree.external.iter().flatten().next().unwrap().memory.gpu,
+                    owner
+                );
+            } else {
+                assert!(tree.external.iter().flatten().next().is_none());
+            }
+        });
+    }
+}
+
 fn main() {
+    check_vendor_location_policy();
+    check_address_space_identity();
+    check_mapping_eligibility();
+    check_peer_disable();
     check_peer_graph_retirement();
     check_file_owner_lookup();
     check_file_gpu_registrations();
@@ -592,7 +987,7 @@ fn main() {
     // middle split retains two pins after the user's original handle closes.
     with_tree(true, |tree, node| {
         assert_eq!(
-            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_2M, 0, &attrs()),
+            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_2M, 0, &attrs(), u32::MAX),
             Ok(status::OK)
         );
         assert_eq!(
@@ -628,7 +1023,7 @@ fn main() {
     // system pages once, after the flush, even without a live user handle.
     with_tree(false, |tree, node| {
         assert_eq!(
-            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_4K, 0, &attrs()),
+            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_4K, 0, &attrs(), u32::MAX),
             Ok(status::OK)
         );
         let obj = node.classes.memory.remove(1, 2).unwrap();
@@ -664,7 +1059,7 @@ fn main() {
             w.flush_fail = true;
         });
         assert!(Backend
-            .map_external(1, &request(), PAGE_2M, 3 * PAGE_4K, 0, &attrs())
+            .map_external(1, &request(), PAGE_2M, 3 * PAGE_4K, 0, &attrs(), u32::MAX)
             .is_err());
         assert_eq!(tree.external.iter().flatten().count(), 1);
         assert!(node
@@ -677,7 +1072,7 @@ fn main() {
             w.flush_fail = false;
         });
         assert_eq!(
-            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_4K, 0, &attrs()),
+            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_4K, 0, &attrs(), u32::MAX),
             Ok(status::OK)
         );
         assert_eq!(tree.external.iter().flatten().count(), 1);
@@ -688,7 +1083,7 @@ fn main() {
         assert!(tree.map_page_4k(PAGE_2M, 0x1000, true, Protection::ReadWrite, false));
         tree.unmap_range(PAGE_2M, PAGE_2M);
         assert_eq!(
-            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_2M, 0, &attrs()),
+            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_2M, 0, &attrs(), u32::MAX),
             Ok(status::OK)
         );
         assert_eq!(
@@ -709,7 +1104,7 @@ fn main() {
         WORLD.with(|w| w.borrow_mut().vector_fail = true);
         let before = events().len();
         assert_eq!(
-            Backend.map_external(1, &request(), PAGE_2M, PAGE_2M, 0, &attrs()),
+            Backend.map_external(1, &request(), PAGE_2M, PAGE_2M, 0, &attrs(), u32::MAX),
             Ok(status::NO_MEMORY)
         );
         assert_eq!(events().len(), before);
@@ -718,7 +1113,7 @@ fn main() {
     with_tree(true, |tree, _| {
         WORLD.with(|w| w.borrow_mut().pin_fail = true);
         assert_eq!(
-            Backend.map_external(1, &request(), PAGE_2M, PAGE_2M, 0, &attrs()),
+            Backend.map_external(1, &request(), PAGE_2M, PAGE_2M, 0, &attrs(), u32::MAX),
             Ok(status::NO_MEMORY)
         );
         assert_eq!(tree.external.iter().flatten().count(), 0);
@@ -726,7 +1121,15 @@ fn main() {
     with_tree(false, |tree, node| {
         WORLD.with(|w| w.borrow_mut().pt_fail_after = Some(5));
         assert_eq!(
-            Backend.map_external(1, &request(), PAGE_2M - PAGE_4K, 3 * PAGE_4K, 0, &attrs()),
+            Backend.map_external(
+                1,
+                &request(),
+                PAGE_2M - PAGE_4K,
+                3 * PAGE_4K,
+                0,
+                &attrs(),
+                u32::MAX
+            ),
             Ok(status::NO_MEMORY)
         );
         assert_eq!(tree.external.iter().flatten().count(), 0);
@@ -735,7 +1138,7 @@ fn main() {
     });
     with_tree(true, |tree, _| {
         assert_eq!(
-            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_2M, 0, &attrs()),
+            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_2M, 0, &attrs(), u32::MAX),
             Ok(status::OK)
         );
         WORLD.with(|w| w.borrow_mut().pin_fail = true);
@@ -751,13 +1154,13 @@ fn main() {
     // Old runtime identities and retirement admission cannot modify PTEs.
     with_tree(true, |tree, _| {
         assert_eq!(
-            Backend.map_external(1, &request(), PAGE_2M, PAGE_2M, 0, &attrs()),
+            Backend.map_external(1, &request(), PAGE_2M, PAGE_2M, 0, &attrs(), u32::MAX),
             Ok(status::OK)
         );
         let before = events().len();
         WORLD.with(|w| w.borrow_mut().epoch_delta = 100);
         assert_eq!(
-            Backend.map_external(1, &request(), 2 * PAGE_2M, PAGE_2M, 0, &attrs()),
+            Backend.map_external(1, &request(), 2 * PAGE_2M, PAGE_2M, 0, &attrs(), u32::MAX),
             Ok(status::INVALID_STATE)
         );
         assert!(tree.unmap_external_range(PAGE_2M, PAGE_2M).is_err());
@@ -769,16 +1172,16 @@ fn main() {
             w.retiring = Some(2);
         });
         assert_eq!(
-            Backend.map_external(1, &request(), 2 * PAGE_2M, PAGE_2M, 0, &attrs()),
+            Backend.map_external(1, &request(), 2 * PAGE_2M, PAGE_2M, 0, &attrs(), u32::MAX),
             Ok(status::INVALID_STATE)
         );
         WORLD.with(|w| w.borrow_mut().retiring = Some(1));
         assert_eq!(
-            Backend.map_external(1, &request(), 2 * PAGE_2M, PAGE_2M, 0, &attrs()),
+            Backend.map_external(1, &request(), 2 * PAGE_2M, PAGE_2M, 0, &attrs(), u32::MAX),
             Ok(status::INVALID_STATE)
         );
         assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_2M), Ok(status::OK));
         WORLD.with(|w| w.borrow_mut().retiring = None);
     });
-    println!("external mapping production fixtures passed: pins, close-before-unmap, real 2M/4K walker, split, invalidate failure/retry, partial DMA/PT failure, allocation OOM, overlapping replacement, incoming graph/kept-tree retirement, runtime identity, file ownership and registration retain/release/abandonment");
+    println!("external mapping production fixtures passed: pins, close-before-unmap, real 2M/4K walker, split, invalidate failure/retry, partial DMA/PT failure, allocation OOM, overlapping replacement, incoming graph/kept-tree retirement, runtime identity, registration retain/release/abandonment, RM VA-space aliases, peer disable and 16 actual NVIDIA location-policy cases");
 }

@@ -49,6 +49,7 @@ struct Mock {
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
     trees: Vec<MockTree>,
+    mapping_peers: Vec<(u64, u32)>,
 }
 
 struct MockTree {
@@ -105,6 +106,14 @@ impl Backend for Mock {
         self.log.push(format!("release_gpu {gpu}"));
         if self.unavailable == Some("release_gpu") {
             return Err(Unavailable("scripted GPU release failure"));
+        }
+        Ok(())
+    }
+    fn disable_peer_access(&mut self, gpu_a: u8, gpu_b: u8) -> Result<(), Unavailable> {
+        self.log
+            .push(format!("disable_peer_access {gpu_a} {gpu_b}"));
+        if self.unavailable == Some("disable_peer_access") {
+            return Err(Unavailable("scripted peer retirement failure"));
         }
         Ok(())
     }
@@ -171,7 +180,9 @@ impl Backend for Mock {
         length: u64,
         offset: u64,
         attributes: &MappingAttributes,
+        enabled_peers: u32,
     ) -> Result<NvStatus, Unavailable> {
+        self.mapping_peers.push((token, enabled_peers));
         let result = self.step(
             "map_external",
             format!(
@@ -583,6 +594,52 @@ const ADDRESS: u32 = status::INVALID_ADDRESS.0;
 const ARGUMENT: u32 = status::INVALID_ARGUMENT.0;
 const DEVICE: u32 = status::INVALID_DEVICE.0;
 const IN_USE: u32 = status::UVM_ADDRESS_IN_USE.0;
+
+#[test]
+fn peer_disable_failure_preserves_mapping_admission_until_cleanup_succeeds() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    let base = 0x2_0000_0000;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x1000
+        ),
+        0
+    );
+    let peers = [(0, &UUID_A[..]), (16, &UUID_B[..])];
+    assert_eq!(
+        call(&mut file, &mut mock, ioctl::UVM_ENABLE_PEER_ACCESS, &peers).0,
+        0
+    );
+    let attr = attributes(&UUID_A, [0; 5]);
+    assert_eq!(
+        map(&mut file, &mut mock, base, 0x1000, &[attr.clone()], 1),
+        0
+    );
+    assert_eq!(mock.mapping_peers.last().unwrap().1, 1 << 1);
+    mock.unavailable = Some("disable_peer_access");
+    let route = ioctl::route_of(ioctl::UVM_DISABLE_PEER_ACCESS).unwrap();
+    let mut block = vec![0; route.size];
+    block[..16].copy_from_slice(&UUID_A);
+    block[16..32].copy_from_slice(&UUID_B);
+    assert!(file
+        .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+        .is_err());
+    assert_eq!(
+        map(&mut file, &mut mock, base, 0x1000, &[attr.clone()], 1),
+        0
+    );
+    assert_eq!(mock.mapping_peers.last().unwrap().1, 1 << 1);
+    mock.unavailable = None;
+    assert_eq!(call(&mut file, &mut mock, route.command, &peers).0, 0);
+    assert_eq!(map(&mut file, &mut mock, base, 0x1000, &[attr], 1), 0);
+    assert_eq!(mock.mapping_peers.last().unwrap().1, 0);
+    file.release(&mut mock).unwrap();
+}
 
 #[test]
 fn failed_external_map_rollback_stays_visible_to_free() {

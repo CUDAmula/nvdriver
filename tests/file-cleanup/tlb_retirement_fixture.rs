@@ -199,6 +199,9 @@ mod rmapi_node {
         event("unset");
         WORLD.with(|w| w.borrow().unset)
     }
+    pub unsafe fn uvm_external_space(_: u32, _: u32, _: u32) -> Result<(u64, bool), u32> {
+        Ok((1, true))
+    }
     include!("rmapi_node_production.inc");
 }
 fn native(id: u32, ok: bool) {
@@ -292,6 +295,7 @@ mod uvm {
         active: bool,
         owner: usize,
         token: u64,
+        rm_space_id: u64,
         hold: TreeHold,
         gpu_id: u32,
         root_phys: u64,
@@ -368,6 +372,7 @@ mod uvm {
             active: true,
             owner,
             token: gpu as u64,
+            rm_space_id: 1,
             hold: TreeHold::Normal,
             gpu_id: gpu,
             root_phys: 0x1000,

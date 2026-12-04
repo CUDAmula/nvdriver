@@ -3971,6 +3971,8 @@ struct P2pLinkEntry {
 struct SpaceEntry {
     client: u32,
     handle: u32,
+    /// Original GPU, preserved across handle duplication.
+    gpu_id: u32,
     /// Shared identity across original and `NV_ESC_RM_DUP_OBJECT` handles to the same VA space.
     space_id: u64,
     space: Constructed,
@@ -4108,6 +4110,44 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 Constructed::New(space) => space,
                 Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
             })
+    }
+    /// UVM DupAddressSpace identity checks from R620 nvGpuOpsDupAddressSpace.
+    /// The identity is shared by aliases and never reused by this node.
+    pub fn external_space_identity(
+        &self,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+    ) -> Result<u64, NvStatus> {
+        let entry = self
+            .find(client, handle)
+            .ok_or(status::INVALID_OBJECT_HANDLE)?;
+        if entry.kind != Kind::VaSpace {
+            return Err(status::INVALID_OBJECT);
+        }
+        let parent = self
+            .find(client, entry.parent)
+            .ok_or(status::INVALID_OBJECT)?;
+        if parent.kind != Kind::Device {
+            return Err(status::INVALID_OBJECT);
+        }
+        let space = self
+            .spaces
+            .iter()
+            .flatten()
+            .find(|space| space.client == client && space.handle == handle)
+            .ok_or(status::INVALID_OBJECT)?;
+        if gpu_id == 0
+            || parent.gpu_id != gpu_id
+            || entry.gpu_id != gpu_id
+            || space.gpu_id != gpu_id
+        {
+            return Err(status::OTHER_DEVICE_FOUND);
+        }
+        if !matches!(space.space, Constructed::New(vas) if vas.externally_owned) {
+            return Err(status::INVALID_FLAGS);
+        }
+        Ok(space.space_id)
     }
     /// Whether the entries slab can accept another object entry.
     pub fn has_entry_room(&self) -> bool {
@@ -4504,7 +4544,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Err(status) => return status,
         };
         let space_id = self.classes.next_space_id;
-        self.classes.next_space_id = space_id.wrapping_add(1).max(1);
+        let Some(next_space_id) = space_id.checked_add(1) else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        self.classes.next_space_id = next_space_id;
         let Some(slot) = self.classes.spaces.ensure_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
@@ -4512,6 +4555,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             client: object.client,
             handle: object.handle,
             space_id,
+            gpu_id: device.gpu_id,
             space,
             directory: None,
         });

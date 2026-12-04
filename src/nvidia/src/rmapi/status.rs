@@ -38,6 +38,7 @@ pub const INVALID_BASE: NvStatus = NvStatus(0x20);
 pub const INVALID_FLAGS: NvStatus = NvStatus(0x29);
 pub const INVALID_LIMIT: NvStatus = NvStatus(0x2e);
 pub const INVALID_OBJECT: NvStatus = NvStatus(0x31);
+pub const OTHER_DEVICE_FOUND: NvStatus = NvStatus(0x5a);
 pub const INVALID_OWNER: NvStatus = NvStatus(0x39);
 /// `NV_ESC_FREE_OS_EVENT` for a (client, descriptor) pair without a record.
 pub const INVALID_EVENT: NvStatus = NvStatus(0x28);

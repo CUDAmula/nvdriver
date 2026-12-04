@@ -3843,6 +3843,30 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     let (rc, top) = escape_call(&mut node, &dup_call, &dup_req, &mut Vec::new());
     assert_eq!((rc, word(&top, 24)), (0, status::OK.0));
     assert_eq!(node.classes.page_directory(cl, ext_va_b), Some(pd));
+    let gpu_id = node.classes.find(cl, dev).unwrap().gpu_id;
+    let identity = node
+        .classes
+        .external_space_identity(cl, ext_va_a, gpu_id)
+        .unwrap();
+    assert_ne!(identity, 0);
+    assert_eq!(
+        node.classes.external_space_identity(cl, ext_va_b, gpu_id),
+        Ok(identity)
+    );
+    assert_eq!(
+        node.classes
+            .external_space_identity(cl, ext_va_a, gpu_id + 1),
+        Err(status::OTHER_DEVICE_FOUND)
+    );
+    assert_eq!(
+        node.classes.external_space_identity(cl, dev, gpu_id),
+        Err(status::INVALID_OBJECT)
+    );
+    assert_eq!(
+        node.classes
+            .external_space_identity(cl, 0xdead_beef, gpu_id),
+        Err(status::INVALID_OBJECT_HANDLE)
+    );
     assert_eq!(
         node.classes.set_page_directory(cl, ext_va_a, None),
         status::OK

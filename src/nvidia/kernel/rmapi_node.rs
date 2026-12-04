@@ -686,6 +686,25 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
     }
 }
 
+/// Validate a UVM address space against its actual RM GPU and shared identity.
+/// Returns (identity, already has a page directory). Caller holds the RM lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_external_space(
+    gpu_id: u32,
+    client: u32,
+    handle: u32,
+) -> Result<(u64, bool), nv_rs_abi::NvStatus> {
+    let node =
+        unsafe { RMAPI_NODE_PTR.as_ref() }.ok_or(nv_rs_core::rmapi::status::INVALID_STATE)?;
+    let identity = node
+        .classes
+        .external_space_identity(client, handle, gpu_id)?;
+    Ok((
+        identity,
+        node.classes.page_directory(client, handle).is_some(),
+    ))
+}
+
 /// Cross-node lookup of a `0x3e` sysmem or `0x40` video memory object for `/dev/nvidia-rs-uvm`.
 /// Returns `(is_video, mem_gpu_id, token_or_vram_offset, size, pte_kind)`.
 #[cfg(not(nv_rs_edu_guest))]

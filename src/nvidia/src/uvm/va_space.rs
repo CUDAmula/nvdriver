@@ -178,6 +178,8 @@ pub trait Backend {
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable>;
     /// `uvm_gpu_release`.
     fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable>;
+    /// Retire peer VRAM mappings in both directions before disabling access.
+    fn disable_peer_access(&mut self, gpu_a: u8, gpu_b: u8) -> Result<(), Unavailable>;
     /// `create_gpu_va_space`: `DupAddressSpace`, the checks of the returned information
     /// and the page tree with its directory. Returns a name for the GPU VA space.
     fn create_gpu_va_space(
@@ -204,6 +206,8 @@ pub trait Backend {
     /// `uvm_map_external_allocation_on_gpu` after its two address checks and the removal
     /// of overlapping mappings: `DupMemory`, placement and size checks,
     /// `GetExternalAllocPtes`, page-table writes and the TLB invalidate.
+    /// `enabled_peers` comes from core registration state, never user attributes.
+    #[allow(clippy::too_many_arguments)]
     fn map_external(
         &mut self,
         gpu_va_space: u64,
@@ -212,6 +216,7 @@ pub trait Backend {
         length: u64,
         offset: u64,
         attributes: &MappingAttributes,
+        enabled_peers: u32,
     ) -> Result<NvStatus, Unavailable>;
     /// `uvm_ext_gpu_map_destroy` and the deferred `FreeDupedHandle`.
     fn unmap_external(
@@ -825,30 +830,48 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_api_enable_peer_access` / `uvm_api_disable_peer_access` (`uvm_va_space.c:2037`).
-    fn set_peer_access(&mut self, block: &[u8], enable: bool) -> NvStatus {
+    fn set_peer_access(
+        &mut self,
+        backend: &mut impl Backend,
+        block: &[u8],
+        enable: bool,
+    ) -> Result<NvStatus, Unavailable> {
         let Some(gpu_a) = self.gpu_by_uuid(&uuid(block, 0)) else {
-            return status::INVALID_DEVICE;
+            return Ok(status::INVALID_DEVICE);
         };
         let Some(gpu_b) = self.gpu_by_uuid(&uuid(block, 16)) else {
-            return status::INVALID_DEVICE;
+            return Ok(status::INVALID_DEVICE);
         };
         let Some((word, mask)) = Self::peer_pair_bit(gpu_a.properties.id, gpu_b.properties.id)
         else {
-            return status::INVALID_DEVICE;
+            return Ok(status::INVALID_DEVICE);
         };
         let already = (self.enabled_peers[word] & mask) != 0;
         if enable {
             if already {
-                return status::INVALID_DEVICE;
+                return Ok(status::INVALID_DEVICE);
             }
             self.enabled_peers[word] |= mask;
         } else {
             if !already {
-                return status::INVALID_DEVICE;
+                return Ok(status::INVALID_DEVICE);
             }
+            backend.disable_peer_access(gpu_a.properties.id, gpu_b.properties.id)?;
             self.enabled_peers[word] &= !mask;
         }
-        status::OK
+        Ok(status::OK)
+    }
+
+    fn enabled_peer_mask(&self, gpu: u8) -> u32 {
+        self.gpus.iter().flatten().fold(0, |mask, other| {
+            if Self::peer_pair_bit(gpu, other.properties.id)
+                .is_some_and(|(word, bit)| self.enabled_peers[word] & bit != 0)
+            {
+                mask | (1u32 << other.properties.id)
+            } else {
+                mask
+            }
+        })
     }
 
     /// `uvm_api_register_gpu` -> `uvm_va_space_register_gpu`.
@@ -1230,7 +1253,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 start: base,
                 end,
             });
-            result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
+            result = backend.map_external(
+                token,
+                &memory,
+                base,
+                length,
+                offset,
+                &attributes,
+                self.enabled_peer_mask(gpu.id),
+            )?;
             if result != status::OK {
                 self.maps[slot] = None;
                 break;
@@ -2911,8 +2942,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_ALLOW_MIGRATION_RANGE_GROUPS => {
                 self.set_range_groups_migration_policy(block, true)
             }
-            ioctl::UVM_ENABLE_PEER_ACCESS => self.set_peer_access(block, true),
-            ioctl::UVM_DISABLE_PEER_ACCESS => self.set_peer_access(block, false),
+            ioctl::UVM_ENABLE_PEER_ACCESS => self.set_peer_access(backend, block, true)?,
+            ioctl::UVM_DISABLE_PEER_ACCESS => self.set_peer_access(backend, block, false)?,
             // uvm_policy.c:66..961: uvm_api_range_type_check precedes processor lookup.
             ioctl::UVM_ENABLE_READ_DUPLICATION => self.set_read_duplication(block, true),
             ioctl::UVM_DISABLE_READ_DUPLICATION => self.set_read_duplication(block, false),
