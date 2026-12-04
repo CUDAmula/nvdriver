@@ -1048,15 +1048,34 @@ pub struct Queues {
     pub cmdq: u64,
     pub msgq: u64,
     pub queue_bytes: u64,
-    /// Elements (pages) per queue after the header page.
+    /// Command elements (pages) after the header page; legacy queues are symmetric.
     pub count: u32,
+    pub status_bytes: u64,
+    pub status_count: u32,
 }
 
 pub const MSGQ_TX_HEADER_BYTES: u64 = 0x20;
+// gpuGetGspMsgQueueRegisters_TU102, RM queue index 0 (also GA104).
+pub const MSGQ_V2_CMD_HEAD: u32 = 0x110c00;
+pub const MSGQ_V2_CMD_TAIL: u32 = 0x110c04;
+pub const MSGQ_V2_STATUS_HEAD: u32 = 0x110c80;
+pub const MSGQ_V2_STATUS_TAIL: u32 = 0x110c84;
 
 impl Queues {
     pub fn new(queue_bytes: u64) -> Self {
-        let pages = 2 * queue_bytes / GSP_PAGE;
+        Self::with_status_size(queue_bytes, queue_bytes)
+    }
+
+    /// Exact 620.85.02 defaults in message_queue_cpu.c. R580 keeps its proven layout.
+    pub fn for_abi(abi: GspAbiVersion) -> Self {
+        match abi {
+            GspAbiVersion::R580 => Self::new(0x40000),
+            GspAbiVersion::R620 => Self::with_status_size(0x40000, 0x80000),
+        }
+    }
+
+    fn with_status_size(queue_bytes: u64, status_bytes: u64) -> Self {
+        let pages = (queue_bytes + status_bytes) / GSP_PAGE;
         let ptes = pages + (pages * 8).div_ceil(GSP_PAGE);
         let ptes_bytes = align_up(ptes * 8, GSP_PAGE);
         Self {
@@ -1066,11 +1085,13 @@ impl Queues {
             msgq: ptes_bytes + queue_bytes,
             queue_bytes,
             count: ((queue_bytes - GSP_PAGE) / GSP_PAGE) as u32,
+            status_bytes,
+            status_count: ((status_bytes - GSP_PAGE) / GSP_PAGE) as u32,
         }
     }
 
     pub const fn total_bytes(&self) -> u64 {
-        self.ptes_bytes + 2 * self.queue_bytes
+        self.ptes_bytes + self.queue_bytes + self.status_bytes
     }
 
     /// The command queue's write pointer (ours).
@@ -1117,6 +1138,31 @@ impl Queues {
         wr32(shm, tx + 28, GSP_PAGE as u32) // entryOff
     }
 
+    /// MSGQ v2 has no shared-memory head/tail or opposite-direction RX header.
+    /// The firmware consumes this 32-byte descriptor and monotonic MMIO counters.
+    pub fn write_headers_620(&self, shm: &mut [u8], dma: u64) -> Result<()> {
+        for i in 0..self.ptes {
+            wr64(shm, (i * 8) as usize, dma + i * GSP_PAGE)?;
+        }
+        let tx = self.cmdq as usize;
+        zero(span_mut(shm, tx, MSGQ_TX_HEADER_BYTES as usize)?);
+        wr16(shm, tx, 2)?;
+        wr32(shm, tx + 4, self.queue_bytes as u32)?;
+        wr32(shm, tx + 8, GSP_PAGE as u32)?;
+        wr32(shm, tx + 12, self.count)?;
+        wr32(shm, tx + 16, GSP_PAGE as u32)
+    }
+
+    /// Validate firmware's descriptor before reading any status entries.
+    /// Minor revisions are compatible; this runtime requires its requested page alignment.
+    pub fn status_header_620_ready(&self, header: &[u8]) -> Result<bool> {
+        Ok(rd16(header, 0)? == 2
+            && rd32(header, 4)? == self.status_bytes as u32
+            && rd32(header, 8)? == GSP_PAGE as u32
+            && rd32(header, 12)? == self.status_count
+            && rd32(header, 16)? == GSP_PAGE as u32)
+    }
+
     /// `GSP_ARGUMENTS_CACHED` (RMARGS): the queues' shared memory, `bDmemStack`.
     pub fn write_rm_args(&self, page: &mut [u8], dma: u64) -> Result<()> {
         wr64(page, 0, dma)?;
@@ -1155,6 +1201,35 @@ impl Queues {
         wr32(page, 0x64, gpu_instance)?;
         wr64(page, 0x98, bindata_radix3)?;
         wr64(page, 0xa0, bindata_bytes)
+    }
+}
+
+/// NVIDIA MSGQ v2 monotonic-counter reconciliation. Cached counters accommodate
+/// transient reset-to-zero reads on Turing, exactly as msgq.c does. Arithmetic
+/// wraps at u32, while slot indexing uses modulo capacity separately.
+pub fn msgq_v2_read_counter(observed: u32, write: u32, cached: u32, count: u32) -> Result<u32> {
+    if count == 0 || write.wrapping_sub(cached) > count {
+        return Err(Error::BadLayout);
+    }
+    if write.wrapping_sub(observed) <= count {
+        Ok(observed)
+    } else if observed == 0 && write.wrapping_sub(cached) == count {
+        Ok(write)
+    } else {
+        Ok(cached)
+    }
+}
+
+pub fn msgq_v2_write_counter(observed: u32, read: u32, cached: u32, count: u32) -> Result<u32> {
+    if count == 0 || cached.wrapping_sub(read) > count {
+        return Err(Error::BadLayout);
+    }
+    if observed.wrapping_sub(read) <= count {
+        Ok(observed)
+    } else if observed == 0 && cached.wrapping_sub(read) == count {
+        Ok(read)
+    } else {
+        Ok(cached)
     }
 }
 
@@ -2125,6 +2200,64 @@ mod tests {
         assert_eq!(rd64(&shm, 8 * 128).unwrap(), 0x1000_0000 + 128 * 0x1000);
         assert_eq!(rd32(&shm, 0x1000 + 12).unwrap(), 63);
         assert_eq!(rd32(&shm, 0x1000 + 24).unwrap(), 0x20);
+    }
+
+    #[test]
+    fn r620_queues_use_v2_descriptor_and_asymmetric_extents() {
+        let q = Queues::for_abi(GspAbiVersion::R620);
+        assert_eq!(
+            (q.ptes, q.total_bytes(), q.count, q.status_count),
+            (193, 0xc1000, 63, 127)
+        );
+        let mut memory = vec![0xa5; (q.cmdq + GSP_PAGE) as usize];
+        q.write_headers_620(&mut memory, 0x1000_0000).unwrap();
+        // The descriptor bytes are independently checked against NVIDIA msgqTxCreate.
+        assert_eq!(rd16(&memory, q.cmdq as usize).unwrap(), 2);
+        assert_eq!(rd32(&memory, q.cmdq as usize + 16).unwrap(), 4096);
+        assert_eq!(
+            &memory[q.cmdq as usize + 20..q.cmdq as usize + 32],
+            &[0; 12]
+        );
+        assert_eq!(rd64(&memory, 8 * 192).unwrap(), 0x100c_0000);
+        assert_eq!(q.msgq_entry(126) + GSP_PAGE, q.total_bytes());
+        let mut args = [0u8; 200];
+        q.write_rm_args_620(&mut args, 0x1000_0000, 0x2000, 4096, 0)
+            .unwrap();
+        assert_eq!(rd32(&args, 0x44).unwrap(), 193);
+        assert_eq!(rd64(&args, 0x20).unwrap(), q.cmdq);
+        assert_eq!(rd64(&args, 0x28).unwrap(), q.msgq);
+        let mut header = [0u8; 32];
+        assert!(!q.status_header_620_ready(&header).unwrap());
+        wr16(&mut header, 0, 2).unwrap();
+        wr32(&mut header, 4, 0x80000).unwrap();
+        wr32(&mut header, 8, 4096).unwrap();
+        wr32(&mut header, 12, 127).unwrap();
+        wr32(&mut header, 16, 4096).unwrap();
+        assert!(q.status_header_620_ready(&header).unwrap());
+        for (offset, value) in [(0, 0), (4, 0x40000), (8, 8192), (12, 63), (16, 32)] {
+            let mut bad = header;
+            wr32(&mut bad, offset, value).unwrap();
+            assert!(!q.status_header_620_ready(&bad).unwrap());
+        }
+        assert!(q.status_header_620_ready(&header[..16]).is_err());
+        assert_eq!(Queues::for_abi(GspAbiVersion::R580), Queues::new(0x40000));
+    }
+
+    #[test]
+    fn msgq_v2_wrap_and_reset_counter_edges() {
+        // Differential oracle also compares thousands of valid states to vendor msgq.c.
+        assert_eq!(
+            msgq_v2_read_counter(u32::MAX, 1, u32::MAX - 1, 63),
+            Ok(u32::MAX)
+        );
+        assert_eq!(msgq_v2_write_counter(1, u32::MAX, 0, 127), Ok(1));
+        assert_eq!(msgq_v2_read_counter(0, 1000, 937, 63), Ok(1000));
+        assert_eq!(msgq_v2_write_counter(0, 1000, 1127, 127), Ok(1000));
+        assert_eq!(msgq_v2_read_counter(2000, 1000, 999, 63), Ok(999));
+        assert_eq!(msgq_v2_write_counter(2000, 1000, 1001, 127), Ok(1001));
+        assert!(msgq_v2_read_counter(0, 64, 0, 63).is_err());
+        assert!(msgq_v2_write_counter(0, 0, 128, 127).is_err());
+        assert!(msgq_v2_read_counter(0, 0, 0, 0).is_err());
     }
 
     #[test]

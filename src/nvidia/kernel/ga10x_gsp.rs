@@ -122,7 +122,6 @@ const GSP: u32 = 0x11_0000;
 const SEC2: u32 = 0x84_0000;
 /// falcon2 / RISC-V registers: falcon base + 0x1000.
 const RV: u32 = 0x1000;
-const QUEUE_BYTES: u64 = 0x4_0000;
 const IMAGE_RUN: u64 = 0x20_0000;
 const MAX_IMAGE_RUNS: usize = 48;
 const VBIOS_BYTES: usize = 0x10_0000;
@@ -468,6 +467,12 @@ pub(crate) struct Ga10xGsp {
     /// One element's worth of scratch, for building and for receiving.
     elem: *mut u8,
     cmdq_seq: u32,
+    /// MSGQ v2 counters are monotonic u32 values, not ring indices. Peer values
+    /// are cached for the vendor's Turing reset-to-zero reconciliation.
+    cmdq_write_v2: u32,
+    cmdq_read_v2: u32,
+    msgq_read_v2: u32,
+    msgq_write_v2: u32,
     rpc_seq: u32,
     seq_save: [u32; 8],
     /// (function, sequence) of requests whose replies were not waited for or timed out: dropped when they come.
@@ -1408,7 +1413,7 @@ impl Ga10xGsp {
             fw::write_log_ptes(ptes, log_dma, fw::LIBOS_LOG_BYTES).map_err(fw_errno)?;
             self.logs[i].write(&mut self.dma, 0, ptes)?;
         }
-        self.queues = fw::Queues::new(QUEUE_BYTES);
+        self.queues = fw::Queues::for_abi(self.release.abi());
         self.shm
             .alloc_into(&mut self.dma, self.queues.total_bytes())?;
         self.rmargs.alloc_into(&mut self.dma, GSP_PAGE)?;
@@ -1426,8 +1431,19 @@ impl Ga10xGsp {
         let head = &mut elem[..(q.cmdq + GSP_PAGE) as usize];
         fw::zero(head);
         let shm_dma = self.shm.addr();
-        q.write_headers(head, shm_dma).map_err(fw_errno)?;
+        if self.release.abi() == GspAbiVersion::R620 {
+            q.write_headers_620(head, shm_dma).map_err(fw_errno)?;
+        } else {
+            q.write_headers(head, shm_dma).map_err(fw_errno)?;
+        }
         self.shm.write(&mut self.dma, 0, head)?;
+        if self.release.abi() == GspAbiVersion::R620 {
+            self.cmdq_write_v2 = 0;
+            self.cmdq_read_v2 = 0;
+            self.msgq_read_v2 = 0;
+            self.msgq_write_v2 = 0;
+            self.queue_write_v2(fw::MSGQ_V2_CMD_HEAD, 0)?;
+        }
         let rm = &mut elem[..GSP_PAGE as usize];
         fw::zero(rm);
         if self.release.abi() == GspAbiVersion::R620 {
@@ -1461,6 +1477,120 @@ impl Ga10xGsp {
     }
 
     // ---- RPC transport (nouveau r535/rpc.c) ----
+    fn queue_read_v2(&mut self, register: u32) -> Result<u32, i32> {
+        use nv_rs_core::gpu::registers::RegisterIo;
+        let result = PciRegIo(self.pci)
+            .read32(register)
+            .map_err(|_| EIO)
+            .and_then(|value| {
+                self.dma
+                    .flush_backing(&self.shm.backing)
+                    .map(|()| value)
+                    .map_err(|e| e.0)
+            });
+        if result.is_err() {
+            self.running = false;
+        }
+        result
+    }
+
+    fn queue_write_v2(&mut self, register: u32, value: u32) -> Result<(), i32> {
+        use nv_rs_core::gpu::registers::RegisterIo;
+        let result = self
+            .dma
+            .flush_backing(&self.shm.backing)
+            .map_err(|e| e.0)
+            .and_then(|()| PciRegIo(self.pci).write32(register, value).map_err(|_| EIO));
+        if result.is_err() {
+            self.running = false;
+        }
+        result
+    }
+
+    /// Firmware owns its status descriptor. Link it before issuing GSP_INIT,
+    /// matching GspStatusQueueInit/msgqRxLink in the selected R620 source.
+    #[inline(never)]
+    fn link_status_queue_v2(&mut self) -> Result<(), i32> {
+        let end = now_ns() + 4_000_000_000;
+        let mut header = [0u8; 32];
+        loop {
+            self.dma.flush_backing(&self.shm.backing).map_err(|e| e.0)?;
+            self.shm
+                .read(&mut self.dma, self.queues.msgq, &mut header)?;
+            if self
+                .queues
+                .status_header_620_ready(&header)
+                .map_err(fw_errno)?
+            {
+                self.queue_write_v2(fw::MSGQ_V2_STATUS_TAIL, 0)?;
+                self.note(
+                    b"MSGQ v2 linked (command entries, status entries)\0",
+                    u64::from(self.queues.count),
+                    u64::from(self.queues.status_count),
+                    0,
+                    0,
+                );
+                return Ok(());
+            }
+            if now_ns() >= end {
+                self.error(
+                    b"MSGQ v2 status descriptor timeout (version, bytes, entries, offset)\0",
+                    u64::from(fw::rd32(&header, 0).unwrap_or(0)),
+                    u64::from(fw::rd32(&header, 4).unwrap_or(0)),
+                    u64::from(fw::rd32(&header, 12).unwrap_or(0)),
+                    u64::from(fw::rd32(&header, 16).unwrap_or(0)),
+                );
+                self.running = false;
+                return Err(ETIMEDOUT);
+            }
+            sleep_us(20);
+        }
+    }
+
+    #[inline(never)]
+    fn publish_element_v2(&mut self, len: usize) -> Result<(), i32> {
+        let q = self.queues;
+        let pages = len.div_ceil(GSP_PAGE as usize) as u32;
+        if pages == 0 || pages > q.count {
+            return Err(E2BIG);
+        }
+        let end = now_ns() + 1_000_000_000;
+        loop {
+            let observed = self.queue_read_v2(fw::MSGQ_V2_CMD_TAIL)?;
+            self.cmdq_read_v2 =
+                fw::msgq_v2_read_counter(observed, self.cmdq_write_v2, self.cmdq_read_v2, q.count)
+                    .map_err(fw_errno)?;
+            let free = q.count - self.cmdq_write_v2.wrapping_sub(self.cmdq_read_v2);
+            if free >= pages {
+                break;
+            }
+            if now_ns() >= end {
+                return Err(ETIMEDOUT);
+            }
+            sleep_us(10);
+        }
+        let elem = unsafe { core::slice::from_raw_parts(self.elem, len) };
+        for (i, chunk) in elem.chunks(GSP_PAGE as usize).enumerate() {
+            let slot = self.cmdq_write_v2.wrapping_add(i as u32) % q.count;
+            self.shm.write(&mut self.dma, q.cmdq_entry(slot), chunk)?;
+        }
+        let next = self.cmdq_write_v2.wrapping_add(pages);
+        self.queue_write_v2(fw::MSGQ_V2_CMD_HEAD, next)?;
+        self.cmdq_write_v2 = next;
+        Ok(())
+    }
+
+    fn consume_msgq_v2(&mut self, pages: u32) -> Result<(), i32> {
+        let available = self.msgq_write_v2.wrapping_sub(self.msgq_read_v2);
+        if pages == 0 || pages > available {
+            return Err(EIO);
+        }
+        let next = self.msgq_read_v2.wrapping_add(pages);
+        self.queue_write_v2(fw::MSGQ_V2_STATUS_TAIL, next)?;
+        self.msgq_read_v2 = next;
+        Ok(())
+    }
+
     #[inline(never)]
     fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), i32> {
         // Framing follows the exact firmware release selected at initialization.
@@ -1480,6 +1610,9 @@ impl Ga10xGsp {
     fn publish_element(&mut self, len: usize) -> Result<(), i32> {
         if len == 0 || len > fw::MAX_ELEMENT_BYTES {
             return Err(E2BIG);
+        }
+        if self.release.abi() == GspAbiVersion::R620 {
+            return self.publish_element_v2(len);
         }
         let q = self.queues;
         let cnt = q.count;
@@ -1521,11 +1654,35 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    fn msgq_used(&self) -> u32 {
+    fn msgq_used(&mut self) -> Result<u32, i32> {
         let q = self.queues;
+        if self.release.abi() == GspAbiVersion::R620 {
+            let observed = self.queue_read_v2(fw::MSGQ_V2_STATUS_HEAD)?;
+            self.msgq_write_v2 = fw::msgq_v2_write_counter(
+                observed,
+                self.msgq_read_v2,
+                self.msgq_write_v2,
+                q.status_count,
+            )
+            .map_err(fw_errno)?;
+            return Ok(self.msgq_write_v2.wrapping_sub(self.msgq_read_v2));
+        }
         let w = self.shm.rd32(&self.dma, q.msgq_write_ptr()) % q.count;
         let r = self.shm.rd32(&self.dma, q.msgq_read_ptr()) % q.count;
-        (w + q.count - r) % q.count
+        Ok((w + q.count - r) % q.count)
+    }
+
+    fn wait_msgq(&mut self, pages: u32, timeout_us: u64) -> Result<bool, i32> {
+        let end = now_ns().saturating_add(timeout_us.saturating_mul(1000));
+        loop {
+            if self.msgq_used()? >= pages {
+                return Ok(true);
+            }
+            if now_ns() >= end {
+                return Ok(false);
+            }
+            sleep_us(20);
+        }
     }
 
     /// One message into the element scratch (its RPC header and payload from offset 0). `Ok(None)`: none within
@@ -1533,25 +1690,19 @@ impl Ga10xGsp {
     /// page count is no good) stops the transport: every later RPC fails with ENODEV until the GPU is torn down.
     #[inline(never)]
     fn recv(&mut self, timeout_us: u64) -> Result<Option<QueueReply>, i32> {
-        if !poll_sleep(timeout_us, || self.msgq_used() >= 1) {
+        if !self.wait_msgq(1, timeout_us)? {
             return Ok(None);
         }
         let abi = self.release.abi();
+        if abi == GspAbiVersion::R620 {
+            return self.recv_v2();
+        }
         let hdr = fw::element_header_bytes(abi);
         let q = self.queues;
         let rptr = self.shm.rd32(&self.dma, q.msgq_read_ptr()) % q.count;
         let mut head = [0u8; fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES];
         self.shm
             .read(&mut self.dma, q.msgq_entry(rptr), &mut head)?;
-        if abi == GspAbiVersion::R620 {
-            let kind = (fw::rd32(&head, 12).map_err(fw_errno)? >> 24) as u8;
-            if kind == 0x26 {
-                return self.recv_gmc(rptr, &head);
-            }
-            if kind != 0x25 {
-                return self.drop_message(rptr, &head);
-            }
-        }
         let rpc = match fw::parse_reply_abi(&head, abi) {
             Ok(r) if (r.length as usize) <= fw::MAX_ELEMENT_BYTES - hdr => r,
             _ => return self.drop_message(rptr, &head),
@@ -1561,7 +1712,7 @@ impl Ga10xGsp {
             Ok(p) if (p as usize) * GSP_PAGE as usize >= hdr + rpc.length as usize => p,
             _ => (hdr + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32,
         };
-        if !poll_sleep(1_000_000, || self.msgq_used() >= pages) {
+        if !self.wait_msgq(pages, 1_000_000)? {
             return self.drop_message(rptr, &head);
         }
         let len = rpc.length as usize;
@@ -1583,32 +1734,58 @@ impl Ga10xGsp {
     }
 
     #[inline(never)]
-    fn recv_gmc(&mut self, rptr: u32, head: &[u8]) -> Result<Option<QueueReply>, i32> {
-        let len = fw::rd32(head, 4).map_err(fw_errno)? as usize;
-        let pages = fw::element_pages(head, GspAbiVersion::R620).unwrap_or(0);
-        if !(64..=fw::MAX_ELEMENT_BYTES).contains(&len)
+    fn recv_v2(&mut self) -> Result<Option<QueueReply>, i32> {
+        let q = self.queues;
+        let rptr = self.msgq_read_v2 % q.status_count;
+        let mut head = [0u8; 80];
+        self.shm
+            .read(&mut self.dma, q.msgq_entry(rptr), &mut head)?;
+        let len = fw::rd32(&head, 4).map_err(fw_errno)? as usize;
+        let pages = fw::element_pages(&head, GspAbiVersion::R620).unwrap_or(0);
+        if !(24 + fw::RPC_HEADER_BYTES..=fw::MAX_ELEMENT_BYTES).contains(&len)
             || pages == 0
             || pages as usize != len.div_ceil(GSP_PAGE as usize)
-            || !poll_sleep(1_000_000, || self.msgq_used() >= pages)
+            || !self.wait_msgq(pages, 1_000_000)?
         {
-            return self.drop_message(rptr, head);
+            return self.drop_message(rptr, &head);
         }
-        let q = self.queues;
-        let first = len.min((q.count - rptr) as usize * GSP_PAGE as usize);
+        if fw::rd32(&head, 0).map_err(fw_errno)? == 0x5345_454e {
+            return self.drop_message(rptr, &head);
+        }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-        self.shm
-            .read(&mut self.dma, q.msgq_entry(rptr), &mut elem[..first])?;
-        if first < len {
-            self.shm
-                .read(&mut self.dma, q.msgq_entry(0), &mut elem[first..len])?;
+        // Per-page indexing preserves both ring wrap and u32 counter rollover.
+        for (i, chunk) in elem[..len].chunks_mut(GSP_PAGE as usize).enumerate() {
+            let slot = self.msgq_read_v2.wrapping_add(i as u32) % q.status_count;
+            self.shm.read(&mut self.dma, q.msgq_entry(slot), chunk)?;
         }
-        self.shm
-            .wr32(&self.dma, q.msgq_read_ptr(), (rptr + pages) % q.count)?;
-        if gmcapi::parse_element(&elem[..len]).is_err() {
-            self.running = false;
-            return Err(EIO);
+        // Like NVIDIA, mark the shared first page SEEN before publishing consumption.
+        self.shm.write(
+            &mut self.dma,
+            q.msgq_entry(rptr),
+            &0x5345_454eu32.to_le_bytes(),
+        )?;
+        self.consume_msgq_v2(pages)?;
+        match (fw::rd32(&head, 12).map_err(fw_errno)? >> 24) as u8 {
+            0x26 if gmcapi::parse_element(&elem[..len]).is_ok() => {
+                Ok(Some(QueueReply::Gmc { bytes: len }))
+            }
+            0x25 => {
+                let rpc = fw::parse_reply_abi(&elem[..len], GspAbiVersion::R620).map_err(|_| {
+                    self.running = false;
+                    EIO
+                })?;
+                // Overlap is toward lower addresses. Keep the scalar forward copy:
+                // copy_within lowers to an unsupported kernel GOT memmove relocation.
+                for i in 0..rpc.length as usize {
+                    elem[i] = core::hint::black_box(elem[24 + i]);
+                }
+                Ok(Some(QueueReply::Rpc(rpc)))
+            }
+            _ => {
+                self.running = false;
+                Err(EIO)
+            }
         }
-        Ok(Some(QueueReply::Gmc { bytes: len }))
     }
 
     #[inline(never)]
@@ -1695,7 +1872,7 @@ impl Ga10xGsp {
             Err(_) => (0, 0),
         };
         let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
-        if elem_pages == 0 || elem_pages > max_pages || elem_pages > self.msgq_used() {
+        if elem_pages == 0 || elem_pages > max_pages || elem_pages > self.msgq_used()? {
             self.error(
                 b"msgq: bad message, cannot skip it: GSP-RM transport stopped (length, function, pages, rptr)\0",
                 u64::from(length),
@@ -1713,8 +1890,12 @@ impl Ga10xGsp {
             u64::from(elem_pages),
             u64::from(rptr),
         );
-        self.shm
-            .wr32(&self.dma, q.msgq_read_ptr(), (rptr + elem_pages) % q.count)?;
+        if abi == GspAbiVersion::R620 {
+            self.consume_msgq_v2(elem_pages)?;
+        } else {
+            self.shm
+                .wr32(&self.dma, q.msgq_read_ptr(), (rptr + elem_pages) % q.count)?;
+        }
         Ok(None)
     }
 
@@ -1749,16 +1930,27 @@ impl Ga10xGsp {
             if left == 0 {
                 // which side stalled: GSP-RM not consuming commands, or replies not arriving
                 let q = self.queues;
-                let cmd_r = u64::from(self.shm.rd32(&self.dma, q.cmdq_read_ptr()));
-                let cmd_w = u64::from(self.shm.rd32(&self.dma, q.cmdq_write_ptr()));
-                let msg_r = u64::from(self.shm.rd32(&self.dma, q.msgq_read_ptr()));
-                let msg_w = u64::from(self.shm.rd32(&self.dma, q.msgq_write_ptr()));
+                let (cmd_r, cmd_w, msg_r, msg_w) = if self.release.abi() == GspAbiVersion::R620 {
+                    (
+                        self.rd(fw::MSGQ_V2_CMD_TAIL),
+                        self.rd(fw::MSGQ_V2_CMD_HEAD),
+                        self.rd(fw::MSGQ_V2_STATUS_TAIL),
+                        self.rd(fw::MSGQ_V2_STATUS_HEAD),
+                    )
+                } else {
+                    (
+                        self.shm.rd32(&self.dma, q.cmdq_read_ptr()),
+                        self.shm.rd32(&self.dma, q.cmdq_write_ptr()),
+                        self.shm.rd32(&self.dma, q.msgq_read_ptr()),
+                        self.shm.rd32(&self.dma, q.msgq_write_ptr()),
+                    )
+                };
                 self.error(
                     b"rpc timeout (fn, seq, cmdq r|w, msgq r|w)\0",
                     u64::from(function),
                     u64::from(seq),
-                    (cmd_r << 32) | cmd_w,
-                    (msg_r << 32) | msg_w,
+                    (u64::from(cmd_r) << 32) | u64::from(cmd_w),
+                    (u64::from(msg_r) << 32) | u64::from(msg_w),
                 );
                 self.dump(b"rpc timeout regs\0");
                 self.mark_stale(function, seq);
@@ -2208,12 +2400,16 @@ impl Ga10xGsp {
             return Err(EOPNOTSUPP);
         }
         if self.release.abi() == GspAbiVersion::R620 {
-            if !matches!(
-                self.fw_family,
-                GspFirmwareChipFamily::Tu10x
-                    | GspFirmwareChipFamily::Tu11x
-                    | GspFirmwareChipFamily::Ga10x
-            ) {
+            // This runtime port uses 620.85.02's MSGQ v2 and RMARGS. Earlier
+            // R620 catalogue entries do not imply compatible queue startup.
+            if self.release != nv_rs_core::gpu::gsp_image::GspFwRelease::V620_85_02
+                || !matches!(
+                    self.fw_family,
+                    GspFirmwareChipFamily::Tu10x
+                        | GspFirmwareChipFamily::Tu11x
+                        | GspFirmwareChipFamily::Ga10x
+                )
+            {
                 return Err(EOPNOTSUPP);
             }
         } else if self.release == nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07
@@ -2975,6 +3171,11 @@ impl Ga10xGsp {
         }
         self.running = true;
         if self.release.abi() == GspAbiVersion::R620 {
+            if let Err(e) = self.link_status_queue_v2() {
+                self.running = false;
+                self.dump(b"MSGQ v2 linking failed\0");
+                return Err(e);
+            }
             if let Err(e) = self.gmc_init() {
                 self.running = false;
                 self.dump(b"GMCAPI initialization failed\0");
