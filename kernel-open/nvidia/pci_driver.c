@@ -131,10 +131,9 @@ static void nv_rs_remove(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (!owner) return;
-    /* No engines/IRQs are active during current preparation. Future runtime
-     * must quiesce them before this final driver-reference handoff. */
+    /* Owner removal retains its base and joins/retries runtime retirement
+     * before native mappings or the PCI lease can be released. */
     nv_rs_hwmon_unregister(pdev);
-    nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
     nv_rs_gpu_owner_remove(owner);
 }
@@ -150,7 +149,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     void *gpu;
     u32 gpu_id = 0;
-    int decision;
+    int decision, error;
     bool lost;
 
     if (!owner)
@@ -170,10 +169,14 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
-    if (!lost)
-        nv_rs_gpu_owner_runtime_stop(owner);
-    else
-        dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+    error = lost ? -ENODEV : nv_rs_gpu_owner_runtime_stop(owner);
+    if (error) {
+        /* No PCI power transition has occurred. Keep mappings/owner and undo
+         * only the pending PM bookkeeping; failed retirement blocks restart. */
+        nv_rs_gpu_pm_suspend_rollback(gpu);
+        dev_warn(dev, "GPU retirement unconfirmed during PM suspend (%d)\n", error);
+        return error;
+    }
 
     pci_save_state(pdev);
     pci_disable_device(pdev);
@@ -288,7 +291,7 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    int decision;
+    int decision, error;
 
     if (!owner)
         return 0;
@@ -299,7 +302,11 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        nv_rs_gpu_owner_runtime_stop(owner);
+        error = nv_rs_gpu_owner_runtime_stop(owner);
+        if (error) {
+            nv_rs_gpu_pm_suspend_rollback(nv_rs_gpu_owner_state(owner));
+            return error;
+        }
         pci_save_state(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);
@@ -364,8 +371,8 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-    if (owner)
-        nv_rs_gpu_owner_runtime_stop(owner);
+    if (owner && nv_rs_gpu_owner_runtime_stop(owner))
+        dev_err(&pdev->dev, "GPU shutdown unconfirmed; retaining DMA ownership\n");
     pci_clear_master(pdev);
     udelay(1);
 }
@@ -377,7 +384,10 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
     if (owner) {
         nv_rs_gpu_owner_set_aer_recovering(owner, true);
-        nv_rs_gpu_owner_runtime_stop(owner);
+        if (nv_rs_gpu_owner_runtime_stop(owner)) {
+            pci_clear_master(pdev);
+            return PCI_ERS_RESULT_DISCONNECT;
+        }
     }
     pci_clear_master(pdev);
     if (state == pci_channel_io_perm_failure)
@@ -387,6 +397,9 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
+    struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+    if (owner && nv_rs_gpu_owner_runtime_stop(owner))
+        return PCI_ERS_RESULT_DISCONNECT;
     if (pci_enable_device_mem(pdev))
         return PCI_ERS_RESULT_DISCONNECT;
     pci_set_master(pdev);

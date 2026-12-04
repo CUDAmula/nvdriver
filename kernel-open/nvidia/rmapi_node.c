@@ -8,6 +8,7 @@
 #include <linux/cpumask.h>
 #include <linux/cred.h>
 #include <linux/ctype.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/fdtable.h>
@@ -3860,74 +3861,97 @@ static bool nv_rs_rmapi_node_start_idle(int minor)
     return atomic_read(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users) == 0;
 }
 
-/* The PCI function is leaving. Files of its device node may still be open: they keep
- * working as files (their clients are freed at release), but the GPU is gone from the
- * table, its devices are freed here and new opens fail. */
-void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
+/* Hide admission once, then retain the slot/cookie through every failed stop.
+ * Called only by the GPU owner holding its driver base (including retries). */
+int nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
 {
     void (*release)(void *cookie) = NULL;
     void *cookie = NULL;
-    struct nv_rs_gpu_owner *owner = NULL;
     u32 generation = 0;
+    bool first = false;
 #ifdef CONFIG_PROC_FS
-    struct proc_dir_entry *caps_dir = NULL;
+    struct proc_dir_entry *proc_dir = NULL, *caps_dir = NULL;
 #endif
-    int minor;
+    int minor, error;
     if (!nv_rs_rmapi_state)
-        return;
+        return nv_rs_gpu_owner_runtime_stop(owner);
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
                                   pdev->bus->number, PCI_SLOT(pdev->devfn));
-    nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, pci_domain_nr(pdev->bus), pdev->bus->number,
-                           PCI_SLOT(pdev->devfn));
-    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[minor];
         unsigned long flags;
-        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
-        nv_rs_rmapi_gpu_nodes[minor].live = false;
-        nv_rs_rmapi_gpu_nodes[minor].pdev = NULL;
-        owner = nv_rs_rmapi_gpu_nodes[minor].owner;
-        nv_rs_rmapi_gpu_nodes[minor].owner = NULL;
-        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
-        generation = nv_rs_rmapi_gpu_nodes[minor].generation;
-        nv_rs_rmapi_gpu_nodes[minor].generation = nv_rs_gpu_slot_deactivate((u32)minor);
-        release = nv_rs_rmapi_gpu_nodes[minor].release;
-        cookie = nv_rs_rmapi_gpu_nodes[minor].cookie;
-        nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;
-        nv_rs_rmapi_gpu_nodes[minor].release = NULL;
-        nv_rs_rmapi_gpu_nodes[minor].cookie = NULL;
+        if (node->pdev != pdev || (node->owner && node->owner != owner)) {
+            mutex_unlock(&nv_rs_rmapi_lock);
+            return -ENODEV;
+        }
+        first = node->live;
+        if (first) {
+            spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+            node->live = false;
+            node->userd_runtime_live = false;
+            spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+            generation = node->generation;
+            node->generation = nv_rs_gpu_slot_deactivate((u32)minor);
+            node->read32 = NULL;
 #ifdef CONFIG_PROC_FS
-        /* Taken with the lock: a replacement GPU may already own this minor by the time the
-         * proc entry goes away, so never read the slot back after dropping the lock. */
-        caps_dir = nv_rs_rmapi_gpu_nodes[minor].caps_dir;
-        nv_rs_rmapi_gpu_nodes[minor].caps_dir = NULL;
+            proc_dir = node->proc_dir;
+            caps_dir = node->caps_dir;
+            node->proc_dir = NULL;
+            node->caps_dir = NULL;
 #endif
+        }
     } else {
         minor = -1;
     }
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (minor >= 0) {
+    if (first) {
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
-    }
-    if (owner)
-        nv_rs_gpu_owner_runtime_stop(owner);
-    nv_rs_rmapi_allocs_unmap_dev(&pdev->dev);
-    nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
-    if (minor >= 0) {
 #ifdef CONFIG_PROC_FS
-        if (nv_rs_rmapi_gpu_nodes[minor].proc_dir) {
-            proc_remove(nv_rs_rmapi_gpu_nodes[minor].proc_dir);
-            nv_rs_rmapi_gpu_nodes[minor].proc_dir = NULL;
-        }
+        if (proc_dir)
+            proc_remove(proc_dir);
         if (caps_dir)
             proc_remove(caps_dir);
 #endif
         misc_deregister(&nv_rs_rmapi_gpu_nodes[minor].misc);
     }
+    error = nv_rs_gpu_owner_runtime_stop(owner);
+    if (error)
+        return error;
+    if (minor >= 0) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[minor];
+        unsigned long flags;
+        mutex_lock(&nv_rs_rmapi_lock);
+        /* Native table ownership reserves this minor throughout failed retries. */
+        if (node->pdev != pdev || node->live) {
+            mutex_unlock(&nv_rs_rmapi_lock);
+            return -ENODEV;
+        }
+        error = nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
+                                       pdev->bus->number, PCI_SLOT(pdev->devfn));
+        if (error) {
+            mutex_unlock(&nv_rs_rmapi_lock);
+            return error;
+        }
+        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+        node->pdev = NULL;
+        node->owner = NULL;
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+        release = node->release;
+        cookie = node->cookie;
+        node->read32 = NULL;
+        node->release = NULL;
+        node->cookie = NULL;
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
+    nv_rs_rmapi_allocs_unmap_dev(&pdev->dev);
+    nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
     nv_rs_modeset_unregister_gpu((((u32)pci_domain_nr(pdev->bus) & 0xffffU) << 16) |
                                  ((u32)pdev->bus->number << 8) | (u32)PCI_SLOT(pdev->devfn));
     if (release)
         release(cookie);
+    return 0;
 }
 
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
@@ -4179,10 +4203,8 @@ void nv_rs_rmapi_node_exit(void)
                 nv_rs_rmapi_gpu_nodes[gpu].live = false;
                 nv_rs_rmapi_gpu_nodes[gpu].generation++;
                 misc_deregister(&nv_rs_rmapi_gpu_nodes[gpu].misc);
-                if (nv_rs_rmapi_gpu_nodes[gpu].release)
-                    nv_rs_rmapi_gpu_nodes[gpu].release(nv_rs_rmapi_gpu_nodes[gpu].cookie);
+                /* Retain PCI cookies until Rust confirms runtime shutdown. */
                 nv_rs_rmapi_gpu_nodes[gpu].read32 = NULL;
-                nv_rs_rmapi_gpu_nodes[gpu].release = NULL;
             }
         }
     }
@@ -4193,6 +4215,28 @@ void nv_rs_rmapi_node_exit(void)
      * final worker before any native registry or Rust state can be destroyed. */
     nv_rs_file_cleanup_queue_destroy(&nv_rs_rmapi_cleanup_queue);
     cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
+    /* PCI unregister normally joins every owner first. If any runtime state
+     * nevertheless remains, retain the complete node/registries until its
+     * shutdown succeeds; module exit cannot return with live cleanup code. */
+    for (;;) {
+        int error;
+        mutex_lock(&nv_rs_rmapi_lock);
+        error = nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (!error)
+            break;
+        pr_warn_ratelimited("nvidia_rs: retaining RM node during shutdown (%d)\n", error);
+        msleep(100);
+    }
+    {
+        int gpu;
+        for (gpu = 0; gpu < NV_RS_RMAPI_MAX_GPUS; gpu++) {
+            if (nv_rs_rmapi_gpu_nodes[gpu].release)
+                nv_rs_rmapi_gpu_nodes[gpu].release(nv_rs_rmapi_gpu_nodes[gpu].cookie);
+            nv_rs_rmapi_gpu_nodes[gpu].release = NULL;
+            nv_rs_rmapi_gpu_nodes[gpu].cookie = NULL;
+        }
+    }
     /* Every file is released by now, and with it every client and its memory objects: the
      * Rust registry is empty and no record exists. Anything else is a leak: report and drain. */
     {
@@ -4205,7 +4249,6 @@ void nv_rs_rmapi_node_exit(void)
             nv_rs_rmapi_alloc_destroy(rem);
         nv_rs_alloc_reg_release_storage();
     }
-    nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
     nv_rs_rmapi_trim_page_pools(0);
     mutex_lock(&nv_rs_sysmem_pool_lock);
     nv_rs_sysmem_pool_release_storage();

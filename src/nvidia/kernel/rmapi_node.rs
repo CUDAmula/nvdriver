@@ -2857,7 +2857,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
-            crate::ga10x::end(gpu_id);
+            if let Err(e) = crate::ga10x::end(gpu_id) {
+                return e;
+            }
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
         // Devices bound to the GPU go first, whoever owns them.
@@ -3676,7 +3678,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
         if owner == CLOSE_SHUTDOWN_OWNER {
             #[cfg(not(nv_rs_edu_guest))]
             {
-                crate::ga10x::end_all();
+                if let Err(e) = crate::ga10x::end_all() {
+                    return e;
+                }
                 crate::gsp_bringup::teardown_all_gsp_sessions();
                 (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_and_free();
                 RMAPI_NODE_PTR = ptr::null_mut();

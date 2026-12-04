@@ -462,6 +462,13 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
         "unload: GSP mailbox0",
         "unload: BAR0 reads all-ones",
         "GSP-RM not confirmed stopped",
+        "GSP-RM retirement incomplete",
+        "stop unconfirmed",
+        "PCI DMA drain unconfirmed",
+        "runtime stop timed out",
+        "retaining GPU owner for runtime removal retry",
+        "retaining RM node during shutdown",
+        "GPU shutdown unconfirmed",
     ):
         if bad in serial_log:
             return False

@@ -77,6 +77,14 @@ class TestVfioGuestHelpers(unittest.TestCase):
                 "rust",
             )
         )
+        for failure in [
+            "GSP-RM retirement incomplete", "unload: BAR0 unreadable, stop unconfirmed",
+            "retire: PCI DMA drain unconfirmed", "runtime stop timed out",
+            "retaining GPU owner for runtime removal retry",
+            "retaining RM node during shutdown", "GPU shutdown unconfirmed",
+        ]:
+            with self.subTest(failure=failure):
+                self.assertFalse(vfio.check_clean_unload(gsp_ok + failure, "rust"))
         self.assertFalse(vfio.check_clean_unload(gsp_ok + "Oops: 0000 [#1]\n", "rust"))
 
     def test_check_no_active_gpu_clients_blocks_held_node_and_allows_free_node(self) -> None:

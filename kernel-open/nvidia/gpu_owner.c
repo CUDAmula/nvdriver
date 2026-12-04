@@ -19,10 +19,15 @@
 #include <linux/firmware.h>
 #include "pci_adapter.h"
 #include "gpu_owner.h"
+#include "rmapi_node.h"
+#ifndef NV_RS_PCI_TEST_EDU
+extern int nv_rs_ga10x_retry_retire(struct nv_rs_pci *pci);
+#endif
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
     struct delayed_work retry;
+    struct delayed_work retirement;
     struct mutex operation;
     atomic_t operation_waiters;
     struct nv_rs_gpu_key key;
@@ -39,6 +44,7 @@ struct nv_rs_gpu_owner {
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
     bool runtime_started;
+    bool runtime_worker_created;
     bool runtime_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
@@ -49,6 +55,7 @@ struct nv_rs_gpu_owner {
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     int runtime_error;
+    int runtime_stop_error;
 };
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_MUTEX(rm_api);
@@ -527,9 +534,11 @@ static int runtime_kthread_fn(void *data)
         }
     }
     mutex_unlock(&runtime_owner_lock);
+    WRITE_ONCE(owner->runtime_stop_error, owner->runtime_parked ? err : 0);
     WRITE_ONCE(owner->runtime_task, NULL);
-    complete(&owner->runtime_stopped);
-    return 0;
+    /* Complete from permanent kernel text and never return into this module:
+     * the waiter may retire its last owner as soon as completion is visible. */
+    kthread_complete_and_exit(&owner->runtime_stopped, 0);
 }
 
 static struct nv_rs_gpu_owner *find_runtime_owner(struct nv_rs_pci *pci)
@@ -686,6 +695,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_put(pci);
         return err;
     }
+    if (READ_ONCE(owner->runtime_stopping) || READ_ONCE(owner->runtime_task)) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EBUSY;
+    }
     atomic_inc(&owner->runtime_starting);
     smp_mb__after_atomic();
     init_completion(&owner->runtime_ready);
@@ -695,6 +710,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_completion(&owner->runtime_hshub_done);
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
+    owner->runtime_worker_created = false;
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stopping, false);
     owner->runtime_gr_reset_req = false;
@@ -702,6 +718,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;
     owner->runtime_error = 0;
+    owner->runtime_stop_error = 0;
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         if (nv_rs_runtime_owners[i] == owner) {
@@ -735,11 +752,13 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     WRITE_ONCE(owner->runtime_task, task);
+    owner->runtime_worker_created = true;
     wake_up_process(task);
     wait_for_completion(&owner->runtime_ready);
     err = owner->runtime_error;
     if (err) {
         wait_for_completion(&owner->runtime_stopped);
+        owner->runtime_worker_created = false;
     } else {
         smp_store_release(&owner->runtime_started, true);
     }
@@ -760,34 +779,48 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
            atomic_read(&owner->runtime_starting) > 0;
 }
 
-void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 {
+    int error;
+#ifndef NV_RS_PCI_TEST_EDU
+    int retired;
+#endif
     if (!owner)
-        return;
+        return 0;
     mutex_lock(&owner->runtime_lock);
     if (READ_ONCE(owner->runtime_started)) {
-        bool stopped;
-
-        /* Mark teardown in progress and drop runtime_started before waking the
-         * worker so concurrent diagnostic open_gpu calls see -EBUSY rather than
-         * reusing a dying session or racing into first-open before retirement. */
         smp_store_release(&owner->runtime_stopping, true);
         smp_store_release(&owner->runtime_started, false);
         WRITE_ONCE(owner->runtime_stop_req, true);
         wake_up(&owner->runtime_wq);
         complete(&owner->runtime_stop);
-        stopped = wait_for_completion_timeout(&owner->runtime_stopped,
-                                              msecs_to_jiffies(10000)) != 0;
-        if (!stopped) {
-            dev_warn(nv_rs_pci_device(owner->pci),
-                     "nvidia_rs: runtime stop timed out after 10s; continuing teardown\n");
-        }
-        owner->runtime_parked = false;
-        /* Only lift the admission veto once the worker has actually retired. */
-        if (stopped)
-            smp_store_release(&owner->runtime_stopping, false);
     }
+    /* task=NULL is published before the worker's last completion access.
+     * Join that completion even when task already looks absent. */
+    if (owner->runtime_worker_created) {
+        if (!wait_for_completion_timeout(&owner->runtime_stopped,
+                                          msecs_to_jiffies(10000))) {
+            dev_warn(nv_rs_pci_device(owner->pci),
+                     "nvidia_rs: runtime stop timed out; retaining owner and DMA mappings\n");
+            mutex_unlock(&owner->runtime_lock);
+            return -ETIMEDOUT;
+        }
+        owner->runtime_worker_created = false;
+    }
+    error = READ_ONCE(owner->runtime_stop_error);
+#ifndef NV_RS_PCI_TEST_EDU
+    /* The worker is gone; retry only a runtime owned by this exact PCI lease.
+     * This also finds retained early-boot failures that never reached park.
+     * -ENOENT means GA10x did not leave a slot: retain any other worker error. */
+    retired = nv_rs_ga10x_retry_retire(owner->pci);
+    if (retired != -ENOENT)
+        error = retired;
+#endif
+    WRITE_ONCE(owner->runtime_stop_error, error);
+    owner->runtime_parked = false;
+    smp_store_release(&owner->runtime_stopping, error != 0);
     mutex_unlock(&owner->runtime_lock);
+    return error;
 }
 
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
@@ -896,6 +929,14 @@ static void retry_worker(struct work_struct *work)
     /* This call may destroy owner and work; no access after handoff. */
     nv_rs_gpu_retry_cleanup(owner->gpu);
 }
+static void retirement_worker(struct work_struct *work)
+{
+    struct nv_rs_gpu_owner *owner = container_of(to_delayed_work(work),
+                                                 struct nv_rs_gpu_owner, retirement);
+    /* This may consume the retained driver base and destroy owner/work. */
+    nv_rs_gpu_owner_remove(owner);
+}
+
 int nv_rs_gpu_owner_queue_init(void)
 {
     cleanup_queue = alloc_ordered_workqueue("nvidia_rs_cleanup", WQ_MEM_RECLAIM);
@@ -933,6 +974,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->runtime_lock);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
+    INIT_DELAYED_WORK(&owner->retirement, retirement_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
     if (!owner->gpu) { kfree(owner); return -ENOMEM; }
     error = nv_rs_gpu_prepare_owned(pci, info, owner->gpu, owner, destroy_owner, schedule_retry, lock_operation, unlock_operation);
@@ -1050,6 +1092,15 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
             return;
         }
         owner->registered=false;
+    }
+    /* Keep the driver base, PCI lease and exit-joined owner while runtime or
+     * native removal remains pending. Do not mark PCI removed before retries:
+     * that would disable the MMIO/config access needed to prove retirement. */
+    if (nv_rs_rmapi_node_gpu_remove(to_pci_dev(nv_rs_pci_device(owner->pci)), owner)) {
+        atomic_inc(&cleanup_retries);
+        pr_warn_ratelimited("nvidia_rs: retaining GPU owner for runtime removal retry\n");
+        queue_delayed_work(cleanup_queue, &owner->retirement, msecs_to_jiffies(100));
+        return;
     }
     /* Registry entries have been unpublished. Abort new Rust operations and
      * drain an existing sequence before PCI removal; no registry lock needed

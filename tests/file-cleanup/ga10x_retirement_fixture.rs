@@ -1,13 +1,48 @@
 //! Execute production retirement methods; mock only their external boundaries.
 //! The event trace observes actual release ordering, including retained failures.
 #![allow(dead_code)]
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::{cell::RefCell, ffi::c_void, ptr};
+const EBUSY: i32 = -16;
+unsafe fn nv_rs_pci_dsn(_: *mut c_void) -> u64 {
+    99
+}
+unsafe fn nv_rs_pci_gpu_id(_: *mut c_void) -> u32 {
+    7
+}
+unsafe fn nv_rs_rmapi_node_lock() {
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        assert!(!w.locked);
+        w.locked = true;
+    });
+}
+unsafe fn nv_rs_rmapi_node_unlock() {
+    WORLD.with(|w| {
+        let mut w = w.borrow_mut();
+        assert!(w.locked);
+        w.locked = false;
+    });
+}
+mod rmapi_node {
+    pub unsafe fn ga10x_clear_peer_window(_: u32) {
+        super::event("peer-window-disabled");
+    }
+}
+mod gsp_route {
+    pub fn forget_gpu(_: u32, _: Option<()>) {
+        assert!(super::WORLD.with(|w| w.borrow().locked));
+        super::event("mirrors-forgotten");
+    }
+}
+
 const GSP: u32 = 0x110000;
 const SEC2: u32 = 0x840000;
 const RV: u32 = 0x1000;
 #[derive(Default)]
 struct World {
     events: Vec<&'static str>,
+    locked: bool,
     pci_status: i32,
     hbm_ok: bool,
     fmc_reset_ok: bool,
@@ -307,6 +342,14 @@ struct Ga10xGpu {
 }
 struct Heap<T>(Box<T>);
 impl<T> Heap<T> {
+    fn get(&mut self) -> &mut T {
+        &mut self.0
+    }
+    fn into_raw(mut self) -> *mut T {
+        let p: *mut T = &mut *self.0;
+        std::mem::forget(self);
+        p
+    }
     unsafe fn from_raw(p: *mut T) -> Option<Self> {
         if p.is_null() {
             None
@@ -326,6 +369,10 @@ mod ga10x_events {
     }
 }
 mod ga10x_gsp {
+    pub fn retry_ga100_hbm_baseline_restore(_: *mut super::c_void, _: u32) -> bool {
+        super::event("hbm-retry");
+        super::WORLD.with(|w| w.borrow().hbm_ok)
+    }
     pub fn error(_: *mut super::c_void, _: &[u8], _: u64, _: u64, _: u64, _: u64) {}
     pub fn free(p: *mut u8) {
         if !p.is_null() {
@@ -374,6 +421,107 @@ fn discard_fixture(g: Ga10xGpu) {
     if !g.scratch.is_null() {
         drop(unsafe { Box::from_raw(g.scratch) });
     }
+}
+fn install_slot(index: usize, id: u32, pci: usize, gsp: Ga10xGsp) -> *mut Ga10xGpu {
+    let mut g = new_gpu(gsp);
+    g.pci = pci as *mut c_void;
+    let p = Box::into_raw(Box::new(g));
+    let s = &SLOTS[index];
+    assert_eq!(s.state.load(Ordering::Acquire), FREE);
+    s.gpu.store(p, Ordering::Release);
+    s.gpu_id.store(id, Ordering::Release);
+    s.pci_token.store(pci, Ordering::Release);
+    s.dma_leaked.store(false, Ordering::Release);
+    s.pending_hbm_baseline.store(0, Ordering::Release);
+    s.state.store(ACTIVE, Ordering::Release);
+    p
+}
+fn discard_slot(index: usize) {
+    let s = &SLOTS[index];
+    let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+    if !p.is_null() {
+        discard_fixture(*unsafe { Box::from_raw(p) });
+    }
+    s.state.store(FREE, Ordering::Release);
+    s.pci_token.store(0, Ordering::Release);
+    s.dma_leaked.store(false, Ordering::Release);
+    s.pending_hbm_baseline.store(0, Ordering::Release);
+}
+fn check_slot_retirement() {
+    reset_world();
+    let p = install_slot(0, 7, 0x1000, Ga10xGsp::new(Family::Ampere));
+    WORLD.with(|w| w.borrow_mut().pci_status = -110);
+    assert_eq!(
+        unsafe { nv_rs_ga10x_retry_retire(0x1000 as *mut c_void) },
+        EBUSY
+    );
+    let s = &SLOTS[0];
+    assert_eq!(s.state.load(Ordering::Acquire), QUARANTINED);
+    assert_eq!(s.gpu.load(Ordering::Acquire), p);
+    assert_eq!(s.pci_token.load(Ordering::Acquire), 0x1000);
+    assert_eq!(count("mirrors-forgotten"), 0);
+    no_backing_released();
+    let calls = count("pci-drain");
+    assert_eq!(
+        unsafe { nv_rs_ga10x_retry_retire(0x2000 as *mut c_void) },
+        -19
+    );
+    assert_eq!(count("pci-drain"), calls);
+    assert!(!WORLD.with(|w| w.borrow().locked));
+    WORLD.with(|w| w.borrow_mut().pci_status = 0);
+    assert_eq!(
+        unsafe { nv_rs_ga10x_retry_retire(0x1000 as *mut c_void) },
+        0
+    );
+    assert_eq!(s.state.load(Ordering::Acquire), FREE);
+    assert!(s.gpu.load(Ordering::Acquire).is_null());
+    assert_eq!(s.pci_token.load(Ordering::Acquire), 0);
+    assert_eq!(count("mirrors-forgotten"), 1);
+    assert_eq!(
+        unsafe { nv_rs_ga10x_retry_retire(0x1000 as *mut c_void) },
+        -2
+    );
+    assert_eq!(count("mirrors-forgotten"), 1);
+    reset_world();
+    install_slot(0, 7, 0x1000, Ga10xGsp::new(Family::Turing));
+    let mut second = Ga10xGsp::new(Family::Ampere);
+    second.readable = false;
+    let held = install_slot(1, 8, 0x2000, second);
+    assert_eq!(end_all(), Err(EBUSY));
+    assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+    assert_eq!(SLOTS[1].gpu.load(Ordering::Acquire), held);
+    assert_eq!(end_all(), Err(EBUSY));
+    assert_eq!(count("pool-free"), 1);
+    discard_slot(1);
+    for state in [BOOTING, ENDING] {
+        reset_world();
+        s.gpu_id.store(7, Ordering::Release);
+        s.state.store(state, Ordering::Release);
+        assert_eq!(end(7), Err(EBUSY));
+        assert_eq!(s.state.load(Ordering::Acquire), state);
+        no_backing_released();
+        discard_slot(0);
+    }
+    reset_world();
+    s.gpu_id.store(7, Ordering::Release);
+    s.state.store(ACTIVE, Ordering::Release);
+    assert_eq!(end(7), Err(EBUSY));
+    assert!(s.dma_leaked.load(Ordering::Acquire));
+    discard_slot(0);
+    reset_world();
+    s.state.store(QUARANTINED, Ordering::Release);
+    s.gpu_id.store(7, Ordering::Release);
+    s.pending_hbm_baseline.store(0x456, Ordering::Release);
+    s.pci_token.store(0x1000, Ordering::Release);
+    WORLD.with(|w| w.borrow_mut().hbm_ok = false);
+    assert_eq!(end(7), Err(EBUSY));
+    assert_eq!(s.pending_hbm_baseline.load(Ordering::Acquire), 0x456);
+    assert_eq!(s.pci_token.load(Ordering::Acquire), 0x1000);
+    WORLD.with(|w| w.borrow_mut().hbm_ok = true);
+    assert_eq!(end(7), Ok(()));
+    assert_eq!(s.state.load(Ordering::Acquire), FREE);
+    assert_eq!(s.pending_hbm_baseline.load(Ordering::Acquire), 0);
+    assert_eq!(unsafe { nv_rs_ga10x_retry_retire(ptr::null_mut()) }, -22);
 }
 fn main() {
     // Successful Turing and Ampere release: firmware halt/reset -> PCI drain ->
@@ -546,5 +694,6 @@ fn main() {
     };
     assert!(unsafe { pool.close_after_dma_stop() });
     assert!(events().is_empty());
-    println!("GA10x production retirement: success ordering, suspend transport/status/ack latches, BAR0 loss, PCI failures/retry, firmware/pool close retry, reset/booter failures, pre-FRTS drain, HBM retention and FSP/FMC branches passed");
+    check_slot_retirement();
+    println!("GA10x production retirement: success ordering, suspend transport/status/ack latches, BAR0 loss, PCI failures/retry, firmware/pool close retry, reset/booter failures, pre-FRTS drain, HBM retention and FSP/FMC branches, slot quarantine/retry, exact PCI identity, partial all-GPU retirement and HBM-only quarantine passed");
 }
