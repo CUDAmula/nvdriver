@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
+    fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32;
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -437,6 +438,11 @@ pub(crate) struct Ga10xGsp {
     dma: LinuxDma,
     dma_open: bool,
     bus_master: bool,
+    /// A failed runtime suspend does not prove that GR/media stopped. Do not
+    /// erase that fact merely because a retry finds the falcons reset.
+    retire_unload_failed: bool,
+    /// Both firmware shutdown and PCI mastering/readback/drain were confirmed.
+    dma_quiesced: bool,
     pub layout: fw::FbLayout,
     pub init_static_info: fw::StaticInfo,
     pub init_static_info_valid: bool,
@@ -3416,10 +3422,14 @@ impl Ga10xGsp {
     /// to be stopped (only then may the system memory they used be freed).
     #[inline(never)]
     fn unload(&mut self) -> bool {
+        if self.retire_unload_failed {
+            return false;
+        }
         if self.rd(0) == u32::MAX {
-            self.error(b"unload: BAR0 reads all-ones (device gone)\0", 0, 0, 0, 0);
+            self.error(b"unload: BAR0 unreadable, stop unconfirmed\0", 0, 0, 0, 0);
             self.running = false;
-            return true;
+            self.retire_unload_failed = true;
+            return false;
         }
         if self.ga100_hbm_baseline != 0 {
             let mut io = PciRegIo(self.pci);
@@ -3451,7 +3461,13 @@ impl Ga10xGsp {
             } else {
                 self.rpc(function::UNLOADING_GUEST_DRIVER, &un, &mut none)
             };
+            if !matches!(r, Ok((0, _))) {
+                // A stale mailbox value cannot repair a failed/rejected suspend
+                // submission. Preserve this uncertainty across later retries.
+                self.retire_unload_failed = true;
+            }
             if !poll_sleep(2_000_000, || self.frd(GSP, 0x040) == 0x8000_0000) {
+                self.retire_unload_failed = true;
                 self.error(
                     b"unload: GSP mailbox0 after UNLOADING_GUEST_DRIVER (want 80000000)\0",
                     u64::from(self.frd(GSP, 0x040)),
@@ -3465,7 +3481,7 @@ impl Ga10xGsp {
         // a Turing boot that stopped before FWSEC-FRTS, or a GB20x boot before its message to the FSP (no FMC file), gave
         // no falcon an address and set up no WPR2
         if (self.turing() || fsp::boots_through_fsp(self.fw_family)) && !self.frts_started {
-            return true;
+            return !self.retire_unload_failed;
         }
         let mut booter_unload_ok = true;
         if !self.is_fmc_boot()
@@ -3545,7 +3561,7 @@ impl Ga10xGsp {
                 values[1],
                 values[2],
             );
-            return halted;
+            return halted && !self.retire_unload_failed;
         }
         if self.is_fmc_boot() {
             // Wait for GSP RISC-V core to halt/idle after UNLOADING_GUEST_DRIVER before resetting falcon.
@@ -3553,7 +3569,8 @@ impl Ga10xGsp {
                 self.frd(GSP, RV + 0x388) & 0x80 == 0 || self.frd(GSP, 0x040) == 0x8000_0000
             });
             let mut io = PciRegIo(self.pci);
-            return nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).is_ok();
+            return nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_gh100(&mut io).is_ok()
+                && !self.retire_unload_failed;
         }
         // the falcons must not touch system memory any more: both reset and their state checked
         let gsp = self.reset(GSP);
@@ -3568,42 +3585,8 @@ impl Ga10xGsp {
             );
             return false;
         }
-        booter_unload_ok
+        booter_unload_ok && !self.retire_unload_failed
     }
-    #[inline(never)]
-    fn free_all(&mut self) {
-        let dma = &mut self.dma;
-        for hs in [
-            &mut self.booter_load,
-            &mut self.booter_unload,
-            &mut self.fwsec_sb,
-            &mut self.frts,
-        ] {
-            hs.buf.free(dma);
-        }
-        for b in [
-            &mut self.boot,
-            &mut self.sig,
-            &mut self.radix3,
-            &mut self.bindata_radix3,
-            &mut self.wpr_meta,
-            &mut self.libos,
-            &mut self.rmargs,
-            &mut self.shm,
-            &mut self.sysmem_flush,
-            &mut self.fmc,
-            &mut self.fmc_args,
-        ] {
-            b.free(dma);
-        }
-        for b in self.logs.iter_mut() {
-            b.free(dma);
-        }
-        for b in self.image.iter_mut().chain(self.bindata_image.iter_mut()) {
-            b.free(dma);
-        }
-    }
-
     fn release_os(&mut self) {
         if !self.vbios.is_null() {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };
@@ -3615,18 +3598,28 @@ impl Ga10xGsp {
         }
     }
 
-    /// Ends GSP-RM and frees what can be freed: system memory only once the falcons are stopped (otherwise it is
-    /// kept: a leak rather than a device writing into reused pages), then bus mastering and the DMA context.
+    /// Retire firmware DMA only after firmware stop and checked PCI mastering
+    /// readback/transaction drain. Failure retains the complete owner for retry.
     /// Reports both DMA closure and any unrestored GA100 HBM baseline so callers quarantine the slot rather
     /// than silently dropping an unrestored clock state.
     #[inline(never)]
     pub fn fini(&mut self) -> FiniStatus {
-        let stopped = self.unload();
-        if stopped {
-            if self.bus_master {
-                unsafe { nv_rs_pci_bus_master(self.pci, false) };
+        if !self.dma_quiesced && self.unload() {
+            let status = unsafe { nv_rs_pci_quiesce_dma(self.pci) };
+            if status == 0 {
+                self.dma_quiesced = true;
                 self.bus_master = false;
+            } else {
+                self.error(
+                    b"retire: PCI DMA drain unconfirmed (errno), keeping backing\0",
+                    status as u64,
+                    0,
+                    0,
+                    0,
+                );
             }
+        }
+        if self.dma_quiesced {
             // the falcons are stopped: point the flush registers away from the page before it is freed, so no stale
             // IOVA is left for a later flush (a fault under a translating IOMMU)
             if self.sysmem_flush.live && self.rd(0) != u32::MAX {
@@ -3639,14 +3632,18 @@ impl Ga10xGsp {
                     }
                 }
             }
-            self.free_all();
-            if self.dma_open && self.dma.close_in_place().is_ok() {
-                self.dma_open = false;
+            if self.dma_open {
+                // This context owns all firmware buffers, including a slot
+                // whose earlier per-buffer cleanup failed. Only the confirmed
+                // drain above permits releasing them as one context.
+                if unsafe { self.dma.force_close() }.is_ok() {
+                    self.dma_open = false;
+                }
             }
+            self.release_os();
         }
-        self.release_os();
         FiniStatus {
-            dma_closed: !self.dma_open,
+            dma_closed: self.dma_quiesced && !self.dma_open,
             pending_hbm_baseline: self.ga100_hbm_baseline,
         }
     }
@@ -3676,15 +3673,14 @@ pub(crate) fn retry_ga100_hbm_baseline_restore(pci: *mut c_void, baseline: u32) 
 }
 
 /// Boots GSP-RM on the GA10x or Turing GPU at `pci`. On failure everything is undone (as far as the
-/// hardware allows); returns `Err((errno, dma_leaked, pending_hbm_baseline))` so the caller can
-/// quarantine the GPU slot whenever falcons could not be confirmed stopped or a GA100 HBM baseline
-/// remains unrestored.
+/// hardware allows); returns retained state with an incomplete DMA retirement
+/// so the caller can preserve it in the quarantined GPU slot.
 pub(crate) fn boot(
     pci: *mut c_void,
     runtime_instance: u32,
-) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)> {
+) -> Result<Heap<Ga10xGsp>, (i32, bool, u32, *mut Ga10xGsp)> {
     // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
-    let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or((ENOMEM, false, 0))?;
+    let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or((ENOMEM, false, 0, ptr::null_mut()))?;
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
     g.runtime_instance = runtime_instance;
@@ -3710,11 +3706,11 @@ pub(crate) fn boot(
     };
     g.dma = dma.map_err(|e| {
         error(pci, b"DMA context\0", e.0 as u64, 0, 0, 0);
-        (e.0, false, 0)
+        (e.0, false, 0, ptr::null_mut())
     })?;
     g.dma_open = true;
-    // Turing turns bus mastering on only once FWSEC-FRTS is about to run (`fwsec_frts`), so a refusal before it
-    // leaves the device as it was
+    // Turing enables mastering only near FWSEC-FRTS. Retirement independently
+    // verifies mastering and transaction drain before returning owned memory.
     let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
     if !fw::is_turing(GspFirmwareChipFamily::from_boot_id(&boot_id)) {
         unsafe { nv_rs_pci_bus_master(pci, true) };
@@ -3725,11 +3721,12 @@ pub(crate) fn boot(
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         let fini = g.fini();
         let dma_leaked = !fini.dma_closed;
-        if dma_leaked {
-            // system memory kept on purpose (the falcons were not confirmed stopped): leak the state
-            let _ = h.into_raw();
-        }
-        return Err((e, dma_leaked, fini.pending_hbm_baseline));
+        let retained = if dma_leaked {
+            h.into_raw()
+        } else {
+            ptr::null_mut()
+        };
+        return Err((e, dma_leaked, fini.pending_hbm_baseline, retained));
     }
     Ok(h)
 }

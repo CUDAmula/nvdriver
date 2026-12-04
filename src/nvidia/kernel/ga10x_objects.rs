@@ -313,17 +313,17 @@ impl SysPool {
         );
     }
     #[inline(never)]
-    pub fn close(&mut self) {
+    /// # Safety
+    /// Every hardware user of this private pool is stopped and PCI DMA has
+    /// been drained. Native client/peer memory is not owned by this pool.
+    pub unsafe fn close_after_dma_stop(&mut self) -> bool {
         if !self.open {
-            return;
+            return true;
         }
-        let (chunks, dma) = (&mut self.chunks, &mut self.dma);
-        for c in chunks.iter_mut() {
-            c.free(dma);
-        }
-        if self.dma.close_in_place().is_ok() {
+        if unsafe { self.dma.force_close() }.is_ok() {
             self.open = false;
         }
+        !self.open
     }
 }
 
@@ -2255,32 +2255,4 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
             vas_release(g, i);
         }
     }
-}
-
-/// The GPU's GSP-RM session ends: all kernel-side object state goes.
-#[inline(never)]
-pub(crate) fn release_all(g: &mut Ga10xGpu) {
-    for i in 0..MAX_CHAN {
-        if g.objs.chan[i].handle != 0 {
-            chan_release(g, i);
-        }
-    }
-    for i in 0..MAX_TSG {
-        if g.objs.tsg[i].handle != 0 {
-            tsg_release(g, i);
-        }
-    }
-    for i in 0..MAX_SHARE {
-        if g.objs.share[i].handle != 0 {
-            g.objs.share[i].handle = 0;
-        }
-    }
-    for i in 0..MAX_VAS {
-        if g.objs.vas[i].handle != 0 {
-            vas_release(g, i);
-        }
-    }
-    let fecs = g.gr_global_pa[9];
-    g.sys.free(fecs, g.gr_global_size[9]);
-    g.gr_global_pa[9] = 0;
 }

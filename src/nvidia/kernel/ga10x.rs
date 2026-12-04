@@ -1229,41 +1229,29 @@ impl Ga10xGpu {
         }
     }
 
-    /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
-    /// Returns `(clean_teardown, pending_hbm_baseline)`: `clean_teardown` is `true` only when
-    /// Returns `(dma_leaked, pending_hbm_baseline)` so callers distinguish unstopped DMA from
-    /// recoverable HBM baseline restore failures.
+    /// Stop firmware and drain PCI DMA before releasing private backing. On
+    /// failure the caller must keep this complete object, including its pools.
+    /// Returns `(dma_retained, pending_hbm_baseline)`.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
         crate::ga10x_events::stop(self);
-        crate::ga10x_objects::release_all(self);
-        for i in [3usize, 4, 5, 6, 10, 11] {
-            let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
-            self.mem.free(pa, sz);
-        }
-        self.mem.fini();
-        let mut dma_leaked = false;
         let mut pending_hbm_baseline = 0u32;
         if !self.gsp.is_null() {
             let gsp = unsafe { &mut *self.gsp };
             let fini = gsp.fini();
-            if fini.dma_closed {
-                // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
-                self.sys.close();
-                drop(unsafe { Heap::from_raw(self.gsp) });
-            } else {
-                dma_leaked = true;
+            pending_hbm_baseline = fini.pending_hbm_baseline;
+            if !fini.dma_closed {
                 ga10x_gsp::error(
                     self.pci,
-                    b"GSP-RM not confirmed stopped: its system memory is kept and slot quarantined\0",
+                    b"GSP-RM retirement incomplete: complete GPU backing is retained\0",
                     0,
                     0,
                     0,
                     0,
                 );
+                return (true, pending_hbm_baseline);
             }
             if fini.pending_hbm_baseline != 0 {
-                pending_hbm_baseline = fini.pending_hbm_baseline;
                 ga10x_gsp::error(
                     self.pci,
                     b"GA100 HBM baseline restore failed: retaining baseline and quarantining slot\0",
@@ -1273,11 +1261,19 @@ impl Ga10xGpu {
                     0,
                 );
             }
-            self.gsp = ptr::null_mut();
         }
+        // All private object buffers belong to SysPool or the reserved VRAM
+        // arena. Do not walk/unmap page tables after firmware teardown may
+        // have invalidated their contents; retire whole ownership instead.
+        if !unsafe { self.sys.close_after_dma_stop() } {
+            return (true, pending_hbm_baseline);
+        }
+        self.mem.fini();
+        drop(unsafe { Heap::from_raw(self.gsp) });
+        self.gsp = ptr::null_mut();
         ga10x_gsp::free(self.scratch);
         self.scratch = ptr::null_mut();
-        (dma_leaked, pending_hbm_baseline)
+        (false, pending_hbm_baseline)
     }
 }
 
@@ -1443,9 +1439,18 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         }
         // This reserved runtime slot is unique until firmware has stopped. It
         // is the GSP instance, not the PCI ID or a later client-attach index.
-        g.gsp = ga10x_gsp::boot(pci, runtime_instance as u32)
-            .inspect_err(|_| ga10x_gsp::free(g.scratch))?
-            .into_raw();
+        match ga10x_gsp::boot(pci, runtime_instance as u32) {
+            Ok(gsp) => g.gsp = gsp.into_raw(),
+            Err((error, dma_retained, pending_hbm, retained)) => {
+                g.gsp = retained;
+                if dma_retained {
+                    slot.gpu.store(h.into_raw(), Ordering::Relaxed);
+                } else {
+                    ga10x_gsp::free(g.scratch);
+                }
+                return Err((error, dma_retained, pending_hbm));
+            }
+        }
         if let Err(e) = g.boot_rm() {
             ga10x_gsp::error(
                 pci,
@@ -1456,6 +1461,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
                 0,
             );
             let (dma_leaked, pending_hbm) = g.teardown();
+            if dma_leaked {
+                slot.gpu.store(h.into_raw(), Ordering::Relaxed);
+            }
             return Err((e, dma_leaked, pending_hbm));
         }
         Ok(h.into_raw())
@@ -1557,7 +1565,11 @@ pub(crate) fn end(gpu_id: u32) {
                 pci_raw = h.get().pci;
                 dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
                 (dma_leaked, pending_hbm) = h.get().teardown();
-                drop(h);
+                if dma_leaked {
+                    s.gpu.store(h.into_raw(), Ordering::Release);
+                } else {
+                    drop(h);
+                }
             }
             if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
                 // One final direct BAR0 retry before releasing the device; clear quarantine if verified.
