@@ -25,7 +25,7 @@ use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
 use nv_rs_core::gpu::gsp_sequencer::Command;
-use nv_rs_core::gpu::{fsp, gmcapi};
+use nv_rs_core::gpu::{fsp, gmcapi, gmcapi_boot};
 
 unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -104,6 +104,15 @@ impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo {
             return Err(nv_rs_abi::NvStatus(0x40));
         }
         Ok(())
+    }
+}
+
+impl gmcapi_boot::BootIo for PciRegIo {
+    fn now_us(&self) -> u64 {
+        now_ns() / 1000
+    }
+    fn delay_us(&mut self, us: u32) {
+        unsafe { nv_rs_os_sleep_us(us) };
     }
 }
 
@@ -481,6 +490,8 @@ pub(crate) struct Ga10xGsp {
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
+    /// Latest R620 notification only; does not implement GC6/power-state restore.
+    gmc_resume_flags: Option<u64>,
     /// Saved GA100 factory HBM2e `HbmCoeff` when `ga100_hbm_ndiv` tuned the PLL (`0` = untouched).
     ga100_hbm_baseline: u32,
     seq_mismatch: u32,
@@ -1839,8 +1850,16 @@ impl Ga10xGsp {
                 }
                 Some(QueueReply::Gmc { bytes }) => {
                     let elem = unsafe { core::slice::from_raw_parts(self.elem, bytes) };
+                    let message = gmcapi::parse_element(elem).map_err(|_| EIO)?;
+                    if !gmcapi::is_response(message.command) {
+                        self.gmc_event(bytes)?;
+                        continue;
+                    }
                     let reply = gmcapi::response_for(elem, command, seq, response.len() as u32)
-                        .map_err(|_| EIO)?;
+                        .map_err(|_| {
+                            self.running = false;
+                            EIO
+                        })?;
                     if reply.union_field != 0 {
                         self.error(
                             b"GMCAPI status (command, status, sequence)\0",
@@ -1959,16 +1978,12 @@ impl Ga10xGsp {
             // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
             let m = match self.recv(left) {
                 Ok(Some(QueueReply::Rpc(m))) => m,
-                Ok(Some(QueueReply::Gmc { .. })) => {
-                    self.error(
-                        b"unexpected GMCAPI reply while waiting for RPC\0",
-                        u64::from(function),
-                        u64::from(seq),
-                        0,
-                        0,
-                    );
-                    self.running = false;
-                    return Err(EIO);
+                Ok(Some(QueueReply::Gmc { bytes })) => {
+                    if let Err(e) = self.gmc_event(bytes) {
+                        self.mark_stale(function, seq);
+                        return Err(e);
+                    }
+                    continue;
                 }
                 Ok(None) => continue,
                 Err(e) => {
@@ -2023,6 +2038,76 @@ impl Ga10xGsp {
             }
         }
     }
+    /// All GSP -> CPU GMCAPI requests are fire-and-forget. They may interrupt
+    /// either an ordinary RPC or GSP_INIT. Never treat them as its response.
+    #[inline(never)]
+    fn gmc_event(&mut self, bytes: usize) -> Result<(), i32> {
+        let elem = unsafe { core::slice::from_raw_parts(self.elem, bytes) };
+        let result = (|| {
+            let message = gmcapi::parse_element(elem).map_err(fw_errno)?;
+            let event = gmcapi_boot::parse_event(message, self.turing()).map_err(fw_errno)?;
+            self.note(
+                b"GMCAPI event (command, bytes, sequence)\0",
+                u64::from(message.command),
+                message.payload.len() as u64,
+                message.sequence,
+                0,
+            );
+            match event {
+                gmcapi_boot::Event::Generic(_) | gmcapi_boot::Event::Hs(_) => {
+                    // Exact selected-release generic loader and descriptor appVersion.
+                    let loader = include_bytes!("../src/gpu/ucode/620.85.02/falcon_bl_tu102.bin");
+                    let desc: &[u8] = if self.turing() {
+                        include_bytes!("../src/gpu/ucode/620.85.02/gsp_rm_boot_tu102.desc.bin")
+                    } else {
+                        include_bytes!("../src/gpu/ucode/620.85.02/gsp_rm_boot_ga102.desc.bin")
+                    };
+                    let app_version = fw::rd32(desc, 28).map_err(fw_errno)?;
+                    gmcapi_boot::execute(
+                        &mut PciRegIo(self.pci),
+                        self.turing(),
+                        event,
+                        self.libos.addr(),
+                        app_version,
+                        &loader[..FALCON_BL_CODE_SIZE as usize],
+                        FALCON_BL_START_TAG,
+                    )
+                    .map_err(|s| if s.0 == 0x65 { ETIMEDOUT } else { EIO })?;
+                }
+                gmcapi_boot::Event::ResumeDone(flags) => {
+                    self.gmc_resume_flags = Some(flags);
+                    self.note(
+                        b"GMCAPI resume-done flags; GC6 restore not implemented\0",
+                        flags,
+                        0,
+                        0,
+                        0,
+                    );
+                    // Record the notification like the vendor handler. The
+                    // surrounding cold-boot runtime still has no GC6 restore.
+                }
+                gmcapi_boot::Event::MmuFaultQueued => {
+                    self.error(b"GMCAPI: MMU fault queued; transport stopped\0", 0, 0, 0, 0);
+                    // No UVM shadow fault-buffer consumer exists in this driver.
+                    // Do not swallow a new-format fault or claim it recovered.
+                    return Err(EIO);
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.running = false;
+            self.error(
+                b"GMCAPI event failed; transport stopped\0",
+                e as u64,
+                0,
+                0,
+                0,
+            );
+        }
+        result
+    }
+
     #[inline(never)]
     fn event(&mut self, m: &fw::RpcReply) -> Result<(), i32> {
         let n = m.payload_len();
