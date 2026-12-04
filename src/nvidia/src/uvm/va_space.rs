@@ -225,7 +225,9 @@ pub trait Backend {
         base: u64,
         length: u64,
     ) -> Result<NvStatus, Unavailable>;
-    /// `nvUvmInterfaceRetainChannel`.
+    /// `nvUvmInterfaceRetainChannel`. Success transfers a valid token to portable
+    /// ownership. On error without a successful token, the backend retains any
+    /// partially acquired objects in its own VA-cleanup records.
     fn retain_channel(
         &mut self,
         gpu_va_space: u64,
@@ -254,7 +256,20 @@ pub trait Backend {
         resource: &ChannelResource,
         va: u64,
     ) -> Result<NvStatus, Unavailable>;
+    /// Map through the exact retained channel lease. Native backends must save
+    /// possibly-visible mapping ownership before publication, including on error.
+    /// The default preserves backends whose resource identities already suffice.
+    fn map_channel_resource_for(
+        &mut self,
+        _channel: u64,
+        gpu_va_space: u64,
+        resource: &ChannelResource,
+        va: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        self.map_channel_resource(gpu_va_space, resource, va)
+    }
     /// Teardown of a channel resource mapping whose last user left.
+    /// Ok confirms full retirement/invalidation; Err retains retryable ownership.
     fn unmap_channel_resource(
         &mut self,
         gpu_va_space: u64,
@@ -263,6 +278,8 @@ pub trait Backend {
     ) -> Result<(), Unavailable>;
     /// `uvm_parent_gpu_add_user_channel` and `bind_channel_resources`
     /// (`BindChannelResources` with one (resource id, VA) pair per buffer).
+    /// An error may still have published a bind. Save staged ownership before
+    /// RPC; keep this exact token stoppable until checked cleanup completes.
     fn bind_channel(
         &mut self,
         channel: u64,
@@ -273,6 +290,8 @@ pub trait Backend {
     /// whether anything confirms that the channel stopped.
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable>;
     /// The deferred channel free: fault buffer flush and `ReleaseChannel`.
+    /// Err retains the exact token and completed native/firmware retirement
+    /// progress; another call must not release already-retired references again.
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable>;
     /// `uvm_mem_alloc` of zeroed system memory and its kernel CPU mapping.
     fn semaphore_pool_alloc(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable>;
@@ -467,6 +486,17 @@ struct Gpu {
     system_wide_atomics_enabled: bool,
 }
 
+/// Failed registration remains owned but is never publicly registered. Binding
+/// means the call may have published even if it returned an error. Stopped is
+/// durable proof for that pending attempt, not permission to rebind its token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChannelRegistration {
+    Pending,
+    Binding,
+    Stopped,
+    Registered,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Channel {
     gpu: u8,
@@ -478,6 +508,11 @@ struct Channel {
     resource_count: usize,
     /// A completed decrement must not run twice if a later unmap/release fails.
     retired_ranges: u16,
+    /// Existing shared mappings and new map attempts, recorded before the call.
+    mapped_ranges: u16,
+    registration: ChannelRegistration,
+    /// Prevent new users from borrowing a range after failed partial teardown.
+    cleanup_started: bool,
 }
 
 /// `uvm_va_space_mm_t::state`.
@@ -592,7 +627,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     pub fn registered_channels(&self) -> usize {
-        self.channels.iter().flatten().count()
+        self.channels
+            .iter()
+            .flatten()
+            .filter(|c| c.registration == ChannelRegistration::Registered)
+            .count()
     }
 
     /// `uvm_va_range_find`: the range containing `address`.
@@ -1099,19 +1138,25 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(());
         };
         for index in 0..C {
-            let Some(channel) = self.channels[index]
-                .as_ref()
-                .filter(|channel| channel.gpu == gpu)
-                .map(|channel| channel.token)
-            else {
+            let Some(channel) = self.channels[index].filter(|channel| channel.gpu == gpu) else {
                 continue;
             };
-            let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
-            if stop == ChannelStop::Unconfirmed {
-                self.hold_unstopped(backend, gpu)?;
+            if channel.registration != ChannelRegistration::Registered {
+                self.stop_failed_registration(backend, index)?;
+            } else {
+                let stop =
+                    backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
+                if stop == ChannelStop::Unconfirmed {
+                    self.hold_unstopped(backend, gpu)?;
+                }
             }
         }
         let keep = self.unstopped_gpus >> gpu & 1 != 0;
+        if keep {
+            // Transfer whole-tree custody before discarding any channel/range
+            // records. A failed handoff must remain discoverable on VA/file retry.
+            backend.keep_gpu_va_space(token)?;
+        }
         for index in 0..C {
             if self.channels[index]
                 .as_ref()
@@ -1149,7 +1194,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if keep {
             self.unstopped_gpus &= !(1 << gpu);
-            backend.keep_gpu_va_space(token)?;
         } else {
             backend.destroy_gpu_va_space(token)?;
         }
@@ -1599,6 +1643,25 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some((gpu, token)) = self.gpu_with_va_space(&uuid(block, 0)) else {
             return Ok(status::INVALID_DEVICE);
         };
+        // Reserve capacity before retain: there must always be room to save a
+        // successful backend token, even if validation or its release then fails.
+        if self
+            .channels
+            .iter()
+            .flatten()
+            .any(|c| c.client == rm.client && c.object == rm.object)
+        {
+            return Ok(status::INVALID_CHANNEL);
+        }
+        if self.channels.iter().flatten().any(|c| {
+            c.gpu == gpu.id
+                && (c.registration != ChannelRegistration::Registered || c.cleanup_started)
+        }) {
+            return Ok(status::INVALID_STATE);
+        }
+        let Some(slot) = self.channels.iter().position(Option::is_none) else {
+            return Ok(status::NO_MEMORY);
+        };
         let mut info = ChannelInfo {
             token: 0,
             runlist_id: 0,
@@ -1616,9 +1679,21 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if retain_status != status::OK {
             return Ok(retain_status);
         }
+        self.channels[slot] = Some(Channel {
+            gpu: gpu.id,
+            client: rm.client,
+            object: rm.object,
+            token: info.token,
+            ranges: [0; MAX_CHANNEL_RESOURCES],
+            resource_count: 0,
+            retired_ranges: 0,
+            mapped_ranges: 0,
+            registration: ChannelRegistration::Pending,
+            cleanup_started: false,
+        });
         let count = info.resource_count;
         if count > MAX_CHANNEL_RESOURCES {
-            backend.release_channel(info.token)?;
+            self.cleanup_failed_registration(backend, slot)?;
             return Err(Unavailable(
                 "the backend reported more channel resources than RM has",
             ));
@@ -1635,7 +1710,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         for resource in resources.iter_mut() {
             resource.alignment = resource.alignment.max(resource.page_size);
             if resource.page_size != 0 {
-                resource.size = resource.size.div_ceil(resource.page_size) * resource.page_size;
+                match resource.size.checked_next_multiple_of(resource.page_size) {
+                    Some(size) => resource.size = size,
+                    None => result = status::INVALID_ADDRESS,
+                }
             }
         }
         for sorted in 1..count {
@@ -1646,29 +1724,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 position -= 1;
             }
         }
-        // uvm_register_channel_under_write.
-        if result == status::OK
-            && self
-                .channels
-                .iter()
-                .flatten()
-                .any(|channel| channel.client == rm.client && channel.object == rm.object)
-        {
-            result = status::INVALID_CHANNEL;
-        }
-        let slot = self.channels.iter().position(Option::is_none);
-        if result == status::OK && slot.is_none() {
-            result = status::NO_MEMORY;
-        }
-        let mut channel = Channel {
-            gpu: gpu.id,
-            client: rm.client,
-            object: rm.object,
-            token: info.token,
-            ranges: [0; MAX_CHANNEL_RESOURCES],
-            resource_count: 0,
-            retired_ranges: 0,
-        };
         let mut created = [false; MAX_CHANNEL_RESOURCES];
         if result == status::OK && count > 0 {
             let end = base + length - 1;
@@ -1682,68 +1737,108 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
                 match self.channel_range(gpu.id, &info, resource, base, end) {
                     Ok((start, new)) => {
+                        let channel = self.channels[slot].as_mut().unwrap();
                         channel.ranges[index] = start;
                         created[index] = new;
+                        // An alias of a reservation made by this same attempt
+                        // is not yet a known mapping. A map attempt below marks
+                        // every alias before the backend can publish anything.
+                        if !new && !(0..index).any(|i| created[i] && channel.ranges[i] == start) {
+                            channel.mapped_ranges |= 1u16 << index;
+                        }
                         channel.resource_count = index + 1;
                     }
                     Err(failure) => result = failure,
                 }
             }
         }
-        if result == status::OK {
-            result = Self::map_and_bind_channel(
-                backend,
-                token,
-                &info,
-                &channel.ranges[..count],
-                &created[..count],
-            )?;
+        let result = if result == status::OK {
+            self.map_and_bind_channel(backend, token, &info, slot, &created[..count])
+        } else {
+            Ok(result)
+        };
+        if result == Ok(status::OK) {
+            self.channels[slot].as_mut().unwrap().registration = ChannelRegistration::Registered;
+            return result;
         }
-        if let (true, Some(slot)) = (result == status::OK, slot) {
-            self.channels[slot] = Some(Channel {
-                gpu: channel.gpu,
-                client: channel.client,
-                object: channel.object,
-                token: channel.token,
-                ranges: [0; MAX_CHANNEL_RESOURCES],
-                resource_count: channel.resource_count,
-                retired_ranges: 0,
-            });
-            if let Some(dst) = self.channels[slot].as_mut() {
-                for i in 0..channel.resource_count {
-                    dst.ranges[i] = channel.ranges[i];
-                }
-            }
-            return Ok(status::OK);
-        }
-        // Error paths: drop the range references taken above and the retained channel.
-        self.release_channel_ranges(backend, &channel)?;
-        backend.release_channel(info.token)?;
-        Ok(result)
+        // Preserve the original map/bind error when cleanup succeeds. Cleanup
+        // failures leave this non-public record for VA/file teardown, never a
+        // stack-local token lost by an early `?`.
+        self.cleanup_failed_registration(backend, slot)?;
+        result
     }
 
-    /// Out-of-line helper keeping `bindings` off `register_channel`'s stack frame.
+    /// Out-of-line helper keeping bindings off register_channel's stack frame.
     #[inline(never)]
     fn map_and_bind_channel(
+        &mut self,
         backend: &mut impl Backend,
         token: u64,
         info: &ChannelInfo,
-        ranges: &[u64],
+        slot: usize,
         created: &[bool],
     ) -> Result<NvStatus, Unavailable> {
-        let count = ranges.len();
-        let mut result = status::OK;
+        let count = info.resource_count;
         let mut bindings = [(0u32, 0u64); MAX_CHANNEL_RESOURCES];
         for (index, resource) in info.resources[..count].iter().enumerate() {
-            bindings[index] = (resource.id, ranges[index]);
-            if created[index] && result == status::OK {
-                result = backend.map_channel_resource(token, resource, ranges[index])?;
+            let channel = self.channels[slot].as_mut().unwrap();
+            let va = channel.ranges[index];
+            bindings[index] = (resource.id, va);
+            if created[index] {
+                for (alias, &start) in channel.ranges[..count].iter().enumerate() {
+                    if start == va {
+                        channel.mapped_ranges |= 1u16 << alias;
+                    }
+                }
+                let result = backend.map_channel_resource_for(info.token, token, resource, va)?;
+                if result != status::OK {
+                    return Ok(result);
+                }
             }
         }
-        if result == status::OK {
-            result = backend.bind_channel(info.token, &bindings[..count])?;
+        self.channels[slot].as_mut().unwrap().registration = ChannelRegistration::Binding;
+        backend.bind_channel(info.token, &bindings[..count])
+    }
+
+    /// A failed bind may already be visible. Never infer an unbound channel from
+    /// an error reply, nor repeat STOP after release has begun retiring its token.
+    fn stop_failed_registration(
+        &mut self,
+        backend: &mut impl Backend,
+        index: usize,
+    ) -> Result<(), Unavailable> {
+        let channel = self.channels[index].as_ref().unwrap();
+        if channel.registration != ChannelRegistration::Binding {
+            return Ok(());
         }
-        Ok(result)
+        let (token, gpu) = (channel.token, channel.gpu);
+        match backend.stop_channel(token, self.user_channel_stops_are_immediate)? {
+            ChannelStop::Stopped => {
+                self.channels[index].as_mut().unwrap().registration = ChannelRegistration::Stopped;
+                Ok(())
+            }
+            ChannelStop::Unconfirmed => {
+                self.hold_unstopped(backend, gpu)?;
+                Err(Unavailable("failed registration channel stop unconfirmed"))
+            }
+        }
+    }
+
+    fn cleanup_failed_registration(
+        &mut self,
+        backend: &mut impl Backend,
+        index: usize,
+    ) -> Result<(), Unavailable> {
+        self.stop_failed_registration(backend, index)?;
+        let gpu = self.channels[index].as_ref().unwrap().gpu;
+        if self.unstopped_gpus >> gpu & 1 != 0 {
+            // VA teardown can transfer the whole unsafe tree to backend custody.
+            // Do not turn this failed ioctl into successful public registration.
+            return Err(Unavailable(
+                "failed registration retained in held GPU VA space",
+            ));
+        }
+        self.detach_channel(backend, index, false)
     }
 
     /// `create_va_range`: the range of a group's buffer is shared by its channels;
@@ -1806,39 +1901,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok((start, true))
     }
 
-    /// `destroy_va_ranges` of `uvm_user_channel_detach`.
-    fn release_channel_ranges(
-        &mut self,
-        backend: &mut impl Backend,
-        channel: &Channel,
-    ) -> Result<(), Unavailable> {
-        for &start in &channel.ranges[..channel.resource_count] {
-            let Some(index) = self.find(start) else {
-                continue;
-            };
-            let Some(mut range) = self.ranges[index] else {
-                continue;
-            };
-            let RangeKind::Channel { ref_count, .. } = &mut range.kind else {
-                continue;
-            };
-            *ref_count -= 1;
-            if *ref_count == 0 {
-                if let Some(token) = self.gpu_va_space(channel.gpu) {
-                    backend.unmap_channel_resource(
-                        token,
-                        range.start,
-                        range.end - range.start + 1,
-                    )?;
-                }
-                self.ranges[index] = None;
-            } else {
-                self.ranges[index] = Some(range);
-            }
-        }
-        Ok(())
-    }
-
     /// Records that a channel in the GPU VA space of `gpu` was not confirmed stopped
     /// ([`ChannelStop::Unconfirmed`]), as soon as the stop returns: from then on the channels
     /// of that GPU VA space stay registered and mapped (`unregister_channel`), the backend
@@ -1867,6 +1929,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         else {
             return Ok(());
         };
+        self.channels[index].as_mut().unwrap().cleanup_started = true;
         for slot in 0..count {
             let channel = self.channels[index].as_ref().unwrap();
             if channel.retired_ranges & (1u16 << slot) != 0 {
@@ -1886,7 +1949,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 .checked_sub(1)
                 .ok_or(Unavailable("channel range reference already retired"))?;
             if *ref_count == 0 {
-                if let Some(va_token) = self.gpu_va_space(gpu).filter(|_| !keep) {
+                if let Some(va_token) = self
+                    .gpu_va_space(gpu)
+                    .filter(|_| !keep && channel.mapped_ranges & (1u16 << slot) != 0)
+                {
                     backend.unmap_channel_resource(
                         va_token,
                         range.start,
@@ -1916,9 +1982,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     ) -> Result<NvStatus, Unavailable> {
         let (client, object) = (get32(block, 0x10), get32(block, 0x14));
         let Some(index) = self.channels.iter().position(|channel| {
-            channel
-                .as_ref()
-                .is_some_and(|channel| channel.client == client && channel.object == object)
+            channel.as_ref().is_some_and(|channel| {
+                channel.registration == ChannelRegistration::Registered
+                    && channel.client == client
+                    && channel.object == object
+            })
         }) else {
             return Ok(status::INVALID_CHANNEL);
         };
