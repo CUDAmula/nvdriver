@@ -1687,19 +1687,20 @@ mod tests {
             let mut words = [u64::MAX; 256];
             let used = encode_boot_system_info(&sample_si(), &options, &mut words).unwrap();
             let mut selected = false;
-            let mut values = std::vec::Vec::new();
+            let mut count = 0;
             decode(&words[..used], |key, _, value| {
                 if key == si_key::REGKEY_NAME {
                     let mut name = [0u8; 64];
                     let length = value.copy_bytes(&mut name);
                     selected = &name[..length] == b"EnableResizableBar";
                 } else if key == si_key::REGKEY_VALUE_U32 && selected {
-                    values.push(value.u32_at(0).unwrap());
+                    assert_eq!(value.u32_at(0), Some(u32::from(enabled)));
+                    count += 1;
                     selected = false;
                 }
             })
             .unwrap();
-            assert_eq!(values, [u32::from(enabled)]);
+            assert_eq!(count, 1);
             assert!(words[used..].iter().all(|&word| word == u64::MAX));
         }
     }
