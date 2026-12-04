@@ -86,6 +86,8 @@ struct ExternalMapping {
     range: MappingRange,
     memory: MemoryObject,
     owner_epoch: u64,
+    /// Cached system memory on Ampere/Ada must be invalidated on its mapping GPU.
+    cache_on_unmap: bool,
 }
 
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
@@ -288,6 +290,13 @@ impl SysmemPageTree {
         true
     }
 
+    /// Before live page-directory retirement. Verified whole-GPU DMA stop uses
+    /// release_external_backing directly, with no accesses to a stopped device.
+    fn retire_external_cache(&self) -> bool {
+        !self.external.iter().flatten().any(|map| map.cache_on_unmap)
+            || unsafe { rmapi_node::evict_gpu_cache(self.gpu_id, self.epoch, false) }
+    }
+
     /// R620 external maps have one page size. Preflight all splits before PTE
     /// writes; a middle split needs another allocation pin before mutation.
     fn unmap_external_range(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
@@ -310,6 +319,11 @@ impl SysmemPageTree {
                 return Err(Unavailable(
                     "external map belongs to a different GPU runtime",
                 ));
+            }
+            if map.cache_on_unmap
+                && !unsafe { rmapi_node::evict_gpu_cache(self.gpu_id, self.epoch, false) }
+            {
+                return Err(Unavailable("external cache invalidation failed"));
             }
             // Reserve the right-hand record and its pin before clearing PTEs.
             // Even a failed invalidate leaves both fragments owned and tracked.
@@ -1360,6 +1374,9 @@ impl Backend for KernelUvmBackend {
                 "page tree no longer names its original RM address space",
             ));
         }
+        if !tree.retire_external_cache() {
+            return Err(Unavailable("page-tree cache retirement failed"));
+        }
         let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
         // When UNSET fails on any build (not only GA10x), GPU channels or deferred
         // `vma_closed` drains may still rely on this tree to flush pending translations
@@ -1457,6 +1474,16 @@ impl Backend for KernelUvmBackend {
         if is_video && owner_gpu != tree.gpu_id && enabled_peers & (1u32 << owner.minor) == 0 {
             return Ok(status::INVALID_DEVICE);
         }
+        // Keep this consistent with map_external_pages: peer VRAM is forced
+        // uncached; local VRAM requires neither of these sysmem operations.
+        let (_, cached) =
+            mmu_v2::decode_external_attrs(attributes.mapping_type, attributes.caching_type, false);
+        let (cache_on_map, cache_on_unmap) = match unsafe {
+            rmapi_node::uvm_external_cache_policy(tree.gpu_id, !is_video && cached)
+        } {
+            Ok(policy) => policy,
+            Err(st) => return Ok(st),
+        };
         let object = match unsafe { rmapi_node::retain_uvm_memory(memory.client, memory.object) } {
             Ok(object) => object,
             Err(st) => return Ok(st),
@@ -1465,12 +1492,17 @@ impl Backend for KernelUvmBackend {
             range,
             memory: object,
             owner_epoch,
+            cache_on_unmap,
         });
         let mut st = if offset
             .checked_add(length)
             .is_none_or(|end| end > object.size)
         {
             status::INVALID_ARGUMENT
+        } else if cache_on_map
+            && !unsafe { rmapi_node::evict_gpu_cache(tree.gpu_id, tree.epoch, false) }
+        {
+            status::INVALID_STATE
         } else {
             map_external_pages(tree, slot, memory, offset, attributes)
         };
@@ -2579,7 +2611,7 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         for tree in trees.iter_mut() {
             if tree.active {
-                if !tree.release_external_backing() {
+                if !tree.retire_external_cache() || !tree.release_external_backing() {
                     return;
                 }
                 tree.destroy();

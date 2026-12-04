@@ -686,6 +686,39 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
     }
 }
 
+/// R620 selects cache maintenance at map on Turing, at unmap on Ampere/Ada.
+/// This covers non-coherent x86 sysmem; peer mappings currently force uncached.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_external_cache_policy(
+    gpu_id: u32,
+    cached: bool,
+) -> Result<(bool, bool), nv_rs_abi::NvStatus> {
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    use nv_rs_core::rmapi::status;
+    if !cached {
+        return Ok((false, false));
+    }
+    let node = unsafe { RMAPI_NODE_PTR.as_ref() }.ok_or(status::INVALID_STATE)?;
+    let facts = node.gpus.facts(gpu_id).ok_or(status::INVALID_DEVICE)?;
+    match ArchFamily::from_boot42_arch(facts.arch()[0] >> 4) {
+        Some(ArchFamily::Turing) => Ok((true, false)),
+        Some(ArchFamily::Ampere | ArchFamily::Ada) => Ok((false, true)),
+        Some(
+            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal | ArchFamily::Volta,
+        ) => Ok((false, false)),
+        _ => Err(status::NOT_SUPPORTED),
+    }
+}
+
+/// Caller holds RM then UVM. A missing/different runtime is not cache completion.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn evict_gpu_cache(gpu_id: u32, epoch: u64, peer: bool) -> bool {
+    if !uvm_flush_epoch_matches(gpu_id, epoch) {
+        return false;
+    }
+    crate::gsp_route::ga10x_cache_evict(gpu_id, peer).unwrap_or(false)
+}
+
 /// Validate a UVM address space against its actual RM GPU and shared identity.
 /// Returns (identity, already has a page directory). Caller holds the RM lock.
 #[cfg(not(nv_rs_edu_guest))]

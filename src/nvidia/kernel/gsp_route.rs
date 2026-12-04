@@ -2769,6 +2769,22 @@ pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
         .filter(|d| *d != 0)
 }
 
+/// Cache maintenance for an admitted or retiring live GSP runtime. The private
+/// barrier control is the R620 kbusSendSysmembarSingle_KERNEL path. Reject every
+/// failed/incomplete reply before touching cache registers.
+pub(crate) fn ga10x_cache_evict(gpu: u32, peer: bool) -> Option<bool> {
+    let g = ga10x::get(gpu)?;
+    if g.mem.v3 {
+        return Some(false);
+    }
+    let client = g.mem.info.client;
+    let subdevice = g.mem.info.subdevice;
+    if g.rm_control(client, subdevice, 0x2080_0a70, &mut []) != Ok(0) {
+        return Some(false);
+    }
+    Some(g.mem.cache_evict(peer).is_ok())
+}
+
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
 pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
     let g = ga10x::get(gpu)?;

@@ -37,7 +37,7 @@ def main():
     sources.extend([vendor.resolve(), status_header.resolve()])
     names = ['map_peer_bar1', 'write_external_pte', 'map_external_pages', 'free_children', 'nv_rs_uvm_retire_gpu_locked', 'retain_gpu_registration', 'release_gpu_registration', 'finish_file_gpu_registrations', 'registered_gpu', 'disable_registered_peer_access', 'alloc_tree']
     methods = ['map_external', 'unmap_external', 'retain_gpu', 'release_gpu', 'disable_peer_access', 'create_gpu_va_space', 'set_page_directory', 'destroy_gpu_va_space']
-    rm_names = ['retain_uvm_memory', 'clone_uvm_memory', 'release_uvm_memory', 'visit_video_range', 'lookup_memory', 'uvm_gpu_epoch', 'uvm_flush_epoch_matches', 'uvm_external_space']
+    rm_names = ['retain_uvm_memory', 'clone_uvm_memory', 'release_uvm_memory', 'visit_video_range', 'lookup_memory', 'uvm_gpu_epoch', 'uvm_flush_epoch_matches', 'uvm_external_space', 'uvm_external_cache_policy', 'evict_gpu_cache']
     with tempfile.TemporaryDirectory(prefix='external-mapping-') as td:
         td = Path(td)
         vendor_code = vendor.read_text()
@@ -122,7 +122,7 @@ int main(void) {
     receipt = dict(passed=True, output=output.strip(), production_functions=names+methods+rm_names,
                    vendor_location_cases=16, vendor_function='actual R620 set_ext_gpu_map_location body; GPU/registration lookup boundaries scripted; fabric/EGM excluded',
                    production_impl='complete SysmemPageTree and KernelVec; linked native memory Table and MappingRange',
-                   boundaries='Scripted PCI/BAR1, MMIO flush, DMA translation and OS pages. Includes incoming-map/kept-tree retirement with runtime epochs, file-owner lookup, duplicate GPU references and file-scoped unregister/abandonment. No hardware, concurrency or complete GPU-removal proof.',
+                   boundaries='Scripted PCI/BAR1, cache/TLB completion, DMA translation, native VA metadata and OS pages. Includes incoming-map/kept-tree retirement with runtime epochs, file-owner lookup, duplicate GPU references, file-scoped unregister/abandonment and actual architecture cache policy. Turing cached-sysmem map, Ampere unmap/split/directory failure retention/retry, and post-stop bypass are exercised. No hardware, concurrency or complete GPU-removal proof.',
                    sources=[dict(path=str(p), bytes=p.stat().st_size, sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in sources])
     args.output.write_text(json.dumps(receipt, indent=2)+'\n')
     print(output, end='')

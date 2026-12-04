@@ -28,6 +28,7 @@ struct World {
     events: Vec<&'static str>,
     allocations: HashMap<usize, usize>,
     flush_fail: bool,
+    cache_fail: bool,
     pin_fail: bool,
     vector_fail: bool,
     dma_fail_at: Option<u64>,
@@ -94,6 +95,8 @@ impl MockGpus {
             1 | 3 => 0x166000a1,
             2 => 0x174000a1,
             4 => 0x130000a1,
+            5 => 0x190000a1,
+            6 => 0x180000a1,
             _ => return None,
         };
         Some(nv_rs_core::rmapi::gpu::GpuFacts::new(boot0, 0, 0, 0))
@@ -198,6 +201,15 @@ mod rmapi_node {
 }
 mod gsp_route {
     use super::*;
+    pub fn ga10x_cache_evict(gpu: u32, peer: bool) -> Option<bool> {
+        assert!(!peer, "current external peer PTEs are uncached");
+        event(if gpu == 1 {
+            "cache-turing"
+        } else {
+            "cache-ampere"
+        });
+        Some(!WORLD.with(|w| w.borrow().cache_fail))
+    }
     pub fn ga10x_kind(_: u32, p: u64) -> u64 {
         p
     }
@@ -341,6 +353,9 @@ fn attrs() -> MappingAttributes {
     }
 }
 fn with_tree(video: bool, run: impl FnOnce(&mut SysmemPageTree, &mut Node)) {
+    with_tree_on(video, 1, run);
+}
+fn with_tree_on(video: bool, gpu: u32, run: impl FnOnce(&mut SysmemPageTree, &mut Node)) {
     WORLD.with(|w| *w.borrow_mut() = World::default());
     let mut node = Node {
         gpus: MockGpus,
@@ -354,7 +369,7 @@ fn with_tree(video: bool, run: impl FnOnce(&mut SysmemPageTree, &mut Node)) {
         RMAPI_NODE_PTR = &mut node;
         CURRENT_TREE = &mut tree;
     }
-    assert!(tree.init(1, 1));
+    assert!(tree.init(1, gpu));
     assert_eq!(retain_gpu_registration(0, 1, 11), status::OK);
     assert_eq!(retain_gpu_registration(1, 2, 12), status::OK);
     assert_eq!(unsafe { rmapi_node::uvm_gpu_epoch(0) }, Ok(0));
@@ -367,6 +382,7 @@ fn with_tree(video: bool, run: impl FnOnce(&mut SysmemPageTree, &mut Node)) {
     WORLD.with(|w| {
         let mut w = w.borrow_mut();
         w.flush_fail = false;
+        w.cache_fail = false;
         w.vector_fail = false;
         w.pin_fail = false;
     });
@@ -975,7 +991,175 @@ fn check_vendor_location_policy() {
     }
 }
 
+fn check_external_cache() {
+    let mut cached = attrs();
+    cached.caching_type = 2;
+    for gpu in [1, 2] {
+        with_tree_on(true, gpu, |tree, _| {
+            WORLD.with(|w| w.borrow_mut().cache_fail = true);
+            assert_eq!(
+                Backend.map_external(1, &request(), PAGE_2M, PAGE_2M, 0, &cached, u32::MAX),
+                Ok(status::OK)
+            );
+            assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_2M), Ok(status::OK));
+            assert!(!events().iter().any(|e| e.starts_with("cache-")));
+        });
+    }
+    with_tree(false, |tree, _| {
+        for (gpu, policy) in [
+            (1, (true, false)),
+            (2, (false, true)),
+            (4, (false, false)),
+            (5, (false, true)),
+        ] {
+            assert_eq!(
+                unsafe { rmapi_node::uvm_external_cache_policy(gpu, true) },
+                Ok(policy)
+            );
+            assert_eq!(
+                unsafe { rmapi_node::uvm_external_cache_policy(gpu, false) },
+                Ok((false, false))
+            );
+        }
+        assert_eq!(
+            unsafe { rmapi_node::uvm_external_cache_policy(6, true) },
+            Err(status::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            unsafe { rmapi_node::uvm_external_cache_policy(999, true) },
+            Err(status::INVALID_DEVICE)
+        );
+        let before = events();
+        assert!(!unsafe { rmapi_node::evict_gpu_cache(1, 999, false) });
+        assert_eq!(events(), before);
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M, PAGE_4K, 0, &cached, u32::MAX),
+            Ok(status::OK)
+        );
+        let trace = events();
+        assert!(
+            trace.iter().position(|e| *e == "cache-turing").unwrap()
+                < trace.iter().position(|e| *e == "pte").unwrap()
+        );
+        WORLD.with(|w| w.borrow_mut().events.clear());
+        assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_4K), Ok(status::OK));
+        assert!(!events().contains(&"cache-turing"));
+    });
+    // Map failure never publishes a live PTE; a failed rollback remains tracked.
+    for rollback_fails in [false, true] {
+        with_tree(false, |tree, node| {
+            WORLD.with(|w| {
+                let mut w = w.borrow_mut();
+                w.cache_fail = true;
+                w.flush_fail = rollback_fails;
+            });
+            let result =
+                Backend.map_external(1, &request(), PAGE_2M, PAGE_4K, 0, &cached, u32::MAX);
+            if rollback_fails {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result, Ok(status::INVALID_STATE));
+            }
+            assert_eq!(
+                tree.external.iter().flatten().count(),
+                usize::from(rollback_fails)
+            );
+            let obj = node.classes.memory.remove(1, 2).unwrap();
+            assert_eq!(
+                node.classes.memory.has_backing_ref(obj.gpu, obj.backing),
+                rollback_fails
+            );
+            assert!(!events().contains(&"pte"));
+            WORLD.with(|w| w.borrow_mut().flush_fail = false);
+            assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_4K), Ok(status::OK));
+        });
+    }
+    // Ampere failure preserves PTEs, the whole span and the original backing pin,
+    // before a middle-split reservation or a live directory removal can happen.
+    with_tree_on(false, 2, |tree, node| {
+        tree.rm_space_id = 900;
+        WORLD.with(|w| {
+            w.borrow_mut().spaces.insert((0, 1), (2, 900, true));
+        });
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M, 3 * PAGE_4K, 0, &cached, u32::MAX),
+            Ok(status::OK)
+        );
+        assert!(!events().contains(&"cache-ampere"));
+        let pte = raw_small_pte(tree, PAGE_2M + PAGE_4K);
+        let obj = node.classes.memory.remove(1, 2).unwrap();
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.cache_fail = true;
+            w.events.clear();
+        });
+        assert!(tree
+            .unmap_external_range(PAGE_2M + PAGE_4K, PAGE_4K)
+            .is_err());
+        assert_eq!(events(), ["cache-ampere"]);
+        assert_eq!(raw_small_pte(tree, PAGE_2M + PAGE_4K), pte);
+        assert_eq!(tree.external.iter().flatten().count(), 1);
+        assert!(node.classes.memory.has_backing_ref(obj.gpu, obj.backing));
+        assert!(Backend.destroy_gpu_va_space(1).is_err());
+        assert!(tree.active);
+        assert!(!events().contains(&"unset"));
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.cache_fail = false;
+            w.events.clear();
+        });
+        assert_eq!(
+            tree.unmap_external_range(PAGE_2M + PAGE_4K, PAGE_4K),
+            Ok(status::OK)
+        );
+        assert_eq!(tree.external.iter().flatten().count(), 2);
+        let trace = events();
+        assert_eq!(trace[0], "cache-ampere");
+        assert!(
+            trace.iter().position(|e| *e == "pte").unwrap()
+                < trace.iter().position(|e| *e == "flush").unwrap()
+        );
+        WORLD.with(|w| w.borrow_mut().events.clear());
+        assert_eq!(Backend.destroy_gpu_va_space(1), Ok(()));
+        let trace = events();
+        assert_eq!(trace[0], "cache-ampere");
+        assert!(
+            trace.iter().position(|e| *e == "unset").unwrap()
+                < trace.iter().position(|e| *e == "free_pages").unwrap()
+        );
+        assert_eq!(trace.iter().filter(|e| **e == "free_pages").count(), 1);
+        assert!(!node.classes.memory.has_backing_ref(obj.gpu, obj.backing));
+    });
+    // Verified whole-GPU stop already closes the DMA lifetime: no stopped MMIO.
+    with_tree_on(false, 2, |tree, node| {
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M, PAGE_4K, 0, &cached, u32::MAX),
+            Ok(status::OK)
+        );
+        let obj = node.classes.memory.remove(1, 2).unwrap();
+        unsafe {
+            (&mut *ptr::addr_of_mut!(PAGE_TREES))
+                .push(mem::replace(tree, SysmemPageTree::new()))
+                .unwrap();
+            CURRENT_TREE = ptr::null_mut();
+        }
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.cache_fail = true;
+            w.events.clear();
+        });
+        assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(2, 12, true) }, 0);
+        assert!(!events().contains(&"cache-ampere"));
+        assert!(!node.classes.memory.has_backing_ref(obj.gpu, obj.backing));
+        unsafe {
+            (&mut *ptr::addr_of_mut!(PAGE_TREES)).clear_and_free();
+            CURRENT_TREE = tree;
+        }
+    });
+}
+
 fn main() {
+    check_external_cache();
     check_vendor_location_policy();
     check_address_space_identity();
     check_mapping_eligibility();
@@ -1183,5 +1367,5 @@ fn main() {
         assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_2M), Ok(status::OK));
         WORLD.with(|w| w.borrow_mut().retiring = None);
     });
-    println!("external mapping production fixtures passed: pins, close-before-unmap, real 2M/4K walker, split, invalidate failure/retry, partial DMA/PT failure, allocation OOM, overlapping replacement, incoming graph/kept-tree retirement, runtime identity, registration retain/release/abandonment, RM VA-space aliases, peer disable and 16 actual NVIDIA location-policy cases");
+    println!("external mapping production fixtures passed: pins, close-before-unmap, real 2M/4K walker, split, invalidate failure/retry, partial DMA/PT failure, allocation OOM, overlapping replacement, incoming graph/kept-tree retirement, runtime identity, registration retain/release/abandonment, RM VA-space aliases, peer disable, 16 actual NVIDIA location-policy cases, Turing map/Ampere unmap cache ordering, failed-cache retention, and stopped-runtime cache bypass");
 }

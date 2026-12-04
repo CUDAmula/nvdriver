@@ -233,6 +233,25 @@ pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
 pub(crate) struct Regs(pub *mut c_void);
 
 impl Regs {
+    /// Cache retirement cannot treat an inaccessible register as completion.
+    pub fn rd_checked(&self, a: u32) -> Result<u32, i32> {
+        let mut value = u32::MAX;
+        let rc = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut value) };
+        if rc != 0 || value == u32::MAX {
+            Err(EIO)
+        } else {
+            Ok(value)
+        }
+    }
+
+    pub fn wr_checked(&self, a: u32, value: u32) -> Result<(), i32> {
+        if unsafe { nv_rs_pci_write32_irq(self.0, u64::from(a), value) } != 0 {
+            Err(EIO)
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn rd(&self, a: u32) -> u32 {
         let mut v = u32::MAX;
         unsafe { nv_rs_pci_read32_irq(self.0, u64::from(a), &mut v) };

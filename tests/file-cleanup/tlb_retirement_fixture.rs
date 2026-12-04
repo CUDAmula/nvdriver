@@ -317,6 +317,10 @@ mod uvm {
         fn release_external_backing(&mut self) -> bool {
             true
         }
+        fn retire_external_cache(&self) -> bool {
+            // Cache failures are exercised by the external-mapping fixture.
+            true
+        }
         fn unmap_range(&self, base: u64, len: u64) {
             event(format!("unmap:{}:{base}:{len}", self.gpu_id));
         }

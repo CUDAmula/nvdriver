@@ -43,6 +43,9 @@ const BAR1_DOORBELL_SLOT: u64 = 2 << 20;
 const VF_MMU_INVALIDATE_PDB: u32 = 0xb8_0000 + 0x30a0;
 const VF_MMU_INVALIDATE_UPDB: u32 = 0xb8_0000 + 0x30a4;
 const VF_MMU_INVALIDATE: u32 = 0xb8_0000 + 0x30b0;
+const UFLUSH_L2_FLUSH_DIRTY: u32 = 0x7_0010;
+const VF_L2_SYSMEM_INVALIDATE: u32 = 0xb8_0000 + 0xf00;
+const VF_L2_PEERMEM_INVALIDATE: u32 = 0xb8_0000 + 0xf04;
 
 /// Kernel-side video memory at the top of the client heap: a 32nd of the heap, 128 to 512 MiB (an 8 GiB Turing card
 /// keeps room for its CUDA working set; peak use measured there with llama.cpp was 11 MiB).
@@ -304,6 +307,42 @@ impl Ga10xMem {
     }
 
     // ---- TLB ----
+
+    /// R620 kmemsysDoCacheOp_GM107: trigger, then wait for both PENDING and
+    /// OUTSTANDING to clear. Transport failures and all-ones reads retain memory.
+    fn cache_operation(&self, register: u32) -> Result<(), i32> {
+        self.regs.wr_checked(register, 1)?;
+        let mut error = None;
+        let complete =
+            crate::ga10x_gsp::poll_busy(200_000, || match self.regs.rd_checked(register) {
+                Ok(value) => value & 3 == 0,
+                Err(e) => {
+                    error = Some(e);
+                    true
+                }
+            });
+        if let Some(e) = error {
+            Err(e)
+        } else if complete {
+            Ok(())
+        } else {
+            Err(ETIMEDOUT)
+        }
+    }
+
+    /// R620 GM200 cache operation with TU102 virtual-register routing, selected
+    /// for Turing/Ampere/Ada. The caller first confirms a system memory barrier.
+    pub fn cache_evict(&self, peer: bool) -> Result<(), i32> {
+        if self.v3 {
+            return Err(EINVAL);
+        }
+        if peer {
+            self.cache_operation(VF_L2_PEERMEM_INVALIDATE)
+        } else {
+            self.cache_operation(UFLUSH_L2_FLUSH_DIRTY)?;
+            self.cache_operation(VF_L2_SYSMEM_INVALIDATE)
+        }
+    }
 
     fn invalidate_wait(&self) -> Result<(), i32> {
         if crate::ga10x_gsp::poll_busy(200_000, || self.regs.rd(VF_MMU_INVALIDATE) & (1 << 31) == 0)
