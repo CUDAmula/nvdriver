@@ -476,6 +476,8 @@ struct Channel {
     /// Start of the VA range of each resource, in the module's sorted order.
     ranges: [u64; MAX_CHANNEL_RESOURCES],
     resource_count: usize,
+    /// A completed decrement must not run twice if a later unmap/release fails.
+    retired_ranges: u16,
 }
 
 /// `uvm_va_space_mm_t::state`.
@@ -1665,6 +1667,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             token: info.token,
             ranges: [0; MAX_CHANNEL_RESOURCES],
             resource_count: 0,
+            retired_ranges: 0,
         };
         let mut created = [false; MAX_CHANNEL_RESOURCES];
         if result == status::OK && count > 0 {
@@ -1704,6 +1707,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 token: channel.token,
                 ranges: [0; MAX_CHANNEL_RESOURCES],
                 resource_count: channel.resource_count,
+                retired_ranges: 0,
             });
             if let Some(dst) = self.channels[slot].as_mut() {
                 for i in 0..channel.resource_count {
@@ -1864,7 +1868,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(());
         };
         for slot in 0..count {
-            let start = self.channels[index].as_ref().unwrap().ranges[slot];
+            let channel = self.channels[index].as_ref().unwrap();
+            if channel.retired_ranges & (1u16 << slot) != 0 {
+                continue;
+            }
+            let start = channel.ranges[slot];
             let Some(range_idx) = self.find(start) else {
                 continue;
             };
@@ -1874,7 +1882,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let RangeKind::Channel { ref_count, .. } = &mut range.kind else {
                 continue;
             };
-            *ref_count -= 1;
+            *ref_count = ref_count
+                .checked_sub(1)
+                .ok_or(Unavailable("channel range reference already retired"))?;
             if *ref_count == 0 {
                 if let Some(va_token) = self.gpu_va_space(gpu).filter(|_| !keep) {
                     backend.unmap_channel_resource(
@@ -1887,12 +1897,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             } else {
                 self.ranges[range_idx] = Some(range);
             }
+            self.channels[index].as_mut().unwrap().retired_ranges |= 1u16 << slot;
+        }
+        if !keep {
+            // Failed release still owns this token; retain it for unregister/file
+            // teardown retry without repeating completed range decrements.
+            backend.release_channel(token)?;
         }
         self.channels[index] = None;
-        if keep {
-            return Ok(());
-        }
-        backend.release_channel(token)
+        Ok(())
     }
 
     /// `uvm_api_unregister_channel` -> `uvm_unregister_channel`.

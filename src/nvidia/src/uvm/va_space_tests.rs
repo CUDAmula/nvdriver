@@ -34,6 +34,7 @@ struct Mock {
     log: Vec<String>,
     fail: Option<(&'static str, NvStatus)>,
     unavailable: Option<&'static str>,
+    channel_unmap_failure: Option<u64>,
     known: Vec<[u8; 16]>,
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
@@ -267,6 +268,9 @@ impl Backend for Mock {
     ) -> Result<(), Unavailable> {
         self.log
             .push(format!("unmap_channel_resource {token:x} {va:x} {size:x}"));
+        if self.channel_unmap_failure == Some(va) {
+            return Err(Unavailable("channel resource invalidate failed"));
+        }
         Ok(())
     }
     fn bind_channel(
@@ -312,6 +316,9 @@ impl Backend for Mock {
     }
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
         self.log.push(format!("release_channel {channel:x}"));
+        if self.unavailable == Some("release_channel") {
+            return Err(Unavailable("private channel release failed"));
+        }
         Ok(())
     }
     fn semaphore_pool_alloc(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
@@ -4274,4 +4281,79 @@ fn pascal_system_wide_atomics_succeeds_while_volta_and_maxwell_return_not_suppor
             status::INVALID_DEVICE.0
         );
     }
+}
+
+#[test]
+fn channel_detach_retry_preserves_other_channel_ranges_and_failed_release() {
+    let (mut file, mut mock) = ready();
+    let shared = resource(0, 0x2000, 0x1000, 0x1000);
+    let private = resource(1, 0x1000, 0x1000, 0x1000);
+    mock.channels = vec![
+        (0x60, Some(5), vec![shared, private]),
+        (0x66, Some(5), vec![shared]),
+    ];
+    for channel in [0x60, 0x66] {
+        assert_eq!(
+            register_channel(&mut file, &mut mock, &UUID_A, channel, 0x200000, 0x10000),
+            0
+        );
+    }
+    mock.taken();
+    let route = ioctl::route_of(ioctl::UVM_UNREGISTER_CHANNEL).unwrap();
+    let mut block = vec![0; route.size];
+    put32(&mut block, 0x10, 0xc1d0_0001);
+    put32(&mut block, 0x14, 0x60);
+    mock.channel_unmap_failure = Some(0x201000);
+    for _ in 0..2 {
+        assert!(file
+            .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+            .is_err());
+        assert_eq!(file.va_space().unwrap().registered_channels(), 2);
+        assert_eq!(file.va_space().unwrap().ranges().count(), 2);
+        assert_eq!(
+            mock.taken(),
+            [
+                "stop_channel 9060",
+                "unmap_channel_resource 101 201000 1000"
+            ]
+        );
+    }
+    mock.channel_unmap_failure = None;
+    mock.unavailable = Some("release_channel");
+    assert!(file
+        .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+        .is_err());
+    assert_eq!(
+        mock.taken(),
+        [
+            "stop_channel 9060",
+            "unmap_channel_resource 101 201000 1000",
+            "release_channel 9060"
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 2);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    // The shared range remains owned solely by the second channel. A failed
+    // private-handle free must not consume that reference on repeated attempts.
+    assert!(file
+        .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+        .is_err());
+    assert_eq!(mock.taken(), ["stop_channel 9060", "release_channel 9060"]);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    mock.unavailable = None;
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x60), 0);
+    assert_eq!(mock.taken(), ["stop_channel 9060", "release_channel 9060"]);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 1);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x66), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "stop_channel 9066",
+            "unmap_channel_resource 101 200000 1000",
+            "release_channel 9066"
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
 }
