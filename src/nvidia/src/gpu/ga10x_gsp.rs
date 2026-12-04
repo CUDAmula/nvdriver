@@ -1992,7 +1992,7 @@ mod tests {
     #[test]
     fn rmargs_620_rejects_missing_unaligned_or_overflowing_monitor_before_write() {
         let q = Queues::for_abi(GspAbiVersion::R620);
-        for dma in [0, 1, 4095, 4097, u64::MAX & !(GSP_PAGE - 1)] {
+        for dma in [0, 1, 4095, 4097, !(GSP_PAGE - 1)] {
             let mut out = [0xa5; 208];
             assert!(q
                 .write_rm_args_620(&mut out, 0x1000, 0x2000, 4096, 0, dma)

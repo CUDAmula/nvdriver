@@ -681,7 +681,14 @@ fn peer_disable_failure_preserves_mapping_admission_until_cleanup_succeeds() {
     );
     let attr = attributes(&UUID_A, [0; 5]);
     assert_eq!(
-        map(&mut file, &mut mock, base, 0x1000, &[attr.clone()], 1),
+        map(
+            &mut file,
+            &mut mock,
+            base,
+            0x1000,
+            core::slice::from_ref(&attr),
+            1
+        ),
         0
     );
     assert_eq!(mock.mapping_peers.last().unwrap().1, 1 << 1);
@@ -694,7 +701,14 @@ fn peer_disable_failure_preserves_mapping_admission_until_cleanup_succeeds() {
         .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
         .is_err());
     assert_eq!(
-        map(&mut file, &mut mock, base, 0x1000, &[attr.clone()], 1),
+        map(
+            &mut file,
+            &mut mock,
+            base,
+            0x1000,
+            core::slice::from_ref(&attr),
+            1
+        ),
         0
     );
     assert_eq!(mock.mapping_peers.last().unwrap().1, 1 << 1);
