@@ -1725,9 +1725,12 @@ pub fn visit_boot_registry(opts: &BootRegistryOptions, mut visit: impl FnMut(&'s
     for &(name, value) in &REGISTRY {
         visit(name, value);
     }
-    if opts.enable_resizable_bar {
-        visit(b"EnableResizableBar\0", 1);
-    }
+    // Match the explicit host policy, including zero. Omitting zero would
+    // leave the firmware's default in charge of a separately prepared BAR.
+    visit(
+        b"EnableResizableBar\0",
+        u32::from(opts.enable_resizable_bar),
+    );
     if opts.enable_dyn_bar1_p2p {
         visit(b"RMDynBar1P2PEnable\0", 1);
         visit(b"RMDisableFeatureDisablement\0", 1);
@@ -2704,6 +2707,26 @@ mod tests {
         assert_eq!(len, MAX_ELEMENT_BYTES);
         let too_big = vec![0u8; max_rpc_payload(GspAbiVersion::R620) + 1];
         assert!(frame_element_abi(&mut buf, 76, &too_big, 0, 0, GspAbiVersion::R620).is_err());
+    }
+
+    #[test]
+    fn boot_registry_encodes_explicit_resize_policy_including_zero() {
+        for enabled in [false, true] {
+            let options = BootRegistryOptions {
+                enable_resizable_bar: enabled,
+                enable_dyn_bar1_p2p: false,
+                unpriv_profiling: false,
+                disable_ecc: false,
+            };
+            let mut output = [0xa5; 512];
+            let used = write_registry_with_options(&mut output, &options).unwrap();
+            assert_eq!(rd32(&output, 4).unwrap(), 4);
+            let entry = 8 + 3 * 16;
+            let name = rd32(&output, entry).unwrap() as usize;
+            assert_eq!(&output[name..used], b"EnableResizableBar\0");
+            assert_eq!(rd32(&output, entry + 8).unwrap(), u32::from(enabled));
+            assert!(output[used..].iter().all(|&byte| byte == 0xa5));
+        }
     }
 
     #[test]

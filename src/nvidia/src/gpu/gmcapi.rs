@@ -1678,6 +1678,33 @@ mod tests {
     ];
 
     #[test]
+    fn boot_system_info_preserves_explicit_resize_policy() {
+        for enabled in [false, true] {
+            let options = crate::gpu::ga10x_gsp::BootRegistryOptions {
+                enable_resizable_bar: enabled,
+                ..Default::default()
+            };
+            let mut words = [u64::MAX; 256];
+            let used = encode_boot_system_info(&sample_si(), &options, &mut words).unwrap();
+            let mut selected = false;
+            let mut values = std::vec::Vec::new();
+            decode(&words[..used], |key, _, value| {
+                if key == si_key::REGKEY_NAME {
+                    let mut name = [0u8; 64];
+                    let length = value.copy_bytes(&mut name);
+                    selected = &name[..length] == b"EnableResizableBar";
+                } else if key == si_key::REGKEY_VALUE_U32 && selected {
+                    values.push(value.u32_at(0).unwrap());
+                    selected = false;
+                }
+            })
+            .unwrap();
+            assert_eq!(values, [u32::from(enabled)]);
+            assert!(words[used..].iter().all(|&word| word == u64::MAX));
+        }
+    }
+
+    #[test]
     fn complete_system_info_matches_nvidia_c_fixture() {
         let mux = [
             AcpiMuxEntry {

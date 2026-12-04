@@ -55,6 +55,20 @@ int main(void)
     struct nv_rs_pci *lease = NULL;
     struct resource child_fb = {0};
 
+    /* The native GSP policy accessor reads the very same module setting that
+     * controls host resize. Disabled policy does not touch BAR/COMMAND. */
+    CHECK(nv_rs_pci_resizable_bar_enabled());
+    enable_resizable_bar = false;
+    CHECK(!nv_rs_pci_resizable_bar_enabled());
+    p = base_rebar_dev();
+    reset_rebar_mocks(&p);
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(rebar_cmd_writes == 0 && rebar_releases == 0 && rebar_resize_calls == 0);
+    CHECK(p.resource[1].len == (256ULL << 20));
+    nv_rs_pci_put(lease);
+    enable_resizable_bar = true;
+    CHECK(nv_rs_pci_resizable_bar_enabled());
+
     /* 1. Default VGA primary GPU: never disables PCI_COMMAND_MEMORY or releases BAR1/BAR3. */
     p = base_rebar_dev();
     reset_rebar_mocks(&p);

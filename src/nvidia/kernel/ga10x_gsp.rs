@@ -66,6 +66,7 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_rmapi_set_tensor_fp32_rate(gpu_id: u32, rate: u8);
     fn nv_rs_dyn_bar1_p2p() -> bool;
+    fn nv_rs_pci_resizable_bar_enabled() -> bool;
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
     fn nv_rs_force_pcie_gen() -> u32;
@@ -2736,7 +2737,7 @@ impl Ga10xGsp {
     }
     fn boot_registry_options(&self) -> fw::BootRegistryOptions {
         fw::BootRegistryOptions {
-            enable_resizable_bar: true,
+            enable_resizable_bar: unsafe { nv_rs_pci_resizable_bar_enabled() },
             enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
             unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
             disable_ecc: unsafe { nv_rs_disable_ecc() },

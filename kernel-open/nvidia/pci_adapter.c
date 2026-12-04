@@ -27,8 +27,13 @@
 static bool enable_resizable_bar = true;
 #ifndef NV_RS_PCI_HOST_FIXTURE
 module_param(enable_resizable_bar, bool, 0444);
-MODULE_PARM_DESC(enable_resizable_bar, "Automatically resize PCIe BAR1 to the largest supported ReBAR aperture (default: 1; skipped on primary boot display or framebuffer-claimed BAR1)");
+MODULE_PARM_DESC(enable_resizable_bar, "Allow automatic PCIe BAR1 resize and publish the same EnableResizableBar policy to native GSP (default: 1; host resize skipped on primary boot display or framebuffer-claimed BAR1)");
 #endif
+
+bool nv_rs_pci_resizable_bar_enabled(void)
+{
+    return enable_resizable_bar;
+}
 
 static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
 {

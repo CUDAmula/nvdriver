@@ -7,6 +7,8 @@
 struct pci_dev;
 struct device;
 struct nv_rs_pci;
+/* Read-only module policy, shared by host resize and native GSP boot inputs. */
+bool nv_rs_pci_resizable_bar_enabled(void);
 /* Called only by this driver's PCI probe, after Linux has assigned ownership.
  * Does not initialize engines or claim CUDA readiness. */
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
