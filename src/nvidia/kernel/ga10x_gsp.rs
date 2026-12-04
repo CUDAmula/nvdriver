@@ -2629,6 +2629,25 @@ impl Ga10xGsp {
                 return Err(e);
             }
         }
+        // Observe the selectors again after firmware initialization. The pre-GSP
+        // probe only proves the external unlock's handoff, not that GSP kept it.
+        // This does no writes; Unknown replaces the cached pre-GSP rate when
+        // the registers are inaccessible rather than retaining a stale Full.
+        {
+            use nv_rs_core::gpu::ada_tensor_unlock::probe_tensor_speed_select;
+            let mut io = PciRegIo(self.pci);
+            let probe = probe_tensor_speed_select(&mut io);
+            self.note(
+                b"post-GSP tensor speed-select probe (rate, plm, ss0, readout)\0",
+                u64::from(probe.rate as u8),
+                u64::from(probe.plm),
+                u64::from(probe.ss0),
+                u64::from(probe.readout),
+            );
+            unsafe {
+                nv_rs_rmapi_set_tensor_fp32_rate(nv_rs_pci_gpu_id(self.pci), probe.rate as u8);
+            }
+        }
         // the VBIOS copy is no longer needed (FWSEC-SB is built)
         if !self.vbios.is_null() {
             unsafe { nv_rs_clock_store_free(self.vbios.cast()) };

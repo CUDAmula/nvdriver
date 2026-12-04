@@ -713,9 +713,238 @@ pub fn parse_message(bytes: &[u8]) -> Result<Received<'_>> {
     })
 }
 
+/// Frame a plaintext R620 GMCAPI request, without a vGPU RPC header.
+/// NVIDIA 620.85.02 `gpuSendGmcRpc_KERNEL` passes the GMCAPI header and payload
+/// directly to `GspMsgQueueSendCommand` with NVDM type 0x26. The queue counts
+/// 4 KiB pages but the plaintext size fields contain the exact byte length.
+/// This bounded helper supports a single element (64 KiB); larger messages
+/// require a separate continuation implementation. It performs no hardware I/O.
+pub fn frame_request(
+    out: &mut [u8],
+    sequence: u64,
+    command: u32,
+    max_response_size: u32,
+    payload: &[u64],
+) -> Result<(usize, u32)> {
+    use super::gsp_rpc::{
+        mctp_create_nvdm_header, mctp_create_transport_header, MCTP_MAGIC, MSG_ELEM_HDR_620_NO_ENC,
+        MSG_ELEM_MAX_BYTES, MSG_PAGE_BYTES, NVDM_TYPE_GMCAPI,
+    };
+    let transport = MSG_ELEM_HDR_620_NO_ENC;
+    let max_payload = MSG_ELEM_MAX_BYTES - transport - HEADER_BYTES;
+    if command <= 0xffff
+        || command & COMMAND_FLAGS_MASK != 0
+        || payload.len() > max_payload / 8
+        || max_response_size as usize > max_payload
+    {
+        return Err(Error::BadLayout);
+    }
+    let total = transport + HEADER_BYTES + payload.len() * 8;
+    if out.len() < total {
+        return Err(Error::Truncated);
+    }
+    let message_len = write_message(
+        &mut out[transport..total],
+        sequence,
+        command,
+        max_response_size,
+        payload,
+    )?;
+    let words = [
+        MCTP_MAGIC,
+        total as u32,
+        mctp_create_transport_header(1, 1, 0, 0, 0),
+        mctp_create_nvdm_header(NVDM_TYPE_GMCAPI),
+        message_len as u32,
+        0,
+    ];
+    for (dst, word) in out[..transport]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(words)
+    {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
+    Ok((total, total.div_ceil(MSG_PAGE_BYTES) as u32))
+}
+
+/// Validate one complete plaintext GMCAPI element. The caller may provide page
+/// padding after its declared end. Reject contradictory lengths, wrong message
+/// types, stale magic and undefined command flags before exposing the payload.
+pub fn parse_element(frame: &[u8]) -> Result<Received<'_>> {
+    use super::ga10x_gsp::rd32;
+    use super::gsp_rpc::{
+        mctp_header_version, nvdm_header_type, nvdm_header_vendor_id, MCTP_MAGIC,
+        MCTP_MSG_HEADER_TYPE_VENDOR_PCI, MCTP_MSG_HEADER_VENDOR_ID_NV, MSG_ELEM_HDR_620_NO_ENC,
+        MSG_ELEM_MAX_BYTES, NVDM_TYPE_GMCAPI,
+    };
+    let transport = MSG_ELEM_HDR_620_NO_ENC;
+    if frame.len() < transport + HEADER_BYTES {
+        return Err(Error::Truncated);
+    }
+    if rd32(frame, 0)? != MCTP_MAGIC {
+        return Err(Error::BadMagic);
+    }
+    let total = rd32(frame, 4)? as usize;
+    let mctp = rd32(frame, 8)?;
+    let nvdm = rd32(frame, 12)?;
+    if mctp_header_version(mctp) != 1
+        || mctp & 0xc000_0000 != 0xc000_0000
+        || nvdm & 0x7f != MCTP_MSG_HEADER_TYPE_VENDOR_PCI
+        || nvdm_header_vendor_id(nvdm) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16
+        || nvdm_header_type(nvdm) != NVDM_TYPE_GMCAPI
+    {
+        return Err(Error::Unsupported);
+    }
+    if !(transport + HEADER_BYTES..=MSG_ELEM_MAX_BYTES).contains(&total)
+        || rd32(frame, 16)? as usize != total - transport
+    {
+        return Err(Error::BadLayout);
+    }
+    if total > frame.len() {
+        return Err(Error::Truncated);
+    }
+    let message = &frame[transport..total];
+    let received = parse_message(message)?;
+    if HEADER_BYTES + received.payload.len() != message.len()
+        || command_id(received.command) <= 0xffff
+        || received.command & COMMAND_FLAGS_MASK & !COMMAND_FLAG_RESPONSE != 0
+        || rd32(frame, 20)? != 0
+        || message[20..HEADER_BYTES].iter().any(|&b| b != 0)
+    {
+        return Err(Error::BadLayout);
+    }
+    Ok(received)
+}
+
+/// Match a reply to its request and output budget. A nonzero firmware status is
+/// returned intact in `union_field`; a well-formed error response is not success.
+pub fn response_for(
+    frame: &[u8],
+    command: u32,
+    sequence: u64,
+    max_response_size: u32,
+) -> Result<Received<'_>> {
+    let response = parse_element(frame)?;
+    if !is_response(response.command)
+        || command_id(response.command) != command
+        || response.sequence != sequence
+        || response.payload.len() > max_response_size as usize
+    {
+        return Err(Error::BadLayout);
+    }
+    Ok(response)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plaintext_gmcapi_element_matches_nvidia_header_fixture() {
+        let mut frame = [0xa5; 80];
+        let seq = 0x0102_0304_0506_0708;
+        let (len, pages) = frame_request(
+            &mut frame,
+            seq,
+            CMD_GSP_INIT,
+            49152,
+            &[0x1122_3344_5566_7788],
+        )
+        .unwrap();
+        // Generated independently with NVIDIA 620.85.02 GMCAPI_HEADER and
+        // mctpCreateTransportHeader/mctpCreateNvdmHeader; there is no VRPC header.
+        let expected: [u8; 72] = [
+            0x50, 0x54, 0x43, 0x4d, 0x48, 0, 0, 0, 1, 0, 0, 0xc0, 0x7e, 0xde, 0x10, 0x26, 0x30, 0,
+            0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 8, 0, 0, 0, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0xc0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x77, 0x66, 0x55, 0x44,
+            0x33, 0x22, 0x11,
+        ];
+        assert_eq!((len, pages), (72, 1));
+        assert_eq!(&frame[..len], &expected);
+        assert_eq!(&frame[len..], &[0xa5; 8]);
+        let parsed = parse_element(&frame).unwrap();
+        assert_eq!(
+            (parsed.command, parsed.sequence, parsed.union_field),
+            (CMD_GSP_INIT, seq, 49152)
+        );
+        assert_eq!(parsed.payload, &expected[64..]);
+        for end in 0..len {
+            assert!(
+                parse_element(&frame[..end]).is_err(),
+                "accepted truncation {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn gmcapi_reply_matching_preserves_status_and_rejects_mismatch() {
+        let mut frame = [0; 72];
+        frame_request(&mut frame, 0x100_0000_0001, CMD_GSP_INIT, 48 * 1024, &[7]).unwrap();
+        assert!(response_for(&frame, CMD_GSP_INIT, 0x100_0000_0001, 8).is_err());
+        frame[24..28].copy_from_slice(&(CMD_GSP_INIT | COMMAND_FLAG_RESPONSE).to_le_bytes());
+        frame[40..44].copy_from_slice(&0x40u32.to_le_bytes());
+        let reply = response_for(&frame, CMD_GSP_INIT, 0x100_0000_0001, 8).unwrap();
+        assert_eq!(reply.union_field, 0x40); // firmware failure must remain visible
+        assert!(response_for(&frame, CMD_GSP_INIT, 1, 8).is_err());
+        assert!(response_for(&frame, CMD_GSP_SUSPEND, 0x100_0000_0001, 8).is_err());
+        assert!(response_for(&frame, CMD_GSP_INIT, 0x100_0000_0001, 7).is_err());
+        for (offset, byte) in [
+            (0, 0),
+            (8, 2),
+            (11, 0),
+            (12, 0),
+            (13, 0),
+            (15, 0x25),
+            (4, 71),
+            (16, 47),
+            (20, 1),
+            (28, 7),
+            (27, 0x81),
+            (44, 1),
+        ] {
+            let mut corrupt = frame;
+            corrupt[offset] = byte;
+            assert!(
+                parse_element(&corrupt).is_err(),
+                "accepted corruption at {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn gmcapi_element_page_and_size_boundaries() {
+        let mut frame = [0; 65537];
+        let payload = [0u64; 8185];
+        for (words, bytes, pages) in [
+            (0, 64, 1),
+            (504, 4096, 1),
+            (505, 4104, 2),
+            (8184, 65536, 16),
+        ] {
+            assert_eq!(
+                frame_request(&mut frame, 0, CMD_GSP_INIT, 48 * 1024, &payload[..words]),
+                Ok((bytes, pages))
+            );
+            assert_eq!(
+                parse_element(&frame[..bytes]).unwrap().payload.len(),
+                words * 8
+            );
+        }
+        assert!(frame_request(&mut frame, 0, CMD_GSP_INIT, 0, &payload).is_err());
+        assert!(frame_request(&mut frame[..63], 0, CMD_GSP_INIT, 0, &[]).is_err());
+        assert!(frame_request(&mut frame, 0, CMD_GSP_INIT, 65473, &[]).is_err());
+        assert!(
+            frame_request(&mut frame, 0, CMD_GSP_INIT | COMMAND_FLAG_RESPONSE, 0, &[]).is_err()
+        );
+        assert!(frame_request(&mut frame, 0, 0xffff, 0, &[]).is_err());
+        // An oversized declared element must be rejected even if its buffer exists.
+        frame_request(&mut frame, 0, CMD_GSP_INIT, 0, &[]).unwrap();
+        frame[4..8].copy_from_slice(&65537u32.to_le_bytes());
+        frame[16..20].copy_from_slice(&65513u32.to_le_bytes());
+        assert!(parse_element(&frame).is_err());
+    }
 
     fn sample_si() -> SystemInfo<'static> {
         SystemInfo {

@@ -15,7 +15,9 @@ _REPO_REFERENCE_ROOT = Path(__file__).resolve().parent.parent / "target" / "ref"
 # Both 620 patch releases the driver is defined for: 620.70.06 (the original 620 workstation drop)
 # and 620.73.04 (later installs, and the only one some cards have on disk). The R620 framing this
 # oracle checks is the same in both, matching `gsp_image::releases_for_abi(GspAbiVersion::R620)`.
-EXPECTED_SOURCE_VERSIONS = ("620.70.06", "620.73.04")
+# Header parity can also be audited against 620.85.02. This does not select that
+# release for a live boot or claim its runtime transport is implemented.
+EXPECTED_SOURCE_VERSIONS = ("620.70.06", "620.73.04", "620.85.02")
 
 
 def _read_source_version(tree: str) -> str | None:
