@@ -1543,10 +1543,21 @@ fn channel_resource_cases() {
         );
         assert!(!calls()[before.len()..].contains(&"free-retainer"));
         assert_eq!(WORLD.with(|w| w.borrow().leases.len()), 1);
+        assert!(s.channel_identity(&n, 7, 8, t, true).is_err());
+        // Failed portable registration may discard the channel token. A VA
+        // teardown must still find and retry the unpublished lease record.
+        if fail_publication {
+            assert_eq!(s.release(&mut n, &mut held, false), status::INVALID_STATE);
+            assert!(held.is_some());
+            assert!(!calls()[before.len()..].contains(&"free-retainer"));
+        }
         WORLD.with(|w| w.borrow_mut().resource_release_fail = false);
-        assert_eq!(s.release_channel(&mut n, 7, 8, t, false), status::OK);
-        assert_eq!(WORLD.with(|w| w.borrow().resource_releases), 1);
+        if !fail_publication {
+            assert_eq!(s.release_channel(&mut n, 7, 8, t, false), status::OK);
+        }
         assert_eq!(s.release(&mut n, &mut held, false), status::OK);
+        assert_eq!(WORLD.with(|w| w.borrow().resource_releases), 1);
+        assert!(held.is_none());
         finish(&mut s, &mut n);
     }
     // Published leases survive an unrelated epoch. Exact whole-runtime stop

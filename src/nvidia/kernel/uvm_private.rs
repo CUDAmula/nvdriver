@@ -814,12 +814,6 @@ impl Session {
     }
 
     fn retire_channel(&mut self, node: &mut Node, index: usize, stopped: bool) -> NvStatus {
-        // Only an unpublished lease can be discarded implicitly. Published
-        // mappings/binding need explicit callback retirement, even after STOP.
-        let st = self.retire_resources_at(index, Retirement::Unpublished, stopped);
-        if st != status::OK {
-            return st;
-        }
         let c = self.channels.as_mut_slice()[index].as_mut().unwrap();
         let h = c.space.native;
         if h.client != self.client
@@ -835,7 +829,20 @@ impl Session {
         if c.stopping && !(c.stop_confirmed && c.evict_confirmed) && !stopped {
             return status::IN_USE;
         }
+        // Published mappings/binding need explicit callback retirement, even
+        // after STOP. Keep their ready identity available for pending STOP.
+        if !stopped && c.resources.is_some_and(|r| r.published && !r.retired) {
+            return status::IN_USE;
+        }
+        // Close admission before fallible unpublished lease cleanup. Failed
+        // registration may lose its portable token, so VA cleanup must be able
+        // to retry this record through retire_space_channels.
         c.ready = false;
+        let st = self.retire_resources_at(index, Retirement::Unpublished, stopped);
+        if st != status::OK {
+            return st;
+        }
+        let c = self.channels.as_mut_slice()[index].as_mut().unwrap();
         // Retainer, context share, then group: exact child-before-parent order.
         for i in [2, 1, 0] {
             let leaf = &mut c.leaves[i];
