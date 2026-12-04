@@ -97,6 +97,25 @@ const BOOTERS_580_196: [(&[u8], &[u8]); 3] = [
     ),
 ];
 
+// Reproduced with tools/stage_gsp_620_boot_assets.py into this ignored directory.
+// Source commit and checksums are pinned in the Ai_Server reconstruction record.
+// The matching TU102/GA102 RISC-V and falcon bootloaders are byte-identical to
+// the baseline constants above; only these signed Booters need new bytes.
+const BOOTERS_620_85: [(&[u8], &[u8]); 3] = [
+    (
+        include_bytes!("ucode/620.85.02/booter_load_tu102.bin"),
+        include_bytes!("ucode/620.85.02/booter_unload_tu102.bin"),
+    ),
+    (
+        include_bytes!("ucode/620.85.02/booter_load_tu116.bin"),
+        include_bytes!("ucode/620.85.02/booter_unload_tu116.bin"),
+    ),
+    (
+        include_bytes!("ucode/620.85.02/booter_load_ga102.bin"),
+        include_bytes!("ucode/620.85.02/booter_unload_ga102.bin"),
+    ),
+];
+
 /// Booter Load and Unload for a firmware family and GSP-RM release, or `None` when none is bundled.
 pub const fn booters_for(
     family: GspFirmwareChipFamily,
@@ -117,6 +136,7 @@ pub const fn booters_for(
             ][i],
         ),
         GspFwRelease::V580_196_07 => Some(BOOTERS_580_196[i]),
+        GspFwRelease::V620_85_02 => Some(BOOTERS_620_85[i]),
         _ => None,
     }
 }
@@ -201,6 +221,23 @@ pub const fn scrubber_firmware_name(family: GspFirmwareChipFamily) -> Option<&'s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r620_booters_parse_and_are_distinct_from_legacy() {
+        use GspFirmwareChipFamily::*;
+        for family in [Tu10x, Tu11x, Ga10x] {
+            let (load, unload) = booters_for(family, GspFwRelease::V620_85_02).unwrap();
+            for bytes in [load, unload] {
+                let parsed = crate::gpu::ga10x_gsp::parse_booter(bytes).unwrap();
+                assert!(parsed.ucode.sig_count > 0);
+                assert!(parsed.ucode.imem_size > 0);
+            }
+            let (old_load, old_unload) = booters_for(family, GspFwRelease::V580_178_04).unwrap();
+            assert_ne!(load, old_load);
+            assert_ne!(unload, old_unload);
+        }
+        assert!(booters_for(Ga100, GspFwRelease::V620_85_02).is_none());
+    }
 
     #[test]
     fn turing_bootloader_matches_580_bindata() {

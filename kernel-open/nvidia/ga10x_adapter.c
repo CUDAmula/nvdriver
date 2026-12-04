@@ -110,6 +110,11 @@ struct nv_rs_ga10x_pci_info {
     u32 link_cap;
     u8 is_passthru;
     u8 pad2[7];
+    u32 device_control2;
+    u32 atomics_completer_cap;
+    u64 fhb_businfo;
+    u32 fhb_revision;
+    u32 config_accessible;
 };
 
 int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out);
@@ -123,7 +128,9 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
     if (!pdev || !out)
         return -ENODEV;
     memset(out, 0, sizeof(*out));
-    pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd))
+        return -EIO;
+    out->config_accessible = 1;
     for (i = 0; i < 6; i++) {
         out->bar[i] = pci_resource_start(pdev, i);
         out->bar_len[i] = pci_resource_len(pdev, i);
@@ -144,6 +151,28 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
     out->page_size = PAGE_SIZE;
     out->domain = (u32)pci_domain_nr(pdev->bus);
     pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &out->link_cap);
+    {
+        u16 devctl2 = 0;
+        u32 devcap2 = 0;
+        struct pci_bus *root = pdev->bus;
+        struct pci_dev *host;
+        if (pcie_capability_read_word(pdev, PCI_EXP_DEVCTL2, &devctl2) ||
+            pcie_capability_read_dword(pdev, PCI_EXP_DEVCAP2, &devcap2))
+            return -EIO;
+        out->device_control2 = devctl2;
+        out->atomics_completer_cap = devcap2 &
+            (PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64 |
+             PCI_EXP_DEVCAP2_ATOMIC_COMP128);
+        while (root && root->parent)
+            root = root->parent;
+        host = root ? pci_get_domain_bus_and_slot(pci_domain_nr(root), root->number, PCI_DEVFN(0, 0)) : NULL;
+        if (host && (host->class >> 8) == PCI_CLASS_BRIDGE_HOST) {
+            out->fhb_businfo = (u64)host->device | ((u64)host->vendor << 16) |
+                              ((u64)host->subsystem_device << 32) | ((u64)host->subsystem_vendor << 48);
+            out->fhb_revision = host->revision;
+        }
+        pci_dev_put(host);
+    }
 #ifdef CONFIG_X86
     out->is_passthru = boot_cpu_has(X86_FEATURE_HYPERVISOR) ? 1u : 0u;
 #endif

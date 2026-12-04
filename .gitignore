@@ -35,3 +35,6 @@ __pycache__/
 /captures/*.jsonl
 /captures/*.stdout
 /captures/*.stderr
+
+# Generated from pinned NVIDIA source; rebuild with tools/stage_gsp_620_boot_assets.py.
+/src/nvidia/src/gpu/ucode/620.85.02/

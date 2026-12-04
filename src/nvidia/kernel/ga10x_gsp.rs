@@ -20,11 +20,12 @@ use core::ptr::{self, NonNull};
 
 use crate::dma::LinuxDma;
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
-use nv_rs_core::gpu::fsp;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
+use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
 use nv_rs_core::gpu::gsp_sequencer::Command;
+use nv_rs_core::gpu::{fsp, gmcapi};
 
 unsafe extern "C" {
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -121,12 +122,6 @@ const GSP: u32 = 0x11_0000;
 const SEC2: u32 = 0x84_0000;
 /// falcon2 / RISC-V registers: falcon base + 0x1000.
 const RV: u32 = 0x1000;
-const GSP_RM_VERSION: &str = "580.178.04";
-/// Element framing of this path's RPC transport. `gsprm_load` boots GSP-RM 580.178.04 and checks it, so the
-/// transport speaks the 580 legacy element header whatever `gsp_abi` says: that parameter selects the firmware
-/// and framing of `gsp_bringup`'s path, not this one.
-const RPC_ABI: nv_rs_core::gpu::gsp_rpc::GspAbiVersion =
-    nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580;
 const QUEUE_BYTES: u64 = 0x4_0000;
 const IMAGE_RUN: u64 = 0x20_0000;
 const MAX_IMAGE_RUNS: usize = 48;
@@ -164,6 +159,11 @@ pub(crate) struct PciInfo {
     pub link_cap: u32,
     pub is_passthru: u8,
     pub pad2: [u8; 7],
+    pub device_control2: u32,
+    pub atomics_completer_cap: u32,
+    pub fhb_businfo: u64,
+    pub fhb_revision: u32,
+    pub config_accessible: u32,
 }
 
 // ---- logging: a static message and up to four values ----
@@ -408,6 +408,14 @@ fn rom_slice(p: *mut u8) -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(p, VBIOS_BYTES) }
 }
 
+enum QueueReply {
+    Rpc(fw::RpcReply),
+    /// Full plaintext MCTP/GMCAPI frame is in the element scratch.
+    Gmc {
+        bytes: usize,
+    },
+}
+
 /// One GA10x GPU's GSP-RM: boot state, system memory, queues.
 pub(crate) struct Ga10xGsp {
     pub pci: *mut c_void,
@@ -422,6 +430,8 @@ pub(crate) struct Ga10xGsp {
     dma_open: bool,
     bus_master: bool,
     pub layout: fw::FbLayout,
+    pub init_static_info: fw::StaticInfo,
+    pub init_static_info_valid: bool,
     wpr: nv_rs_core::gpu::gsp_boot::GspFwWprMeta,
     queues: fw::Queues,
     vb: fw::VbiosFwsec,
@@ -440,6 +450,9 @@ pub(crate) struct Ga10xGsp {
     radix3: DmaBuf,
     image: [DmaBuf; MAX_IMAGE_RUNS],
     image_len: u64,
+    bindata_radix3: DmaBuf,
+    bindata_image: [DmaBuf; MAX_IMAGE_RUNS],
+    bindata_len: u64,
     wpr_meta: DmaBuf,
     libos: DmaBuf,
     logs: [DmaBuf; 3],
@@ -470,6 +483,10 @@ pub(crate) struct Ga10xGsp {
 }
 
 impl Ga10xGsp {
+    pub fn abi(&self) -> GspAbiVersion {
+        self.release.abi()
+    }
+
     fn new_into(g: &mut Self, pci: *mut c_void) {
         g.pci = pci;
         g.regs = Regs(pci);
@@ -1265,38 +1282,15 @@ impl Ga10xGsp {
         let image = elf.fwimage().ok_or(EINVAL)?;
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
         let sig = elf.signature_for(&profile, false).ok_or(EINVAL)?;
-        let r3 = fw::Radix3::new(image.len() as u64).map_err(fw_errno)?;
         let runs = (image.len() as u64).div_ceil(IMAGE_RUN) as usize;
-        if runs > MAX_IMAGE_RUNS {
-            return Err(E2BIG);
-        }
-        self.radix3.alloc_into(&mut self.dma, r3.table_bytes())?;
-        let table_dma = self.radix3.addr();
-        {
-            let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-            let upper = &mut elem[..2 * GSP_PAGE as usize];
-            fw::zero(upper);
-            r3.write_upper(upper, table_dma).map_err(fw_errno)?;
-            self.radix3.write(&mut self.dma, 0, upper)?;
-        }
-        // the image in 2 MiB runs; each run's pages into level 2 (one table page at a time)
-        let mut page = 0u64;
-        for run in 0..runs {
-            let off = run as u64 * IMAGE_RUN;
-            let len = (image.len() as u64 - off).min(IMAGE_RUN);
-            self.image[run].alloc_into(&mut self.dma, len)?;
-            let chunk = &image[off as usize..(off + len) as usize];
-            self.image[run].write(&mut self.dma, 0, chunk)?;
-            let base = self.image[run].addr();
-            let pages = len.div_ceil(GSP_PAGE);
-            let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-            let ptes = &mut elem[..(pages * 8) as usize];
-            for i in 0..pages {
-                fw::wr64(ptes, (i * 8) as usize, base + i * GSP_PAGE).map_err(fw_errno)?;
-            }
-            self.radix3.write(&mut self.dma, r3.l2_entry(page), ptes)?;
-            page += pages;
-        }
+        let page = (image.len() as u64).div_ceil(GSP_PAGE);
+        Self::upload_radix3(
+            &mut self.dma,
+            &mut self.radix3,
+            &mut self.image,
+            self.elem,
+            image,
+        )?;
         self.image_len = image.len() as u64;
         self.sig_len = fw::align_up(sig.len() as u64, 256);
         self.sig.alloc_into(&mut self.dma, self.sig_len)?;
@@ -1310,6 +1304,82 @@ impl Ga10xGsp {
         );
         Ok(())
     }
+    /// Copy an image into bounded DMA runs and construct the matching radix3.
+    #[inline(never)]
+    fn upload_radix3(
+        dma: &mut LinuxDma,
+        radix3: &mut DmaBuf,
+        images: &mut [DmaBuf],
+        scratch: *mut u8,
+        image: &[u8],
+    ) -> Result<(), i32> {
+        let r3 = fw::Radix3::new(image.len() as u64).map_err(fw_errno)?;
+        let runs = (image.len() as u64).div_ceil(IMAGE_RUN) as usize;
+        if image.is_empty() || runs > images.len() {
+            return Err(E2BIG);
+        }
+        radix3.alloc_into(dma, r3.table_bytes())?;
+        let table_dma = radix3.addr();
+        {
+            let elem = unsafe { core::slice::from_raw_parts_mut(scratch, fw::MAX_ELEMENT_BYTES) };
+            let upper = &mut elem[..2 * GSP_PAGE as usize];
+            fw::zero(upper);
+            r3.write_upper(upper, table_dma).map_err(fw_errno)?;
+            radix3.write(dma, 0, upper)?;
+        }
+        // the image in 2 MiB runs; each run's pages into level 2 (one table page at a time)
+        let mut page = 0u64;
+        for run in 0..runs {
+            let off = run as u64 * IMAGE_RUN;
+            let len = (image.len() as u64 - off).min(IMAGE_RUN);
+            images[run].alloc_into(dma, len)?;
+            let chunk = &image[off as usize..(off + len) as usize];
+            images[run].write(dma, 0, chunk)?;
+            let base = images[run].addr();
+            let pages = len.div_ceil(GSP_PAGE);
+            let elem = unsafe { core::slice::from_raw_parts_mut(scratch, fw::MAX_ELEMENT_BYTES) };
+            let ptes = &mut elem[..(pages * 8) as usize];
+            for i in 0..pages {
+                fw::wr64(ptes, (i * 8) as usize, base + i * GSP_PAGE).map_err(fw_errno)?;
+            }
+            radix3.write(dma, r3.l2_entry(page), ptes)?;
+            page += pages;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn load_external_bindata(&mut self) -> Result<(), i32> {
+        if self.release.abi() != GspAbiVersion::R620 {
+            return Ok(());
+        }
+        let path = if self.turing() {
+            "nvidia/620.85.02/ucodes_tu10x.bin"
+        } else {
+            "nvidia/620.85.02/ucodes_ga10x.bin"
+        };
+        let (data, size, handle) = self.request_fw_path(path)?;
+        let image = unsafe { core::slice::from_raw_parts(data, size) };
+        let result = Self::upload_radix3(
+            &mut self.dma,
+            &mut self.bindata_radix3,
+            &mut self.bindata_image,
+            self.elem,
+            image,
+        );
+        unsafe { nv_rs_firmware_release(handle) };
+        result?;
+        self.bindata_len = size as u64;
+        self.note(
+            b"R620 external ucodes staged (bytes, radix3)\0",
+            self.bindata_len,
+            self.bindata_radix3.addr(),
+            0,
+            0,
+        );
+        Ok(())
+    }
+
     #[inline(never)]
     fn libos_init(&mut self) -> Result<(), i32> {
         self.libos.alloc_into(&mut self.dma, GSP_PAGE)?;
@@ -1360,7 +1430,14 @@ impl Ga10xGsp {
         self.shm.write(&mut self.dma, 0, head)?;
         let rm = &mut elem[..GSP_PAGE as usize];
         fw::zero(rm);
-        q.write_rm_args(rm, shm_dma).map_err(fw_errno)?;
+        if self.release.abi() == GspAbiVersion::R620 {
+            // Each split-RM session currently uses local GPU instance 0, as its
+            // existing R580 RMARGS do. Global host identities remain separate.
+            q.write_rm_args_620(rm, shm_dma, self.bindata_radix3.addr(), self.bindata_len, 0)
+                .map_err(fw_errno)?;
+        } else {
+            q.write_rm_args(rm, shm_dma).map_err(fw_errno)?;
+        }
         self.rmargs.write(&mut self.dma, 0, rm)?;
         self.note(
             b"LibOS args, queues (dma, PTEs, entries)\0",
@@ -1375,8 +1452,8 @@ impl Ga10xGsp {
     // ---- RPC transport (nouveau r535/rpc.c) ----
     #[inline(never)]
     fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), i32> {
-        // This path boots 580 firmware, which only accepts the legacy element header.
-        let abi = RPC_ABI;
+        // Framing follows the exact firmware release selected at initialization.
+        let abi = self.release.abi();
         if payload.len() > fw::max_rpc_payload(abi) {
             return Err(E2BIG);
         }
@@ -1384,6 +1461,15 @@ impl Ga10xGsp {
         let len = fw::frame_element_abi(elem, function, payload, rpc_seq, self.cmdq_seq, abi)
             .map_err(fw_errno)?;
         self.cmdq_seq = self.cmdq_seq.wrapping_add(1);
+        self.publish_element(len)
+    }
+
+    /// Publish the already-framed element; queue pages and wire byte lengths differ in R620.
+    #[inline(never)]
+    fn publish_element(&mut self, len: usize) -> Result<(), i32> {
+        if len == 0 || len > fw::MAX_ELEMENT_BYTES {
+            return Err(E2BIG);
+        }
         let q = self.queues;
         let cnt = q.count;
         let mut wptr = self.shm.rd32(&self.dma, q.cmdq_write_ptr());
@@ -1435,17 +1521,26 @@ impl Ga10xGsp {
     /// `timeout_us`, or a malformed one was dropped. A message that cannot be dropped either (its element header's
     /// page count is no good) stops the transport: every later RPC fails with ENODEV until the GPU is torn down.
     #[inline(never)]
-    fn recv(&mut self, timeout_us: u64) -> Result<Option<fw::RpcReply>, i32> {
+    fn recv(&mut self, timeout_us: u64) -> Result<Option<QueueReply>, i32> {
         if !poll_sleep(timeout_us, || self.msgq_used() >= 1) {
             return Ok(None);
         }
-        let abi = RPC_ABI;
+        let abi = self.release.abi();
         let hdr = fw::element_header_bytes(abi);
         let q = self.queues;
         let rptr = self.shm.rd32(&self.dma, q.msgq_read_ptr()) % q.count;
         let mut head = [0u8; fw::ELEMENT_HEADER_BYTES + fw::RPC_HEADER_BYTES];
         self.shm
             .read(&mut self.dma, q.msgq_entry(rptr), &mut head)?;
+        if abi == GspAbiVersion::R620 {
+            let kind = (fw::rd32(&head, 12).map_err(fw_errno)? >> 24) as u8;
+            if kind == 0x26 {
+                return self.recv_gmc(rptr, &head);
+            }
+            if kind != 0x25 {
+                return self.drop_message(rptr, &head);
+            }
+        }
         let rpc = match fw::parse_reply_abi(&head, abi) {
             Ok(r) if (r.length as usize) <= fw::MAX_ELEMENT_BYTES - hdr => r,
             _ => return self.drop_message(rptr, &head),
@@ -1473,15 +1568,115 @@ impl Ga10xGsp {
         }
         self.shm
             .wr32(&self.dma, q.msgq_read_ptr(), (rptr + pages) % q.count)?;
-        Ok(Some(rpc))
+        Ok(Some(QueueReply::Rpc(rpc)))
+    }
+
+    #[inline(never)]
+    fn recv_gmc(&mut self, rptr: u32, head: &[u8]) -> Result<Option<QueueReply>, i32> {
+        let len = fw::rd32(head, 4).map_err(fw_errno)? as usize;
+        let pages = fw::element_pages(head, GspAbiVersion::R620).unwrap_or(0);
+        if !(64..=fw::MAX_ELEMENT_BYTES).contains(&len)
+            || pages == 0
+            || pages as usize != len.div_ceil(GSP_PAGE as usize)
+            || !poll_sleep(1_000_000, || self.msgq_used() >= pages)
+        {
+            return self.drop_message(rptr, head);
+        }
+        let q = self.queues;
+        let first = len.min((q.count - rptr) as usize * GSP_PAGE as usize);
+        let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
+        self.shm
+            .read(&mut self.dma, q.msgq_entry(rptr), &mut elem[..first])?;
+        if first < len {
+            self.shm
+                .read(&mut self.dma, q.msgq_entry(0), &mut elem[first..len])?;
+        }
+        self.shm
+            .wr32(&self.dma, q.msgq_read_ptr(), (rptr + pages) % q.count)?;
+        if gmcapi::parse_element(&elem[..len]).is_err() {
+            self.running = false;
+            return Err(EIO);
+        }
+        Ok(Some(QueueReply::Gmc { bytes: len }))
+    }
+
+    #[inline(never)]
+    fn push_gmc(&mut self, command: u32, words: &[u64], response_bytes: usize) -> Result<u64, i32> {
+        if self.release.abi() != GspAbiVersion::R620 {
+            return Err(EOPNOTSUPP);
+        }
+        // NVIDIA currently shares the u32 RPC sequence counter with GMCAPI and
+        // extends it into the full u64 header field. Replies check all 64 bits.
+        let seq = u64::from(self.rpc_seq);
+        self.rpc_seq = self.rpc_seq.wrapping_add(1);
+        let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
+        let max_response = u32::try_from(response_bytes).map_err(|_| E2BIG)?;
+        let (len, _) =
+            gmcapi::frame_request(elem, seq, command, max_response, words).map_err(fw_errno)?;
+        self.publish_element(len)?;
+        Ok(seq)
+    }
+
+    #[inline(never)]
+    fn gmc_command(
+        &mut self,
+        command: u32,
+        words: &[u64],
+        response: &mut [u8],
+    ) -> Result<usize, i32> {
+        if !self.running {
+            return Err(ENODEV);
+        }
+        let seq = self.push_gmc(command, words, response.len())?;
+        let end = now_ns() + INIT_DONE_TIMEOUT_MS * 1_000_000;
+        loop {
+            let left = end.saturating_sub(now_ns()) / 1000;
+            if left == 0 {
+                self.running = false;
+                self.error(
+                    b"GMCAPI timeout (command, sequence)\0",
+                    u64::from(command),
+                    seq,
+                    0,
+                    0,
+                );
+                return Err(ETIMEDOUT);
+            }
+            match self.recv(left)? {
+                None => continue,
+                Some(QueueReply::Rpc(rpc)) => {
+                    if !self.take_stale(rpc.function, rpc.sequence) {
+                        self.event(&rpc)?;
+                    }
+                }
+                Some(QueueReply::Gmc { bytes }) => {
+                    let elem = unsafe { core::slice::from_raw_parts(self.elem, bytes) };
+                    let reply = gmcapi::response_for(elem, command, seq, response.len() as u32)
+                        .map_err(|_| EIO)?;
+                    if reply.union_field != 0 {
+                        self.error(
+                            b"GMCAPI status (command, status, sequence)\0",
+                            u64::from(command),
+                            u64::from(reply.union_field),
+                            seq,
+                            0,
+                        );
+                        return Err(EIO);
+                    }
+                    let n = reply.payload.len();
+                    fw::copy(&mut response[..n], reply.payload);
+                    return Ok(n);
+                }
+            }
+        }
     }
 
     /// A message whose RPC header is no good (length out of range, or longer than what GSP-RM wrote): skipped by the
     /// page count of its element header when that fits what is in the queue, so the queue keeps moving; otherwise the
     /// transport stops (`running` off), since the read pointer cannot be placed again.
     #[inline(never)]
-    fn drop_message(&mut self, rptr: u32, head: &[u8]) -> Result<Option<fw::RpcReply>, i32> {
-        let abi = RPC_ABI;
+    fn drop_message(&mut self, rptr: u32, head: &[u8]) -> Result<Option<QueueReply>, i32> {
+        let abi = self.release.abi();
         let q = self.queues;
         let elem_pages = fw::element_pages(head, abi).unwrap_or(0);
         let (length, function) = match fw::parse_reply_abi(head, abi) {
@@ -1560,7 +1755,18 @@ impl Ga10xGsp {
             }
             // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
             let m = match self.recv(left) {
-                Ok(Some(m)) => m,
+                Ok(Some(QueueReply::Rpc(m))) => m,
+                Ok(Some(QueueReply::Gmc { .. })) => {
+                    self.error(
+                        b"unexpected GMCAPI reply while waiting for RPC\0",
+                        u64::from(function),
+                        u64::from(seq),
+                        0,
+                        0,
+                    );
+                    self.running = false;
+                    return Err(EIO);
+                }
                 Ok(None) => continue,
                 Err(e) => {
                     self.mark_stale(function, seq);
@@ -1985,14 +2191,28 @@ impl Ga10xGsp {
             let _ver_guard = crate::rmapi_node::VersionLockGuard::acquire();
             nv_rs_core::rmapi::client::copy_configured_driver_version(&mut ver)
         };
-        self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n]);
-        // only the families whose 580.196.07 Booters are bundled (TU102, TU116, GA102) boot that release
-        if booters_for(self.fw_family, self.release).is_none() {
-            self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::V580_178_04;
+        self.release = nv_rs_core::gpu::gsp_image::GspFwRelease::for_driver_version(&ver[..n])
+            .ok_or(EOPNOTSUPP)?;
+        if crate::gsp_bringup::gsp_abi() != self.release.abi() {
+            return Err(EOPNOTSUPP);
+        }
+        if self.release.abi() == GspAbiVersion::R620 {
+            if !matches!(
+                self.fw_family,
+                GspFirmwareChipFamily::Tu10x
+                    | GspFirmwareChipFamily::Tu11x
+                    | GspFirmwareChipFamily::Ga10x
+            ) {
+                return Err(EOPNOTSUPP);
+            }
+        } else if self.release == nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07
+            && booters_for(self.fw_family, self.release).is_none()
+        {
+            return Err(EOPNOTSUPP);
         }
         self.note(
-            b"GSP-RM release (580.196.07 = 1, else 580.178.04)\0",
-            u64::from(self.release == nv_rs_core::gpu::gsp_image::GspFwRelease::V580_196_07),
+            b"GSP firmware release selector (580.178=0, 580.196=1, 620.85=4)\0",
+            self.release as u64,
             0,
             0,
             0,
@@ -2139,12 +2359,7 @@ impl Ga10xGsp {
             );
         }
         self.send(function::GSP_SET_SYSTEM_INFO, b.get())?;
-        let reg_opts = fw::BootRegistryOptions {
-            enable_resizable_bar: true,
-            enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
-            unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
-            disable_ecc: unsafe { nv_rs_disable_ecc() },
-        };
+        let reg_opts = self.boot_registry_options();
         if reg_opts.disable_ecc {
             self.note(
                 b"SET_REGISTRY: RMEnableEcc=0 requested (disable_ecc=1)\0",
@@ -2158,6 +2373,146 @@ impl Ga10xGsp {
         let n = fw::write_registry_with_options(r.get(), &reg_opts).map_err(fw_errno)?;
         self.send(function::SET_REGISTRY, &r.get()[..n])
     }
+    fn boot_registry_options(&self) -> fw::BootRegistryOptions {
+        fw::BootRegistryOptions {
+            enable_resizable_bar: true,
+            enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
+            unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
+            disable_ecc: unsafe { nv_rs_disable_ecc() },
+        }
+    }
+
+    /// Build R620's request from Linux PCI facts and the existing ACPI provider.
+    /// This target path is bare-metal x86_64 TU10x/TU11x/GA10x only.
+    #[inline(never)]
+    fn gmc_system_info(&mut self, words: &mut [u64]) -> Result<usize, i32> {
+        let mut pci = PciInfo::default();
+        if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
+            return Err(ENODEV);
+        }
+        if pci.is_passthru != 0 || !cfg!(target_arch = "x86_64") {
+            return Err(EOPNOTSUPP);
+        }
+        let mut acpi_bytes = Bytes::zeroed(fw::SYSTEM_INFO_BYTES)?;
+        unsafe {
+            nv_rs_ga10x_fill_acpi_sysinfo(
+                self.pci,
+                acpi_bytes.get().as_mut_ptr(),
+                fw::SYSTEM_INFO_BYTES as u32,
+            );
+        }
+        let acpi_bytes = acpi_bytes.get();
+        let mut dod_ids = [0u32; 16];
+        let acpi = if acpi_bytes[0xa0] != 0 {
+            let bytes = fw::rd32(acpi_bytes, 0xa8).map_err(fw_errno)? as usize;
+            if !bytes.is_multiple_of(4) || bytes > dod_ids.len() * 4 {
+                return Err(EINVAL);
+            }
+            for (i, id) in dod_ids[..bytes / 4].iter_mut().enumerate() {
+                *id = fw::rd32(acpi_bytes, 0xac + i * 4).map_err(fw_errno)?;
+            }
+            Some(gmcapi::AcpiInfo {
+                dod_status: fw::rd32(acpi_bytes, 0xa4).map_err(fw_errno)?,
+                dod_ids: &dod_ids[..bytes / 4],
+                jt: [
+                    fw::rd32(acpi_bytes, 0xec).map_err(fw_errno)?,
+                    fw::rd32(acpi_bytes, 0xf0).map_err(fw_errno)?,
+                    u32::from(fw::rd16(acpi_bytes, 0xf4).map_err(fw_errno)?),
+                    u32::from(acpi_bytes[0xf6]),
+                ],
+                mux: &[], // Existing desktop/Optimus provider has no MUX tables.
+                caps: [
+                    fw::rd32(acpi_bytes, 0x33c).map_err(fw_errno)?,
+                    fw::rd32(acpi_bytes, 0x340).map_err(fw_errno)?,
+                ],
+            })
+        } else {
+            None
+        };
+        let pcie_flags = u64::from(pci.behind_bridge != 0) * gmcapi::pcie_flags::GPU_BEHIND_BRIDGE
+            | u64::from(pci.flr_supported != 0) * gmcapi::pcie_flags::FLR_SUPPORTED
+            | u64::from(pci.bar0_64b != 0) * gmcapi::pcie_flags::BAR0_64BIT;
+        let si = gmcapi::SystemInfo {
+            pci_device_id: (u32::from(pci.device) << 16) | u32::from(pci.vendor),
+            pci_sub_device_id: (u32::from(pci.subsystem_device) << 16)
+                | u32::from(pci.subsystem_vendor),
+            pci_revision_id: u32::from(pci.revision),
+            gpu_phys_addr: pci.bar[0],
+            gpu_phys_fb_addr: pci.bar[1],
+            gpu_phys_inst_addr: pci.bar[3],
+            gpu_phys_io_addr: if pci.io_bars & (1 << 5) != 0 {
+                pci.bar[5]
+            } else {
+                0
+            },
+            domain_bus_device_func: (u64::from(pci.domain) << 32)
+                | u64::from(pci.dev_id & 0xff00)
+                | u64::from((pci.dev_id >> 3) & 0x1f),
+            host_arch: gmcapi::host_arch::X86_64,
+            host_os_type: gmcapi::host_os_type::UNIX,
+            pci_config_mirror: Some(fw::pci_config_mirror_for_family(self.fw_family)),
+            pf0_device_control2_reg: pci.device_control2,
+            pcie_link_cap: pci.link_cap,
+            // No PCIe atomic operations are enabled for this target pair. R620 only
+            // fills the separate completer mask on its Blackwell-specific path.
+            pcie_atomics_op_mask: 0,
+            pcie_atomics_cpl_dev_cap_mask: 0,
+            max_user_va: pci.max_user_va,
+            host_page_size: u32::try_from(pci.page_size).map_err(|_| EINVAL)?,
+            chipset: Some(gmcapi::ChipsetInfo {
+                // clConstruct: I/O coherent by default outside Tegra. PCI config
+                // accessibility was checked by the Linux provider, not assumed.
+                flags: u64::from(pci.config_accessible != 0) | (1 << 32),
+                fhb_businfo: pci.fhb_businfo,
+                fhb_revision: pci.fhb_revision,
+                chipset: 0x1000, // CS_UNKNOWN_PCIE; no invented vendor workaround classification.
+                ..Default::default()
+            }),
+            timeout_us_vgpu: 1_800_000,
+            timeout_us_graphics_mode: 4_000_000,
+            timeout_us_compute_mode: 30_000_000,
+            acpi,
+            hypervisor_type: 4, // OS_HYPERVISOR_UNKNOWN; rejected hypervisor guests above.
+            pcie_flags,
+            platform_flags: u64::from(acpi_bytes[0x380] != 0) * gmcapi::platform_flags::IS_PRIMARY,
+            feature_flags: gmcapi::feature_flags::DEFAULT_CHANNEL_INTERLEAVED_SCHED,
+            // TU10x/GA10x have no GH100+ system timer offset programming.
+            sys_timer_offset_ns: 0,
+            driver_name: b"nvdriver",
+            driver_version: self.release.fw_version().as_bytes(),
+            ..Default::default()
+        };
+        gmcapi::encode_boot_system_info(&si, &self.boot_registry_options(), words).map_err(fw_errno)
+    }
+
+    #[inline(never)]
+    fn gmc_init(&mut self) -> Result<(), i32> {
+        let mut request = Bytes::zeroed(4096)?;
+        // kvzalloc is u64-aligned; no protocol pointer is formed into unaligned wire data.
+        let words = unsafe {
+            core::slice::from_raw_parts_mut(request.get().as_mut_ptr().cast::<u64>(), 512)
+        };
+        let n = self.gmc_system_info(words)?;
+        let mut reply = Bytes::zeroed(gmcapi::STATIC_INFO_MAX_BYTES as usize)?;
+        let received = self.gmc_command(gmcapi::CMD_GSP_INIT, &words[..n], reply.get())?;
+        if !received.is_multiple_of(8) {
+            return Err(EIO);
+        }
+        let words = unsafe {
+            core::slice::from_raw_parts(reply.get().as_ptr().cast::<u64>(), received / 8)
+        };
+        self.init_static_info = gmcapi::decode_boot_static_info(words).map_err(fw_errno)?;
+        self.init_static_info_valid = true;
+        self.note(
+            b"GMCAPI init complete (reply bytes, FB, client heap base, limit)\0",
+            received as u64,
+            self.init_static_info.fb_length,
+            self.init_static_info.heap_base,
+            self.init_static_info.heap_limit,
+        );
+        Ok(())
+    }
+
     #[inline]
     fn is_fmc_boot(&self) -> bool {
         self.fw_family.boot_mode() == Some(nv_rs_core::gpu::gsp_boot::GspBootMode::Fmc)
@@ -2262,8 +2617,8 @@ impl Ga10xGsp {
             return Err(ETIMEDOUT);
         }
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
-        let pmu = nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false)
-            .pmu_reserved_size;
+        let pmu =
+            nv_rs_core::gpu::gsp_boot::wpr_params_for_profile(&profile, false).pmu_reserved_size;
         let mut packet = Bytes::zeroed(fsp::COT_PACKET_BYTES)?;
         let path = nv_rs_core::gpu::gsp_ucode::FMC_GB202_FIRMWARE;
         let (data, size, handle) = self.request_fw_path(path)?;
@@ -2357,7 +2712,13 @@ impl Ga10xGsp {
     fn fsp_dump(&self, what: &'static [u8], a: u64, b: u64) {
         let s = |i: u32| u64::from(self.rd(fsp::SCRATCH_GROUP_2 + i * 4));
         self.error(what, a, b, s(0), s(1));
-        self.error(b"  FSP scratch 2, 3; GSP HWCFG2\0", s(2), s(3), u64::from(self.frd(GSP, 0x0f4)), 0);
+        self.error(
+            b"  FSP scratch 2, 3; GSP HWCFG2\0",
+            s(2),
+            s(3),
+            u64::from(self.frd(GSP, 0x0f4)),
+            0,
+        );
     }
 
     #[inline(never)]
@@ -2365,8 +2726,11 @@ impl Ga10xGsp {
         self.program_sysmem_flush()?;
         self.bootloader_load()?;
         self.gsprm_load()?;
+        self.load_external_bindata()?;
         self.libos_init()?;
-        self.system_info()?;
+        if self.release.abi() == GspAbiVersion::R580 {
+            self.system_info()?;
+        }
         let boot_len = self.boot.backing.bytes;
         self.layout
             .place_wpr2(boot_len, self.image_len, self.turing())
@@ -2599,34 +2963,42 @@ impl Ga10xGsp {
             }
         }
         self.running = true;
-        let seq = u32::MAX; // GSP_INIT_DONE is an event; it carries no sequence of ours
-        let mut none = [0u8; 0];
-        match self.wait(
-            function::EVENT_GSP_INIT_DONE,
-            seq,
-            &mut none,
-            INIT_DONE_TIMEOUT_MS,
-        ) {
-            Ok((res, _)) => {
-                self.note(
-                    b"GSP-RM up: ms after booter-load, result\0",
-                    (now_ns() - t0) / 1_000_000,
-                    u64::from(res),
-                    0,
-                    0,
-                );
-                // GSP_INIT_DONE carries GSP-RM's init status: a failed init (e.g. NV_ERR_INVALID_STATE 0x40) answers
-                // no RPC afterwards, so the first one would only time out
-                if res != 0 {
-                    self.running = false;
-                    self.dump(b"GSP_INIT_DONE reported an error\0");
-                    return Err(EIO);
-                }
-            }
-            Err(e) => {
+        if self.release.abi() == GspAbiVersion::R620 {
+            if let Err(e) = self.gmc_init() {
                 self.running = false;
-                self.dump(b"no GSP_INIT_DONE\0");
+                self.dump(b"GMCAPI initialization failed\0");
                 return Err(e);
+            }
+        } else {
+            let seq = u32::MAX; // GSP_INIT_DONE is an event; it carries no sequence of ours
+            let mut none = [0u8; 0];
+            match self.wait(
+                function::EVENT_GSP_INIT_DONE,
+                seq,
+                &mut none,
+                INIT_DONE_TIMEOUT_MS,
+            ) {
+                Ok((res, _)) => {
+                    self.note(
+                        b"GSP-RM up: ms after booter-load, result\0",
+                        (now_ns() - t0) / 1_000_000,
+                        u64::from(res),
+                        0,
+                        0,
+                    );
+                    // GSP_INIT_DONE carries GSP-RM's init status: a failed init (e.g. NV_ERR_INVALID_STATE 0x40) answers
+                    // no RPC afterwards, so the first one would only time out
+                    if res != 0 {
+                        self.running = false;
+                        self.dump(b"GSP_INIT_DONE reported an error\0");
+                        return Err(EIO);
+                    }
+                }
+                Err(e) => {
+                    self.running = false;
+                    self.dump(b"no GSP_INIT_DONE\0");
+                    return Err(e);
+                }
             }
         }
         // Observe the selectors again after firmware initialization. The pre-GSP
@@ -2774,7 +3146,14 @@ impl Ga10xGsp {
         if self.running {
             let un = [0u8; 8]; // rpc_unloading_guest_driver_v1F_07: bInPMTransition 0, bGc6Entering 0, newLevel 0
             let mut none = [0u8; 0];
-            let r = self.rpc(function::UNLOADING_GUEST_DRIVER, &un, &mut none);
+            let r = if self.release.abi() == GspAbiVersion::R620 {
+                // GMCAPI suspend is fire-and-forget. Wait for the hardware suspended
+                // state below; do not wait for a response that is never sent.
+                self.push_gmc(gmcapi::CMD_GSP_SUSPEND, &[0], 0)
+                    .map(|_| (0, 0))
+            } else {
+                self.rpc(function::UNLOADING_GUEST_DRIVER, &un, &mut none)
+            };
             if !poll_sleep(2_000_000, || self.frd(GSP, 0x040) == 0x8000_0000) {
                 self.error(
                     b"unload: GSP mailbox0 after UNLOADING_GUEST_DRIVER (want 80000000)\0",
@@ -2909,6 +3288,7 @@ impl Ga10xGsp {
             &mut self.boot,
             &mut self.sig,
             &mut self.radix3,
+            &mut self.bindata_radix3,
             &mut self.wpr_meta,
             &mut self.libos,
             &mut self.rmargs,
@@ -2922,7 +3302,7 @@ impl Ga10xGsp {
         for b in self.logs.iter_mut() {
             b.free(dma);
         }
-        for b in self.image.iter_mut() {
+        for b in self.image.iter_mut().chain(self.bindata_image.iter_mut()) {
             b.free(dma);
         }
     }
@@ -3007,19 +3387,6 @@ pub(crate) fn boot(pci: *mut c_void) -> Result<Heap<Ga10xGsp>, (i32, bool, u32)>
     let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or((ENOMEM, false, 0))?;
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
-    // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots a 580 GSP-RM
-    // (580.196.07 on TU102 / TU116 / GA102 when driver_version is 580.196.07, else 580.178.04; its .fwversion is
-    // checked) and speaks that ABI whatever `gsp_abi` says, so userspace must match driver_version
-    if crate::gsp_bringup::gsp_abi() != nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 {
-        note(
-            pci,
-            b"GSP-RM 580 (gsp_abi is for gsp_bringup's path, not this one; driver_version picks 580.178.04 or 580.196.07)\0",
-            0,
-            0,
-            0,
-            0,
-        );
-    }
     // GA10x addresses 47 bits. nvdriver's probe holds the device at 32 bits for its lifetime: widen the streaming
     // mask first, or the system memory of every client (mapped per page with the DMA API) would be bounced through
     // swiotlb. The coherent mask stays at the probe's width, so our own buffers come from below 4 GiB (a 47-bit context

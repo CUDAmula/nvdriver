@@ -791,6 +791,15 @@ impl Ga10xGpu {
     // ---- facts from GSP-RM at boot ----
     #[inline(never)]
     fn static_info(&mut self) -> Result<fw::StaticInfo, i32> {
+        if !self.gsp.is_null() {
+            let gsp = unsafe { &*self.gsp };
+            if gsp.init_static_info_valid {
+                return Ok(gsp.init_static_info);
+            }
+            if gsp.abi() == nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620 {
+                return Err(EIO);
+            }
+        }
         let b = self.scratch(fw::static_info::BYTES)?;
         let _ = b;
         let (res, n) = self.rpc_scratch(function::GET_GSP_STATIC_INFO, fw::static_info::BYTES)?;

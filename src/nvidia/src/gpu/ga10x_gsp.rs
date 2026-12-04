@@ -1110,6 +1110,37 @@ impl Queues {
         wr64(page, 0x18, self.msgq)?;
         wr8(page, 0x30, 1)
     }
+
+    /// R620.85.02 GSP_ARGUMENTS_CACHED (200 bytes), including the required
+    /// external ucodes radix tree. gsp_init_args.h and kgspPopulateGspRmInitArgs.
+    pub fn write_rm_args_620(
+        &self,
+        page: &mut [u8],
+        dma: u64,
+        bindata_radix3: u64,
+        bindata_bytes: u64,
+        gpu_instance: u32,
+    ) -> Result<()> {
+        if bindata_radix3 == 0 || bindata_bytes == 0 {
+            return Err(Error::BadLayout);
+        }
+        zero(span_mut(page, 0, 200)?);
+        wr32(page, 0, 0x2050_5347)?; // "GSP "
+        wr16(page, 4, 200)?;
+        wr64(page, 8, 2)?; // GSP_ARGUMENTS_FLAG_STACK_IN_DMEM
+        wr64(page, 0x18, dma)?;
+        wr64(page, 0x20, self.cmdq)?;
+        wr64(page, 0x28, self.msgq)?;
+        wr32(page, 0x30, 24)?; // plaintext MCTP/NVDM header
+        wr32(page, 0x34, GSP_PAGE as u32)?;
+        wr32(page, 0x38, MAX_ELEMENT_BYTES as u32)?;
+        wr32(page, 0x3c, 4)?; // log2 header alignment
+        wr32(page, 0x40, 12)?; // log2 element alignment
+        wr32(page, 0x44, self.ptes as u32)?;
+        wr32(page, 0x64, gpu_instance)?;
+        wr64(page, 0x98, bindata_radix3)?;
+        wr64(page, 0xa0, bindata_bytes)
+    }
 }
 
 // ---- RPC framing (GSP_MSG_QUEUE_ELEMENT + rpc_message_header_v) ----
@@ -1579,32 +1610,33 @@ pub fn write_registry(out: &mut [u8]) -> Result<usize> {
 /// `RMRestrictProfilingToAdminUsers`, and `RMEnableEcc = 0` when `disable_ecc` is set).
 pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -> Result<usize> {
     let mut entries: [(&[u8], u32); 9] = [(b"\0", 0); 9];
-    let mut n = 0usize;
-    for &(name, val) in REGISTRY.iter() {
-        entries[n] = (name, val);
+    let mut n = 0;
+    visit_boot_registry(opts, |name, value| {
+        entries[n] = (name, value);
         n += 1;
+    });
+    write_registry_entries(out, &entries[..n])
+}
+
+/// One policy/order for legacy SET_REGISTRY and R620 NVKV initialization.
+pub fn visit_boot_registry(opts: &BootRegistryOptions, mut visit: impl FnMut(&'static [u8], u32)) {
+    for &(name, value) in &REGISTRY {
+        visit(name, value);
     }
     if opts.enable_resizable_bar {
-        entries[n] = (b"EnableResizableBar\0", 1);
-        n += 1;
+        visit(b"EnableResizableBar\0", 1);
     }
     if opts.enable_dyn_bar1_p2p {
-        entries[n] = (b"RMDynBar1P2PEnable\0", 1);
-        n += 1;
-        entries[n] = (b"RMDisableFeatureDisablement\0", 1);
-        n += 1;
-        entries[n] = (b"RMForceP2PType\0", 2);
-        n += 1;
+        visit(b"RMDynBar1P2PEnable\0", 1);
+        visit(b"RMDisableFeatureDisablement\0", 1);
+        visit(b"RMForceP2PType\0", 2);
     }
     if opts.unpriv_profiling {
-        entries[n] = (b"RMRestrictProfilingToAdminUsers\0", 0);
-        n += 1;
+        visit(b"RMRestrictProfilingToAdminUsers\0", 0);
     }
     if opts.disable_ecc {
-        entries[n] = (b"RMEnableEcc\0", 0);
-        n += 1;
+        visit(b"RMEnableEcc\0", 0);
     }
-    write_registry_entries(out, &entries[..n])
 }
 
 fn write_registry_entries(out: &mut [u8], entries: &[(&[u8], u32)]) -> Result<usize> {
@@ -1774,6 +1806,39 @@ mod tests {
     use super::*;
     use std::vec;
     use std::vec::Vec;
+
+    // Independently emitted by tools/gmcapi_boot_fixture.c with NVIDIA headers.
+    const NVIDIA_RMARGS_620: [u8; 200] = [
+        0x47, 0x53, 0x50, 0x20, 0xc8, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x66, 0x55, 0x44, 0x33,
+        0x22, 0x11, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x04, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn rmargs_620_matches_nvidia_layout_and_requires_bindata() {
+        let q = Queues::new(0x40000);
+        let mut out = [0xa5; 208];
+        q.write_rm_args_620(&mut out, 0x1122334455667000, 0x123456780000, 0x3000000, 7)
+            .unwrap();
+        assert_eq!(&out[..200], &NVIDIA_RMARGS_620);
+        assert_eq!(&out[200..], &[0xa5; 8]);
+        assert!(q
+            .write_rm_args_620(&mut out[..199], 0x1000, 0x2000, 4096, 0)
+            .is_err());
+        assert!(q.write_rm_args_620(&mut out, 0x1000, 0, 4096, 0).is_err());
+        assert!(q.write_rm_args_620(&mut out, 0x1000, 0x2000, 0, 0).is_err());
+    }
 
     #[test]
     fn booters_parse_as_on_the_rtx_3090() {

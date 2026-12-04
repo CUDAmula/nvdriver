@@ -5,12 +5,13 @@ RUST_COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C
 OUT := $(ROOT)/kernel-open/nvidia
 ABI_SRC := $(ROOT)/src/common/abi/src/lib.rs
 CORE_SRC := $(shell find src -name '*.rs')
+CORE_ASSETS := $(shell find src/gpu/ucode -type f)
 KERNEL_SRC := $(shell find kernel -name '*.rs')
 .PHONY: all clean
 all: $(OUT)/nv-rust.o_binary
 $(OUT)/libnv_rs_abi.rlib: $(ABI_SRC) Makefile $(ROOT)/utils.mk
 	$(RUSTC) $(RUST_COMMON) --crate-name nv_rs_abi --crate-type=rlib $< -o $@
-$(OUT)/libnv_rs_core.rlib: src/lib.rs $(CORE_SRC) $(OUT)/libnv_rs_abi.rlib Makefile
+$(OUT)/libnv_rs_core.rlib: src/lib.rs $(CORE_SRC) $(CORE_ASSETS) $(OUT)/libnv_rs_abi.rlib Makefile
 	$(RUSTC) $(RUST_COMMON) --crate-name nv_rs_core --crate-type=rlib $< --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib -o $@
 $(OUT)/libnv_rs_kernel.a: kernel/lib.rs $(KERNEL_SRC) $(OUT)/libnv_rs_core.rlib $(OUT)/libnv_rs_abi.rlib $(ROOT)/rust-toolchain.toml
 	$(RUSTC) $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_kernel $< --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib --extern nv_rs_core=$(OUT)/libnv_rs_core.rlib -L dependency=$(OUT) -o $@

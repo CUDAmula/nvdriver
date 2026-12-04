@@ -568,6 +568,29 @@ pub fn encode_system_info(si: &SystemInfo<'_>, out: &mut [u64]) -> Result<usize>
     }
 }
 
+/// The split-RM boot policy, shared with the legacy packed registry encoder.
+/// Keep the caller's typed registry empty to avoid duplicate/contradictory keys.
+pub fn encode_boot_system_info(
+    si: &SystemInfo<'_>,
+    options: &crate::gpu::ga10x_gsp::BootRegistryOptions,
+    out: &mut [u64],
+) -> Result<usize> {
+    if !si.registry.is_empty() {
+        return Err(Error::BadLayout);
+    }
+    let used = encode_system_info(si, out)?;
+    let available = out.len() - used;
+    let mut kv = Nvkv::new(&mut out[used..]);
+    crate::gpu::ga10x_gsp::visit_boot_registry(options, |name, value| {
+        kv.string8(si_key::REGKEY_NAME, name);
+        kv.imm32(si_key::REGKEY_VALUE_U32, value);
+    });
+    if kv.len() > available {
+        return Err(Error::Truncated);
+    }
+    Ok(used + kv.len())
+}
+
 /// Writes a `GMCAPI_HEADER` followed by `payload` words, returning the byte length written.
 ///
 /// Header fields follow `gpuSendGmcRpc_KERNEL`: `command`, `size = payload bytes`,
@@ -609,11 +632,17 @@ pub fn write_message(
 /// `NVGMC_SC_*` static-info keys the GSP returns in the `GMCAPI_CMD_GSP_INIT` reply, read from
 /// `interface/gmcapi/gmcapi_gsp_config.h` (620.73.04).
 pub mod sc_key {
+    pub const FB_REGION_COUNT: u16 = 0x0010;
+    pub const FB_REGION_FLAGS: u16 = 0x0012;
     pub const VBIOS_REVISION: u16 = 0x0052;
     pub const INTERNAL_CLIENT_HANDLE: u16 = 0x0ff0;
     pub const INTERNAL_DEVICE_HANDLE: u16 = 0x0ff1;
     pub const INTERNAL_SUBDEVICE_HANDLE: u16 = 0x0ff2;
     pub const FB_LENGTH: u16 = 0x1010;
+    pub const FB_REGION_BASE: u16 = 0x1011;
+    pub const FB_REGION_LIMIT: u16 = 0x1012;
+    pub const FB_REGION_RESERVED: u16 = 0x1013;
+    pub const MISC_FEATURES: u16 = 0x1001;
     pub const BAR1_PDE_BASE: u16 = 0x1020;
     pub const BAR2_PDE_BASE: u16 = 0x1021;
     pub const VMMU_SEGMENT_SIZE: u16 = 0x1050;
@@ -621,6 +650,8 @@ pub mod sc_key {
     pub const WPR_LAYOUT_FRTS_OFFSET: u16 = 0x1081;
     pub const GPU_NAME_STRING: u16 = 0x2000;
     pub const GPU_SHORT_NAME_STRING: u16 = 0x2001;
+    pub const GPU_GID_SHA1: u16 = 0x2002;
+    pub const ENGINE_MASK: u16 = 0x1100;
 }
 
 /// One decoded NVKV value: the raw words plus the element count that applies to them.
@@ -787,7 +818,7 @@ pub struct GspStaticInfo {
 /// `SEQ*` entries name successive keys, so `at` selects the position; an instance index or a shape
 /// of the wrong width is a malformed reply rather than a value to truncate to zero.
 fn scalar_u64(index: u16, at: usize, value: NvkvValue<'_>) -> Result<u64> {
-    if index != 0 {
+    if index != 0 || matches!(value, NvkvValue::Array64 { count, .. } if count != 1) {
         return Err(Error::BadLayout);
     }
     value.u64_at(at).ok_or(Error::BadLayout)
@@ -795,7 +826,7 @@ fn scalar_u64(index: u16, at: usize, value: NvkvValue<'_>) -> Result<u64> {
 
 /// `scalar_u64` for the 32-bit static-info keys.
 fn scalar_u32(index: u16, at: usize, value: NvkvValue<'_>) -> Result<u32> {
-    if index != 0 {
+    if index != 0 || matches!(value, NvkvValue::Array32 { count, .. } if count != 1) {
         return Err(Error::BadLayout);
     }
     value.u32_at(at).ok_or(Error::BadLayout)
@@ -823,8 +854,12 @@ pub fn decode_static_info(words: &[u64], name_out: &mut [u8]) -> Result<GspStati
             _ => 1,
         };
         for i in 0..repeated {
-            let Ok(offset) = u16::try_from(i) else { break };
+            let Ok(offset) = u16::try_from(i) else {
+                malformed = Some(Error::BadLayout);
+                break;
+            };
             let Some(k) = key.checked_add(offset) else {
+                malformed = Some(Error::BadLayout);
                 break;
             };
             let parsed = match k {
@@ -880,6 +915,233 @@ pub fn decode_static_info(words: &[u64], name_out: &mut [u8]) -> Result<GspStati
         return Err(e);
     }
     info.entries = entries;
+    Ok(info)
+}
+
+/// GMC engine type/instance -> stable NV2080 engine number used by this driver's
+/// kernel side. R620's internal RM_ENGINE_TYPE numbers differ; never copy those
+/// internal numbers into NV2080-facing masks. NVIDIA gpu_engine_type.c and
+/// class/cl2080_notification.h define this mapping.
+pub const fn gmc_engine_to_nv2080(kind: u16, instance: u32) -> Option<u32> {
+    let (base, count) = match kind {
+        1 => (1, 8),                   // GR
+        2 if instance < 10 => (9, 10), // COPY0..9
+        2 => {
+            return if instance < 20 {
+                Some(0x34 + instance - 10)
+            } else {
+                None
+            }
+        }
+        3 => (0x13, 8), // NVDEC
+        4 if instance == 3 => return Some(0x3f),
+        4 => (0x1b, 3),                        // NVENC0..2
+        5..=17 => (0x1e + kind as u32 - 5, 1), // VP..FBFLCN
+        18 => (0x2b, 8),                       // NVJPEG
+        19 if instance == 1 => return Some(0x3e),
+        19 => (0x33, 1), // OFA0
+        _ => return None,
+    };
+    if instance < count {
+        Some(base + instance)
+    } else {
+        None
+    }
+}
+
+/// Decode the init reply into the memory/engine facts consumed by Ga10xMem.
+/// All allocator-critical keys must be present; missing region flags must not
+/// turn a protected firmware region into client memory. Unknown keys remain
+/// forward-compatible. The largest complete unprotected region is selected,
+/// with its reserved tail excluded as in the R580 path.
+#[inline(never)]
+pub fn decode_boot_static_info(words: &[u64]) -> Result<crate::gpu::ga10x_gsp::StaticInfo> {
+    #[derive(Clone, Copy, Default)]
+    struct Region {
+        base: u64,
+        limit: u64,
+        reserved: u64,
+        flags: u32,
+        seen: u8,
+    }
+    let basic = decode_static_info(words, &mut [])?;
+    let mut info = crate::gpu::ga10x_gsp::StaticInfo {
+        fb_length: basic.fb_length,
+        bar1_pde: basic.bar1_pde_base,
+        bar2_pde: basic.bar2_pde_base,
+        client: basic.internal_client,
+        device: basic.internal_device,
+        subdevice: basic.internal_subdevice,
+        ..Default::default()
+    };
+    let mut regions = [Region::default(); 16];
+    let mut count = None;
+    let mut required = 0u16;
+    let mut invalid = false;
+    decode(words, |key, index, value| {
+        if invalid {
+            return;
+        }
+        if key == sc_key::ENGINE_MASK {
+            let n = match value {
+                NvkvValue::Array64 { count, .. } => count,
+                _ => {
+                    invalid = true;
+                    return;
+                }
+            };
+            if n == 0 || n > 0x1000 - usize::from(index) {
+                invalid = true;
+                return;
+            }
+            for i in 0..n {
+                let mask = value.u64_at(i).unwrap_or(0);
+                for bit in 0..64 {
+                    if mask & (1u64 << bit) != 0 {
+                        if let Some(t) = gmc_engine_to_nv2080(index + i as u16, bit) {
+                            info.engine_caps[(t / 32) as usize] |= 1 << (t % 32);
+                        }
+                    }
+                }
+            }
+            required |= 1 << 6;
+            return;
+        }
+        if key == sc_key::GPU_GID_SHA1 {
+            match value {
+                NvkvValue::Array8 { words, count: 16 } if index == 0 && words.len() == 2 => {
+                    let mut id = [0u8; 16];
+                    for (i, byte) in id.iter_mut().enumerate() {
+                        *byte = (words[i / 8] >> ((i % 8) * 8)) as u8;
+                    }
+                    info.uuid = Some(id);
+                }
+                _ => invalid = true,
+            }
+            return;
+        }
+        let n = match value {
+            NvkvValue::Seq32 { count, .. } | NvkvValue::Seq64 { count, .. } => count,
+            _ => 1,
+        };
+        for i in 0..n {
+            let Ok(offset) = u16::try_from(i) else {
+                invalid = true;
+                break;
+            };
+            let Some(k) = key.checked_add(offset) else {
+                invalid = true;
+                break;
+            };
+            let result = match k {
+                sc_key::FB_LENGTH => {
+                    required |= 1;
+                    Ok(())
+                }
+                sc_key::BAR1_PDE_BASE => {
+                    required |= 1 << 1;
+                    Ok(())
+                }
+                sc_key::BAR2_PDE_BASE => {
+                    required |= 1 << 2;
+                    Ok(())
+                }
+                sc_key::INTERNAL_CLIENT_HANDLE => {
+                    required |= 1 << 3;
+                    Ok(())
+                }
+                sc_key::INTERNAL_DEVICE_HANDLE => {
+                    required |= 1 << 4;
+                    Ok(())
+                }
+                sc_key::INTERNAL_SUBDEVICE_HANDLE => {
+                    required |= 1 << 5;
+                    Ok(())
+                }
+                sc_key::MISC_FEATURES => scalar_u64(index, i, value).map(|v| {
+                    info.split_vas = v & (1 << 7) != 0;
+                    required |= 1 << 7;
+                }),
+                sc_key::FB_REGION_COUNT => scalar_u32(index, i, value).and_then(|v| {
+                    if v == 0 || v > 16 || count.is_some() {
+                        return Err(Error::BadLayout);
+                    }
+                    count = Some(v as usize);
+                    Ok(())
+                }),
+                sc_key::FB_REGION_BASE
+                | sc_key::FB_REGION_LIMIT
+                | sc_key::FB_REGION_RESERVED
+                | sc_key::FB_REGION_FLAGS => match regions.get_mut(usize::from(index)) {
+                    Some(region) => {
+                        if matches!(value, NvkvValue::Array32 { count, .. } | NvkvValue::Array64 { count, .. } if count != 1)
+                        {
+                            invalid = true;
+                            break;
+                        }
+                        if k == sc_key::FB_REGION_FLAGS {
+                            value.u32_at(i).ok_or(Error::BadLayout).map(|v| {
+                                region.flags = v;
+                                region.seen |= 8;
+                            })
+                        } else {
+                            value.u64_at(i).ok_or(Error::BadLayout).map(|v| match k {
+                                sc_key::FB_REGION_BASE => {
+                                    region.base = v;
+                                    region.seen |= 1;
+                                }
+                                sc_key::FB_REGION_LIMIT => {
+                                    region.limit = v;
+                                    region.seen |= 2;
+                                }
+                                _ => {
+                                    region.reserved = v;
+                                    region.seen |= 4;
+                                }
+                            })
+                        }
+                    }
+                    None => Err(Error::BadLayout),
+                },
+                _ => Ok(()),
+            };
+            if result.is_err() {
+                invalid = true;
+                break;
+            }
+        }
+    })?;
+    let count = count.ok_or(Error::NotFound)?;
+    if invalid
+        || required != 0xff
+        || info.fb_length == 0
+        || info.client == 0
+        || info.device == 0
+        || info.subdevice == 0
+    {
+        return Err(Error::BadLayout);
+    }
+    if regions[count..].iter().any(|r| r.seen != 0) {
+        return Err(Error::BadLayout);
+    }
+    let mut best = 0;
+    for r in &regions[..count] {
+        if r.seen != 15 || r.limit < r.base || r.limit >= info.fb_length {
+            return Err(Error::BadLayout);
+        }
+        let length = r.limit - r.base + 1;
+        if r.reserved > length {
+            return Err(Error::BadLayout);
+        }
+        if r.flags & 4 == 0 && length - r.reserved > best {
+            best = length - r.reserved;
+            info.heap_base = r.base;
+            info.heap_limit = r.limit - r.reserved;
+        }
+    }
+    if best == 0 {
+        return Err(Error::NotFound);
+    }
     Ok(info)
 }
 
@@ -1043,6 +1305,103 @@ pub fn response_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Independently encoded with NVIDIA NVKV helpers in tools/gmcapi_boot_fixture.c.
+    const NVIDIA_BOOT_STATIC_WORDS: [u64; 29] = [
+        0x0000000120001010,
+        0x0000000200000000,
+        0x0000000220001020,
+        0x00000001f0000000,
+        0x00000001e0000000,
+        0x0000000310000ff0,
+        0x0000022200000111,
+        0x0000000000000333,
+        0x0000000120001001,
+        0x0000000000000080,
+        0x0000000200000010,
+        0x0000000320001011,
+        0x0000000000100000,
+        0x000000007fffffff,
+        0x0000000000001000,
+        0x0000000000000012,
+        0x0000000320011011,
+        0x0000000080000000,
+        0x00000001ffffffff,
+        0x0000000000000000,
+        0x0000000400010012,
+        0x0000000450011100,
+        0x0000000000000001,
+        0x0000000000000404,
+        0x0000000000000001,
+        0x0000000000000008,
+        0x0000001030002002,
+        0x0706000403020001,
+        0x0f0e0d0c0b0a0908,
+    ];
+
+    #[test]
+    fn boot_static_info_uses_unprotected_heap_and_public_engine_ids() {
+        let info = decode_boot_static_info(&NVIDIA_BOOT_STATIC_WORDS).unwrap();
+        assert_eq!(
+            (info.fb_length, info.bar1_pde, info.bar2_pde),
+            (0x200000000, 0x1f0000000, 0x1e0000000)
+        );
+        assert_eq!(
+            (info.client, info.device, info.subdevice),
+            (0x111, 0x222, 0x333)
+        );
+        assert_eq!((info.heap_base, info.heap_limit), (0x100000, 0x7fffefff));
+        assert!(info.split_vas);
+        assert_eq!(
+            info.uuid,
+            Some([1, 0, 2, 3, 4, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+        );
+        let mut expected = [0u32; 3];
+        for id in [1, 11, 52, 19, 63] {
+            expected[id / 32] |= 1 << (id % 32);
+        }
+        assert_eq!(info.engine_caps, expected);
+        assert_eq!(gmc_engine_to_nv2080(2, 19), Some(0x3d));
+        assert_eq!(gmc_engine_to_nv2080(2, 20), None);
+        assert_eq!(gmc_engine_to_nv2080(19, 1), Some(0x3e));
+        assert_eq!(gmc_engine_to_nv2080(19, 2), None);
+        assert_eq!(gmc_engine_to_nv2080(0, 0), None);
+    }
+
+    #[test]
+    fn boot_static_info_rejects_incomplete_protected_or_invalid_memory() {
+        // Locate exact instructions from the independent fixture, leaving payload words untouched.
+        let flags = NVIDIA_BOOT_STATIC_WORDS
+            .iter()
+            .position(|&w| w == instruction(NVKV_OPCODE_IMM32, sc_key::FB_REGION_FLAGS, 0))
+            .unwrap();
+        let base = NVIDIA_BOOT_STATIC_WORDS
+            .iter()
+            .position(|&w| w == instruction(NVKV_OPCODE_SEQ64, sc_key::FB_REGION_BASE, 3))
+            .unwrap();
+        let mut words = NVIDIA_BOOT_STATIC_WORDS;
+        words[flags] = instruction(NVKV_OPCODE_IMM32, 0x0fff, 0); // missing region flags
+        assert!(decode_boot_static_info(&words).is_err());
+        words = NVIDIA_BOOT_STATIC_WORDS;
+        words[flags] |= 4u64 << 32; // both regions protected
+        assert!(decode_boot_static_info(&words).is_err());
+        words = NVIDIA_BOOT_STATIC_WORDS;
+        words[base + 3] = 0x80000000; // reservation exceeds region
+        assert!(decode_boot_static_info(&words).is_err());
+        words = NVIDIA_BOOT_STATIC_WORDS;
+        words[base + 2] = 0x200000000; // inclusive limit outside FB
+        assert!(decode_boot_static_info(&words).is_err());
+        words = NVIDIA_BOOT_STATIC_WORDS;
+        words[flags] |= 16 << 16; // region index beyond storage
+        assert!(decode_boot_static_info(&words).is_err());
+        assert!(decode_boot_static_info(&[]).is_err());
+        for end in 0..NVIDIA_BOOT_STATIC_WORDS.len() - 3 {
+            assert!(
+                decode_boot_static_info(&NVIDIA_BOOT_STATIC_WORDS[..end]).is_err(),
+                "accepted incomplete required fields at {end}"
+            );
+        }
+    }
 
     #[test]
     fn plaintext_gmcapi_element_matches_nvidia_header_fixture() {
