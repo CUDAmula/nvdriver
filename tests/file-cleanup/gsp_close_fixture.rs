@@ -25,6 +25,7 @@ const CLASS_ROOT: u32 = 0;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_NO_MEMORY: u32 = 0x51;
+const ST_NOT_SUPPORTED: u32 = 0x56;
 struct Local<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for Local<T> {}
 mod nv_rs_core {
@@ -94,6 +95,7 @@ struct Ga10xGpu {
     control_calls: Vec<(u32, u32, u32, Vec<u8>)>,
     retained_live: Option<bool>,
     retained_engine: Option<u32>,
+    resource_count: Option<usize>,
 }
 #[derive(Default)]
 struct ResultStatus(Option<Result<u32, i32>>);
@@ -252,6 +254,7 @@ mod objs {
             g.held_resources.push((c, h));
             let mut result: ResourceSet = unsafe { core::mem::zeroed() };
             result.lease = 71;
+            result.count = g.resource_count.unwrap_or(1);
             Ok(result)
         }
         pub fn read(
@@ -262,11 +265,14 @@ mod objs {
             t: u64,
             i: usize,
         ) -> Result<Metadata, i32> {
-            if !held(g, c, h) || s != 9 || t != 71 || i != 0 {
+            if !held(g, c, h) || s != 9 || t != 71 || i >= g.resource_count.unwrap_or(1) {
                 return Err(-22);
             }
             let mut result: Metadata = unsafe { core::mem::zeroed() };
             result.buffer_handle = 83;
+            result.buffer_type = i as u32;
+            result.alignment = 4096;
+            result.page_size = 4096;
             Ok(result)
         }
         pub fn span(
@@ -292,7 +298,9 @@ mod objs {
             s: u64,
             t: u64,
         ) -> Result<(), i32> {
-            read(g, c, h, s, t, 0)?;
+            if !held(g, c, h) || s != 9 || t != 71 {
+                return Err(-22);
+            }
             Ok(())
         }
         pub fn release(
@@ -452,6 +460,12 @@ impl Node {
     }
 }
 mod fw {
+    pub fn wr16(p: &mut [u8], at: usize, v: u16) -> Result<(), ()> {
+        p.get_mut(at..at + 2)
+            .ok_or(())?
+            .copy_from_slice(&v.to_le_bytes());
+        Ok(())
+    }
     pub fn wr32(p: &mut [u8], at: usize, v: u32) -> Result<(), ()> {
         p.get_mut(at..at + 4)
             .ok_or(())?
@@ -787,6 +801,115 @@ fn private_channel_stop_cases() {
     );
     println!("Private retained stop bridge: 36 status/publication pairs, exact private-subdevice ABI, durable per-control progress, CE/SEC2, stale identity and explicit canonical retirement passed");
 }
+
+fn private_channel_bind_cases() {
+    fn setup(engine: u32, count: usize) -> objs::resources::ResourceKey {
+        let _ = node();
+        fixture_client(200, 0, 0);
+        gpu(0).epoch = 10;
+        object(103, 101, 0xc46f);
+        reserve_room(2);
+        assert_eq!(
+            private_uvm_alloc_channel_retainer(0, 10, 200, 201, 204, 100, 103),
+            0
+        );
+        assert_eq!(private_uvm_alloc_subdevice(0, 10, 200, 201, 205), 0);
+        gpu(0).retained_engine = Some(engine);
+        gpu(0).resource_count = Some(count);
+        private_uvm_acquire_resources(0, 10, 200, 204, 9).unwrap().0
+    }
+    for engine in [1, 2, 8, 0x26] {
+        for result in [
+            Ok(0),
+            Ok(0x1f),
+            Err((-5, false)),
+            Err((-5, true)),
+            Err((-110, true)),
+        ] {
+            let key = setup(engine, 1);
+            gpu(0).control_replies = vec![result];
+            assert_eq!(
+                private_uvm_bind_resources(&key, 205, &[(0, 0x10000)]),
+                result
+            );
+            let mut expected = vec![0; 0x230];
+            for (at, v) in [(0, engine), (12, 100), (16, 103), (40, 1)] {
+                wr(&mut expected, at, v);
+            }
+            expected[56..64].copy_from_slice(&0x10000u64.to_le_bytes());
+            assert_eq!(gpu(0).control_calls, vec![(200, 205, 0x2080012b, expected)]);
+            assert!(gpu(0).held_resources.contains(&(200, 204)));
+        }
+    }
+    // Full620 capacity, reversed IDs, and no truncation to hardware entries.
+    let key = setup(1, 14);
+    let bindings: Vec<_> = (0..14)
+        .rev()
+        .map(|i| (i, 0x10000 + u64::from(i) * 4096))
+        .collect();
+    assert_eq!(private_uvm_bind_resources(&key, 205, &bindings), Ok(0));
+    let bytes = &gpu(0).control_calls[0].3;
+    for (i, &(id, va)) in bindings.iter().enumerate() {
+        assert_eq!(
+            u16::from_le_bytes(
+                bytes[48 + 32 * i + 28..48 + 32 * i + 30]
+                    .try_into()
+                    .unwrap()
+            ),
+            id as u16
+        );
+        assert_eq!(
+            u64::from_le_bytes(bytes[48 + 32 * i + 8..48 + 32 * i + 16].try_into().unwrap()),
+            va
+        );
+    }
+    for bad in 0..12 {
+        let mut key = setup(1, 2);
+        let mut bindings = vec![(0, 0x10000), (1, 0x20000)];
+        let mut sub = 205;
+        match bad {
+            0 => key.epoch += 1,
+            1 => key.lease += 1,
+            2 => key.space += 1,
+            3 => sub = 201,
+            4 => gpu(0).retained_live = Some(false),
+            5 => bindings[1].0 = 0,
+            6 => bindings[1].0 = 65536,
+            7 => bindings[0].1 += 1,
+            8 => {
+                bindings.pop();
+            }
+            9 => bindings.push((2, 0x30000)),
+            10 => gpu(0).retiring = true,
+            _ => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.used && m.client == 200 && m.object == 204)
+                    .unwrap()
+                    .pending = true
+            }
+        }
+        assert_ne!(
+            private_uvm_bind_resources(&key, sub, &bindings),
+            Ok(0),
+            "case {bad}"
+        );
+        assert!(gpu(0).control_calls.is_empty());
+    }
+    for engine in [9, 10, 0x34, 0x40] {
+        let key = setup(engine, 0);
+        assert_eq!(private_uvm_bind_resources(&key, 205, &[]), Ok(0));
+        assert!(gpu(0).control_calls.is_empty());
+    }
+    let key = setup(1, 1);
+    gpu(0).params_error = Some(-12);
+    assert_eq!(
+        private_uvm_bind_resources(&key, 205, &[(0, 0x10000)]),
+        Err((-12, false))
+    );
+    assert!(gpu(0).control_calls.is_empty());
+    println!("Actual private bind: canonical c574/source/runtime/lease, exact private subdevice, full14 buffers, engine-specific staged PROMOTE, CE0 and preserved publication errors passed");
+}
 fn find_mut_for_test(c: u32, h: u32) -> &'static mut Mirror {
     table()
         .iter_mut()
@@ -1016,6 +1139,21 @@ fn directory_wire_cases() {
     println!("Directory protocol: exact-VA64/65 channels, v2/v3 wire ABI, disable/SET/UNSET/resume failures, pending-sibling cleanup and runtime retirement passed");
 }
 fn main() {
+    private_channel_bind_cases();
+    let _ = node();
+    object(103, 101, 0xc56f);
+    for class in [0x95a1, 0xcba2] {
+        assert_eq!(
+            sec2_native_alloc_status(100, 103, class),
+            Some(ST_NOT_SUPPORTED)
+        );
+        assert_eq!(sec2_native_alloc_status(101, 103, class), None);
+        assert_eq!(sec2_native_alloc_status(100, 104, class), None);
+    }
+    for class in [0xc5c0, 0xc5b5, 0xc4b0, 0xc574] {
+        assert_eq!(sec2_native_alloc_status(100, 103, class), None);
+    }
+    assert!(gpu(0).calls.is_empty());
     descriptor_routing_cases();
     resource_free_preflight_cases();
     directory_quiescence_cases();

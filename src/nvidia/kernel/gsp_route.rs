@@ -1620,6 +1620,18 @@ fn gsp_only(class: u32) -> bool {
         || is_gsp_media_class(class)
 }
 
+/// Neither SEC2 class has a canonical native context constructor here. Published
+/// R620 omits cba2 on TU106/GA104; portable legacy95a1 is not native backing.
+/// Reject mirrored allocations until supported-class, group/VA ownership and
+/// checked promotion/retirement exist. Internal SEC2 boot use is separate.
+fn sec2_native_alloc_status(client: u32, parent: u32, class: u32) -> Option<u32> {
+    if !matches!(class, 0x95a1 | 0xcba2) {
+        return None;
+    }
+    find(client, parent)?;
+    Some(ST_NOT_SUPPORTED)
+}
+
 /// Native duplication already reserved its handle and shared native backing.
 /// Reserve mirror/private-VA ownership too, before the firmware can see it.
 #[inline(never)]
@@ -2180,6 +2192,97 @@ pub(crate) fn private_uvm_release_resources(
     .map_err(|_| ST_INVALID_STATE)
 }
 
+/// Caller owns the exact mapping/binding records and has durably marked its
+/// Session lease published before entry. Never resolve application handles as
+/// lifetime proof or truncate the resource list. Any published RPC failure must
+/// keep these records until checked STOP/eviction and mapping retirement.
+#[inline(never)]
+pub(crate) fn private_uvm_bind_resources(
+    key: &objs::resources::ResourceKey,
+    subdevice: u32,
+    resources: &[(u32, u64)],
+) -> Result<u32, (i32, bool)> {
+    if ga10x::mapping_epoch(key.gpu) != Some(key.epoch)
+        || client_pending(key.client)
+        || !find(key.client, subdevice)
+            .is_some_and(|m| m.gpu == key.gpu && m.owner == 0 && m.class == 0x2080 && !m.pending)
+    {
+        return Ok(ST_INVALID_STATE);
+    }
+    let Some(channel) = private_uvm_retained_channel(key.gpu, key.epoch, key.client, key.retainer)
+    else {
+        return Ok(ST_INVALID_STATE);
+    };
+    if !channel.live
+        || channel.space_id != key.space
+        || !find(channel.client, channel.channel)
+            .is_some_and(|m| m.gpu == key.gpu && !m.pending && is_gsp_channel_class(m.class))
+    {
+        return Ok(ST_INVALID_STATE);
+    }
+    // Metadata reads validate the lease. CE has no entries, but still needs the
+    // exact lease check below before accepting a successful zero-resource bind.
+    if private_uvm_resources_publishing(key).is_err() {
+        return Ok(ST_INVALID_STATE);
+    }
+    let is_gr = (1..=8).contains(&channel.engine);
+    if resources.is_empty() {
+        return Ok(
+            if matches!(channel.engine, 9..=0x12 | 0x34..=0x3d | 0x40..=0x53) {
+                0
+            } else {
+                ST_INVALID_ARGUMENT
+            },
+        );
+    }
+    if resources.len() > objs::resources::MAX_RESOURCES || (!is_gr && channel.engine != 0x26) {
+        return Ok(ST_INVALID_ARGUMENT);
+    }
+    let mut seen = 0u16;
+    for &(id, va) in resources {
+        if id > u16::MAX as u32 || (!is_gr && id != 0) {
+            return Ok(ST_INVALID_ARGUMENT);
+        }
+        let mut found = None;
+        for i in 0..resources.len() {
+            let Ok(meta) = private_uvm_resource_info(key, i) else {
+                return Ok(ST_INVALID_STATE);
+            };
+            if meta.buffer_type == id {
+                let alignment = meta.alignment.max(u64::from(meta.page_size));
+                if alignment == 0 || va % alignment != 0 || seen & (1 << i) != 0 {
+                    return Ok(ST_INVALID_ARGUMENT);
+                }
+                found = Some(i);
+                break;
+            }
+        }
+        let Some(i) = found else {
+            return Ok(ST_INVALID_ARGUMENT);
+        };
+        seen |= 1 << i;
+    }
+    // More metadata than bindings means the caller omitted resources.
+    if private_uvm_resource_info(key, resources.len()).is_ok() {
+        return Ok(ST_INVALID_ARGUMENT);
+    }
+    let mut buffer = crate::ga10x_mem::params(0x230).map_err(|e| (e, false))?;
+    let p = &mut buffer.get()[..0x230];
+    let malformed = |_| (crate::ga10x_gsp::EINVAL, false);
+    fw::wr32(p, 0, channel.engine).map_err(malformed)?;
+    fw::wr32(p, 12, channel.client).map_err(malformed)?;
+    fw::wr32(p, 16, channel.channel).map_err(malformed)?;
+    fw::wr32(p, 40, resources.len() as u32).map_err(malformed)?;
+    for (i, &(id, va)) in resources.iter().enumerate() {
+        fw::wr64(p, 48 + 32 * i + 8, va).map_err(malformed)?;
+        if is_gr {
+            fw::wr16(p, 48 + 32 * i + 28, id as u16).map_err(malformed)?;
+        }
+    }
+    let g = ga10x::get(key.gpu).ok_or((crate::ga10x_gsp::EINVAL, false))?;
+    g.rm_control_staged(key.client, subdevice, 0x2080_012b, p)
+}
+
 /// Prevent firmware FREE of a leased c574 or ANY ancestor, before side effects.
 /// The native alias pins CHID/instance/TSG/share and context backing. A bad parent
 /// chain cannot be taken as evidence that a firmware reference is absent.
@@ -2425,6 +2528,9 @@ fn post_alloc(
     params: &mut [u8],
     owner: u64,
 ) -> Option<u32> {
+    if let Some(st) = sec2_native_alloc_status(client, parent, class) {
+        return Some(st);
+    }
     let mirror = |gpu: u32| Mirror {
         used: true,
         pending: false,

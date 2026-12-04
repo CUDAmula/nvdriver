@@ -37,13 +37,13 @@ def main():
     if not mirror:
         raise ValueError('Missing actual mirror')
     rust_parts = ['#[derive(Clone, Copy)]\n' + mirror[0]]
-    rust_names = ['find', 'find_root', 'add', 'finish_reservation', 'client_pending',
+    rust_names = ['sec2_native_alloc_status', 'find', 'find_root', 'add', 'finish_reservation', 'client_pending',
                   'pending_pre', 'ensure_client', 'alloc_device_mirror', 'post_alloc_failed',
                   'post_dup_object', 'duplicate_mirror', 'is_ga10x_ambiguous_staged',
                   'private_uvm_source_ready', 'private_uvm_alloc_device', 'private_uvm_alloc_subdevice', 'alloc_subdevice_mirror', 'private_uvm_duplicate',
                   'private_uvm_duplicate_channel_object', 'private_uvm_alloc_channel_retainer', 'private_uvm_retained_channel', 'private_uvm_channel_source', 'private_uvm_stop_channel', 'ga10x_page_directory',
                   'private_uvm_object_pending', 'private_uvm_root_pending', 'private_uvm_free_leaf', 'private_uvm_free_root',
-                  'private_uvm_acquire_resources','resource_runtime','private_uvm_resource_info','private_uvm_resource_span','private_uvm_resources_publishing','private_uvm_release_resources','resource_subtree_held', 'drop_subtree', 'drop_client', 'free_client', 'free_client_on_gpu',
+                  'private_uvm_bind_resources', 'private_uvm_acquire_resources','resource_runtime','private_uvm_resource_info','private_uvm_resource_span','private_uvm_resources_publishing','private_uvm_release_resources','resource_subtree_held', 'drop_subtree', 'drop_client', 'free_client', 'free_client_on_gpu',
                   'free_memory_users', 'prepare_object_free', 'free_mirrored_object',
                   'needs_preflight', 'sync_gpu', 'close', 'prepare_gpu_close']
     for name in rust_names:
@@ -51,6 +51,9 @@ def main():
         if not match:
             raise ValueError('Missing production Rust function: ' + name)
         rust_parts.append(match[0])
+    post_alloc = re.search(r'^fn post_alloc\([^{}]*?\{.*?^\}', rust_code, re.M | re.S)[0]
+    if 'if let Some(st) = sec2_native_alloc_status(client, parent, class) {\n        return Some(st);\n    }' not in post_alloc:
+        raise ValueError('Native SEC2 allocation bypasses constructor guard')
     empty = re.search(r'^const EMPTY: Mirror = Mirror \{.*?^\};', rust_code, re.M | re.S)
     if not empty:
         raise ValueError('Missing production empty mirror')
@@ -104,7 +107,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='rmapi-close-') as tmp:
         tmp = Path(tmp)
         resource_code=(root/'src/nvidia/kernel/ga10x_resources.rs').read_text()
-        api=[]
+        api=[re.search(r'^pub\(crate\) const MAX_RESOURCES:.*?;',resource_code,re.M)[0]]
         for name in ['Metadata','ResourceSet','ResourceKey']:
             api.append('#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n'+re.search(r'^pub\(crate\) struct '+name+r' \{.*?^\}',resource_code,re.M|re.S)[0])
         api.append('#[derive(Clone, Copy, PartialEq, Eq)]\n'+re.search(r'^pub\(crate\) enum Retirement \{.*?^\}',resource_code,re.M|re.S)[0])

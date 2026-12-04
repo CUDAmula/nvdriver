@@ -18,6 +18,10 @@ use nv_rs_core::uvm::va_space::{
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3};
 
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "uvm_channel_callbacks.rs"]
+mod channel_callbacks;
+
 unsafe extern "C" {
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
     fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
@@ -116,6 +120,8 @@ struct SysmemPageTree {
     pages: KernelVec<PtPage>,
     /// One native allocation pin per entry, installed before any PTE write.
     external: KernelVec<Option<ExternalMapping>>,
+    #[cfg(not(nv_rs_edu_guest))]
+    channels: channel_callbacks::Channels,
 }
 
 impl SysmemPageTree {
@@ -136,6 +142,8 @@ impl SysmemPageTree {
             root_phys: 0,
             pages: KernelVec::new(),
             external: KernelVec::new(),
+            #[cfg(not(nv_rs_edu_guest))]
+            channels: channel_callbacks::Channels::new(),
         }
     }
 
@@ -253,6 +261,8 @@ impl SysmemPageTree {
         }
         self.pages.clear_and_free();
         self.external.clear_and_free();
+        #[cfg(not(nv_rs_edu_guest))]
+        self.channels.clear();
         if !dev.is_null() {
             unsafe { nv_rs_uvm_dev_put(dev) };
             self.dev = ptr::null_mut();
@@ -268,7 +278,10 @@ impl SysmemPageTree {
     }
 
     fn can_map(&self) -> bool {
-        !self.directory_retired
+        self.active
+            && self.token != 0
+            && self.hold == TreeHold::Normal
+            && !self.directory_retired
             && unsafe { rmapi_node::uvm_gpu_epoch(self.gpu_id) == Ok(self.epoch) }
     }
 
@@ -1432,11 +1445,15 @@ impl Backend for KernelUvmBackend {
     }
 
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
-        let Some(tree) = find_tree(gpu_va_space) else {
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
             return Ok(());
         };
         if !tree.source_epoch_matches() {
             return Err(Unavailable("page tree belongs to a different GPU runtime"));
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if tree.epoch != 0 {
+            tree.retire_native_channels()?;
         }
         if !tree.directory_retired {
             let (client, handle) = tree
@@ -1615,7 +1632,7 @@ impl Backend for KernelUvmBackend {
 
     fn retain_channel_into(
         &mut self,
-        _gpu_va_space: u64,
+        gpu_va_space: u64,
         channel: &RmUserObject,
         out: &mut ChannelInfo,
     ) -> Result<NvStatus, Unavailable> {
@@ -1625,10 +1642,15 @@ impl Backend for KernelUvmBackend {
         if st != status::OK {
             return Ok(st);
         }
-        // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        if !tree.can_map() {
+            return Ok(status::INVALID_STATE);
+        }
         #[cfg(not(nv_rs_edu_guest))]
-        if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
-            return Ok(status::OK);
+        if tree.epoch != 0 {
+            return Ok(tree.retain_native_channel(channel, out));
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
             match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
@@ -1655,6 +1677,24 @@ impl Backend for KernelUvmBackend {
         Ok(status::OK)
     }
 
+    fn map_channel_resource_for(
+        &mut self,
+        channel: u64,
+        gpu_va_space: u64,
+        resource: &ChannelResource,
+        va: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        if tree.epoch != 0 {
+            return Ok(tree.map_native_channel_resource(channel, resource, va));
+        }
+        let _ = channel;
+        self.map_channel_resource(gpu_va_space, resource, va)
+    }
+
     #[inline(never)]
     fn map_channel_resource(
         &mut self,
@@ -1663,10 +1703,10 @@ impl Backend for KernelUvmBackend {
         va: u64,
     ) -> Result<NvStatus, Unavailable> {
         let Some(tree) = find_tree_mut(gpu_va_space) else {
-            return Ok(status::OK);
+            return Ok(status::INVALID_STATE);
         };
-        if resource.descriptor == 0 || resource.size == 0 {
-            return Ok(status::OK);
+        if !tree.can_map() || tree.epoch != 0 || resource.descriptor == 0 || resource.size == 0 {
+            return Ok(status::INVALID_STATE);
         }
         // bit 63 of a GA10x resource address marks system memory (the FECS event buffer)
         let (descriptor, video) = (
@@ -1685,8 +1725,13 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::NO_MEMORY);
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-        Ok(status::OK)
+        Ok(
+            if unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                status::OK
+            } else {
+                status::INVALID_STATE
+            },
+        )
     }
 
     fn unmap_channel_resource(
@@ -1695,10 +1740,19 @@ impl Backend for KernelUvmBackend {
         va: u64,
         size: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            #[cfg(not(nv_rs_edu_guest))]
+            if tree.epoch != 0 {
+                return tree.unmap_native_channel_resource(va, size);
+            }
             for i in 0..(size / PAGE_4K) {
                 tree.unmap_page_4k(va + i * PAGE_4K);
             }
+            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                return Err(Unavailable("channel unmap invalidate failed"));
+            }
+        } else {
+            return Err(Unavailable("channel page tree is missing"));
         }
         Ok(())
     }
@@ -1708,17 +1762,23 @@ impl Backend for KernelUvmBackend {
         channel: u64,
         resources: &[(u32, u64)],
     ) -> Result<NvStatus, Unavailable> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(token) = unsafe {
+            rmapi_node::uvm_private_channel_tree(*ptr::addr_of!(CURRENT_UVM_FILE) as u64, channel)
+        } {
+            let tree =
+                find_tree_mut(token).ok_or(Unavailable("private channel page tree is missing"))?;
+            return Ok(tree.bind_native_channel(channel, resources));
+        }
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        // GA10x: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place
-        #[cfg(not(nv_rs_edu_guest))]
-        if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
-            return Ok(NvStatus(st));
-        }
         let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle) } {
             Ok(id) => id,
             Err(st) => return Ok(st),
         };
+        if unsafe { rmapi_node::uvm_gpu_epoch(gpu_id) } != Ok(0) {
+            return Ok(status::INVALID_STATE);
+        }
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
             // referenced by the saved golden context image once per V2 VA space, before
@@ -1741,12 +1801,42 @@ impl Backend for KernelUvmBackend {
     }
 
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(token) = unsafe {
+            rmapi_node::uvm_private_channel_tree(*ptr::addr_of!(CURRENT_UVM_FILE) as u64, channel)
+        } {
+            let tree =
+                find_tree_mut(token).ok_or(Unavailable("private channel page tree is missing"))?;
+            return tree.stop_native_channel(channel, immediate);
+        }
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
+        let gpu = unsafe { rmapi_node::channel_gpu_id(client, handle) }
+            .map_err(|_| Unavailable("channel has no retained identity"))?;
+        if unsafe { rmapi_node::uvm_gpu_epoch(gpu) } != Ok(0) {
+            return Err(Unavailable(
+                "native channel has no private retention record",
+            ));
+        }
         Ok(unsafe { rmapi_node::stop_channel_context(client, handle, immediate) })
     }
 
-    fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
+    fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(token) = unsafe {
+            rmapi_node::uvm_private_channel_tree(*ptr::addr_of!(CURRENT_UVM_FILE) as u64, channel)
+        } {
+            let tree =
+                find_tree_mut(token).ok_or(Unavailable("private channel page tree is missing"))?;
+            return tree.release_native_channel(channel);
+        }
+        let gpu = unsafe { rmapi_node::channel_gpu_id((channel >> 32) as u32, channel as u32) }
+            .map_err(|_| Unavailable("channel has no retained release identity"))?;
+        if unsafe { rmapi_node::uvm_gpu_epoch(gpu) } != Ok(0) {
+            return Err(Unavailable(
+                "native release has no private retention record",
+            ));
+        }
         Ok(())
     }
 
@@ -2685,6 +2775,14 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_locked(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
     unsafe {
+        // Channel callbacks can retain failed registrations which the portable
+        // file never published. Retire them before any file-wide pool can go.
+        #[cfg(not(nv_rs_edu_guest))]
+        for tree in (&mut *ptr::addr_of_mut!(PAGE_TREES)).iter_mut() {
+            if tree.active && tree.epoch != 0 && tree.retire_native_channels().is_err() {
+                return;
+            }
+        }
         let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
         for slot in ranges.iter_mut() {
             free_managed_range_slot(slot, true);

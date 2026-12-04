@@ -303,6 +303,7 @@ mod uvm {
     }
     struct SysmemPageTree {
         active: bool,
+        epoch: u64,
         owner: usize,
         token: u64,
         rm_space_id: u64,
@@ -314,6 +315,9 @@ mod uvm {
     }
     type NvStatus = u32;
     impl SysmemPageTree {
+        fn retire_native_channels(&mut self) -> Result<(), Unavailable> {
+            Ok(())
+        }
         fn rm_handle(&self, _: bool) -> Result<(u32, u32), NvStatus> {
             Ok(((self.token >> 32) as u32, self.token as u32))
         }
@@ -388,6 +392,7 @@ mod uvm {
     include!("uvm_production.inc");
     fn tree(gpu: u32, owner: usize) -> SysmemPageTree {
         SysmemPageTree {
+            epoch: 10,
             active: true,
             owner,
             token: gpu as u64,

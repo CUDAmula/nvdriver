@@ -16,6 +16,22 @@ use kernel_vec::KernelVec;
 const PAGE_4K: u64 = 4096;
 const PAGE_2M: u64 = 2 * 1024 * 1024;
 const KEPT_OWNER: usize = usize::MAX;
+// This fixture owns external allocations only. Actual channel state and fault
+// boundaries are exercised by verify_channel_callbacks.py.
+mod channel_callbacks {
+    pub struct Channels;
+    impl Channels {
+        pub const fn new() -> Self {
+            Self
+        }
+        pub fn clear(&mut self) {}
+    }
+}
+impl SysmemPageTree {
+    fn retire_native_channels(&mut self) -> Result<(), Unavailable> {
+        Ok(())
+    }
+}
 include!("location_oracle.inc");
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HugeMapResult {
