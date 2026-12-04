@@ -6,6 +6,8 @@
 //! copy the parameter block and the escape block back. Like `nvidia_ioctl`, the ioctl result
 //! is `-EINVAL` when the dispatcher refuses the request and 0 otherwise, with the NV status
 //! inside the escape block; the block is copied back in both cases.
+use crate::gpu::gsp_channel::{self, ChannelLayout};
+use crate::gpu::gsp_rpc::GspAbiVersion;
 use crate::gpu_nice::GpuNiceTable;
 use crate::inventory;
 use crate::mmu::ramin::Aperture;
@@ -541,7 +543,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         Some((method, key))
     }
 
-    /// What has to be copied before [`Self::execute`]. Only a control request that ends
+    fn channel_input_layout(&self, owner: u64, top: &[u8]) -> Result<ChannelLayout, NvStatus> {
+        let mut version = [0u8; 64];
+        let n = self.copy_negotiated_version(owner, &mut version);
+        let declared = word(top, if top.len() == 32 { 24 } else { 32 });
+        ChannelLayout::for_request(declared, &version[..n]).map_err(|_| status::INVALID_ARGUMENT)
+    }
+
+    /// What has to be copied before [`Self::execute`]. Only a request that ends
     /// before its parameter copy changes `top` (its status field).
     pub fn prepare(&self, call: &Call, top: &mut [u8]) -> Step {
         let Call {
@@ -573,6 +582,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         match escape {
             escape::RM_ALLOC => {
                 let address = quad(top, 16);
+                if address != 0 && gsp_channel::is_gsp_channel_class(class) {
+                    return match self.channel_input_layout(caller.owner, top) {
+                        Ok(layout) => Step::Copy {
+                            address,
+                            len: layout.bytes,
+                        },
+                        Err(st) => {
+                            set_word(top, if top.len() == 32 { 28 } else { 40 }, st.0);
+                            Step::Finish(0)
+                        }
+                    };
+                }
                 match resources::parameter_size(class, address != 0) {
                     Ok(len) => Step::Copy {
                         address,
@@ -2052,6 +2073,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
                 let legacy = top.len() == 0x20;
+                let channel_layout =
+                    if gsp_channel::is_gsp_channel_class(class) && quad(top, 16) != 0 {
+                        self.channel_input_layout(caller.owner, top).map(Some)
+                    } else {
+                        Ok(None)
+                    };
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
@@ -2085,8 +2112,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     nested: &mut [],
                 };
                 let result = if fixed == status::OK {
-                    self.server
-                        .alloc(caller, &mut request, quad(top, 16) != 0, params, &mut bound)
+                    match channel_layout {
+                        Ok(Some(layout)) => alloc_channel_compat(
+                            &mut self.server,
+                            caller,
+                            &mut request,
+                            params,
+                            &mut bound,
+                            layout,
+                        ),
+                        Ok(None) => self.server.alloc(
+                            caller,
+                            &mut request,
+                            quad(top, 16) != 0,
+                            params,
+                            &mut bound,
+                        ),
+                        Err(st) => st,
+                    }
                 } else {
                     fixed
                 };
@@ -3206,6 +3249,47 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 }
 
+/// Keep Server's legacy resource table and full ownership/parent checks intact.
+/// GSP channel classes use a placeholder constructor; their actual allocation
+/// subsequently receives the original caller-layout buffer in gsp_route.
+#[inline(never)]
+fn alloc_channel_compat<const C: usize, const R: usize, A: RmAlloc, O: server::Objects>(
+    server: &mut Server<C, R, A>,
+    caller: &Caller,
+    request: &mut Alloc,
+    params: &mut [u8],
+    objects: &mut O,
+    input: ChannelLayout,
+) -> NvStatus {
+    if let Err(e) = input.check_user(params) {
+        return if e == crate::gpu::ga10x_gsp::Error::Unsupported {
+            status::NOT_SUPPORTED
+        } else {
+            status::INVALID_ARGUMENT
+        };
+    }
+    if input.bytes == gsp_channel::LEGACY_BYTES {
+        return server.alloc(caller, request, true, params, objects);
+    }
+    let legacy = ChannelLayout::for_abi(GspAbiVersion::R580);
+    // Use the existing fallible kernel allocator: large stack-array construction
+    // and return-value copies can introduce unsupported GOT memory calls.
+    let mut normalized = crate::rmapi::slab::DynVec::<u8, A>::new();
+    for _ in 0..gsp_channel::LEGACY_BYTES {
+        if !normalized.try_push(0) {
+            return status::NO_MEMORY;
+        }
+    }
+    if legacy.copy_user_prefix(&mut normalized, params).is_err() {
+        return status::INVALID_ARGUMENT;
+    }
+    let st = server.alloc(caller, request, true, &mut normalized, objects);
+    if st == status::OK {
+        set_word(params, input.cid, word(&normalized, legacy.cid));
+    }
+    st
+}
+
 #[cfg(test)]
 mod version_negotiation_tests {
     use super::*;
@@ -3224,6 +3308,169 @@ mod version_negotiation_tests {
     fn read_cstr(bytes: &[u8]) -> &[u8] {
         let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         &bytes[..len]
+    }
+
+    #[test]
+    fn channel_copy_plan_uses_per_file_version_or_exact_declared_size() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"580.178.04");
+        assert_eq!(run_version_ioctl(&mut node, 1, true, 0, b"620.85.02").0, 0);
+        assert_eq!(run_version_ioctl(&mut node, 2, true, 0, b"580.178.04").0, 0);
+        for size in [32usize, 48] {
+            let mut backing = [0u8; 48];
+            let top = &mut backing[..size];
+            set_word(top, 12, 0xc56f);
+            set_word(top, 16, 0x12340000);
+            let sz = if size == 32 { 24 } else { 32 };
+            let st = if size == 32 { 28 } else { 40 };
+            for (owner, declared, expected) in
+                [(1, 0, 376), (2, 0, 368), (3, 376, 376), (3, 368, 368)]
+            {
+                set_word(top, sz, declared);
+                let call = Call {
+                    caller: caller_for(owner),
+                    escape: escape::RM_ALLOC,
+                    control_node: true,
+                };
+                assert_eq!(
+                    node.prepare(&call, top),
+                    Step::Copy {
+                        address: 0x12340000,
+                        len: expected
+                    }
+                );
+            }
+            for (owner, declared) in [(1, 368), (1, 375), (3, 377)] {
+                set_word(top, sz, declared);
+                let call = Call {
+                    caller: caller_for(owner),
+                    escape: escape::RM_ALLOC,
+                    control_node: true,
+                };
+                assert_eq!(node.prepare(&call, top), Step::Finish(0));
+                assert_eq!(word(top, st), status::INVALID_ARGUMENT.0);
+            }
+            // A legacy channel class continues using its unchanged resource table.
+            set_word(top, 12, channel::CLASS_CHANNEL);
+            let call = Call {
+                caller: caller_for(1),
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            assert_eq!(
+                node.prepare(&call, top),
+                Step::Copy {
+                    address: 0x12340000,
+                    len: 368
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn channel_compat_keeps_server_ownership_checks_and_only_copies_cid() {
+        struct Observed {
+            channels: usize,
+        }
+        impl server::Objects for Observed {
+            fn construct(
+                &mut self,
+                object: &server::ObjectRef,
+                _: &'static resources::ResourceDescriptor,
+                p: &mut [u8],
+                _: &server::Scope,
+            ) -> NvStatus {
+                if gsp_channel::is_gsp_channel_class(object.class) {
+                    self.channels += 1;
+                    assert_eq!(p.len(), 368);
+                    assert_eq!(word(p, 0x20), 0x12345678);
+                    assert_eq!(word(p, 0x80), 11);
+                    assert!(p[0x90..].iter().all(|&b| b == 0));
+                    p.fill(0xee);
+                    set_word(p, 0x84, 57);
+                }
+                status::OK
+            }
+            fn destruct(&mut self, _: &server::ObjectRef) {}
+            fn control(
+                &mut self,
+                _: &server::ObjectRef,
+                _: &ControlMethod,
+                _: &mut [u8],
+            ) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+        }
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        alloc_root(&mut node, 1, 0xc1000001);
+        let caller = caller_for(1);
+        let mut objects = Observed { channels: 0 };
+        let mut device = Alloc {
+            root: 0xc1000001,
+            parent: 0xc1000001,
+            new: 0x80,
+            class: 0x80,
+            flags: 0,
+        };
+        assert_eq!(
+            node.server
+                .alloc(&caller, &mut device, true, &mut [0; 56], &mut objects),
+            status::OK
+        );
+        let mut req = Alloc {
+            root: device.root,
+            parent: device.new,
+            new: 0x123,
+            class: 0xc56f,
+            flags: 0,
+        };
+        let layout = ChannelLayout::for_abi(GspAbiVersion::R620);
+        let mut params = [0u8; 376];
+        set_word(&mut params, layout.userd_handle, 0x12345678);
+        set_word(&mut params, layout.engine, 11);
+        params[layout.instance..].fill(0xa5);
+        let original = params;
+        assert_eq!(
+            alloc_channel_compat(
+                &mut node.server,
+                &caller_for(2),
+                &mut req,
+                &mut params,
+                &mut objects,
+                layout
+            ),
+            status::INVALID_CLIENT
+        );
+        assert_eq!(objects.channels, 0);
+        assert_eq!(params, original);
+        set_word(&mut params, 0x20, 1);
+        assert_eq!(
+            alloc_channel_compat(
+                &mut node.server,
+                &caller,
+                &mut req,
+                &mut params,
+                &mut objects,
+                layout
+            ),
+            status::NOT_SUPPORTED
+        );
+        set_word(&mut params, 0x20, 0);
+        assert_eq!(
+            alloc_channel_compat(
+                &mut node.server,
+                &caller,
+                &mut req,
+                &mut params,
+                &mut objects,
+                layout
+            ),
+            status::OK
+        );
+        let mut expected = original;
+        set_word(&mut expected, layout.cid, 57);
+        assert_eq!(params, expected);
+        assert_eq!(objects.channels, 1);
     }
 
     fn run_version_ioctl(

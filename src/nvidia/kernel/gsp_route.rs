@@ -14,6 +14,7 @@ use crate::ga10x::{self, Ga10xGpu};
 use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::gsp_channel::{is_gsp_channel_class, ChannelLayout};
 use nv_rs_core::rmapi::pid_info as pi;
 
 unsafe extern "C" {
@@ -47,12 +48,6 @@ const ST_NO_MEMORY: u32 = 0x51;
 const RMCTRL_PRIVILEGED: u32 = 0x4;
 const RMCTRL_NON_PRIVILEGED: u32 = 0x8;
 const RMCTRL_INTERNAL: u32 = 0x80;
-
-/// Multi-generation GSP-RM channel (GPFIFO) classes (Turing through Blackwell).
-#[inline]
-fn is_gsp_channel_class(class: u32) -> bool {
-    matches!(class, 0xc46f | 0xc56f | 0xc86f | 0xc96f | 0xca6f)
-}
 
 /// Multi-generation GSP-RM GR compute / 3D / 2D / I2M classes (Turing through Blackwell).
 #[inline]
@@ -1762,7 +1757,10 @@ fn post_alloc(
             // back to the caller: the context share's subcontext id, a channel's ChID only (the kernel-side fields
             // of NV_CHANNEL_ALLOC_PARAMS stay ours, as with NVIDIA's kernel side)
             if is_gsp_channel_class(class) {
-                wr(params, 0x84, rd(p, 0x84));
+                let Ok(layout) = ChannelLayout::from_size(params.len()) else {
+                    return Some(ST_INVALID_ARGUMENT);
+                };
+                wr(params, layout.cid, rd(p, layout.cid));
             } else if class == 0x9067 {
                 wr(params, 8, rd(p, 8));
             }
@@ -1952,7 +1950,7 @@ fn free_memory_users(
     None
 }
 
-/// `AMPERE_CHANNEL_GPFIFO_A`: USERD = hUserdMemory[0] (+0x20) + userdOffset[0] (+0x40), which must be video memory
+/// GPFIFO channel: USERD = hUserdMemory[0] + userdOffset[0] in the caller ABI, which must be video memory
 /// with the 512-byte USERD inside it; the error notifier = hObjectError (+0), its first system-memory page.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1965,9 +1963,19 @@ fn channel(
     class: u32,
     p: &mut [u8],
 ) -> Result<u32, i32> {
-    let userd_off = u64::from(rd(p, 0x40)) | u64::from(rd(p, 0x44)) << 32;
-    let userd_h = node.classes.resolve_memory_handle(client, rd(p, 0x20));
-    wr(p, 0x20, userd_h);
+    let input = ChannelLayout::from_size(p.len()).map_err(|_| crate::ga10x_gsp::EINVAL)?;
+    if let Err(e) = input.check_user(p) {
+        return Ok(if e == fw::Error::Unsupported {
+            ST_NOT_SUPPORTED
+        } else {
+            ST_INVALID_ARGUMENT
+        });
+    }
+    let userd_off = rd64(p, input.userd_offset);
+    let userd_h = node
+        .classes
+        .resolve_memory_handle(client, rd(p, input.userd_handle));
+    wr(p, input.userd_handle, userd_h);
     let userd = node.classes.memory.find(client, userd_h).map(|m| m.backing);
     let userd_pa = match userd {
         Some(nv_rs_core::rmapi::memory::Backing::Video {

@@ -127,6 +127,9 @@ enum SubdevCtrlErr {
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
+    pub fn channel_layout(&self) -> nv_rs_core::gpu::gsp_channel::ChannelLayout {
+        nv_rs_core::gpu::gsp_channel::ChannelLayout::for_abi(unsafe { &*self.gsp }.abi())
+    }
     pub fn boot_id(&self) -> nv_rs_core::gpu::chip_arch::BootId {
         if self.gsp.is_null() {
             return nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, 0);
