@@ -8,13 +8,14 @@ use nv_rs_core::rmapi::slab::{RmAlloc, SlotStorage, VecStorage};
 use nv_rs_core::uvm::external_map::MappingRange;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::MappingAttributes;
-use nv_rs_core::uvm::va_space::{Protection, RmUserObject, TreeHold};
+use nv_rs_core::uvm::va_space::{GpuProperties, Protection, RmUserObject, TreeHold};
 use nv_rs_core::uvm::{mmu_v2, mmu_v3, status};
 use std::{cell::RefCell, collections::HashMap, ffi::c_void, mem, ptr, slice};
 mod kernel_vec;
 use kernel_vec::KernelVec;
 const PAGE_4K: u64 = 4096;
 const PAGE_2M: u64 = 2 * 1024 * 1024;
+const KEPT_OWNER: usize = usize::MAX;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HugeMapResult {
     Mapped,
@@ -131,6 +132,12 @@ mod rmapi_node {
     }
     pub unsafe fn uvm_may_use_rm_object(_: i32, _: u32, _: u32) -> NvStatus {
         status::OK
+    }
+    pub unsafe fn lookup_gpu_by_uuid(uuid: &[u8; 16]) -> Option<(u8, u32)> {
+        (*uuid == [2; 16]).then_some((1, 2))
+    }
+    pub unsafe fn gpu_arch_of_minor(_: u8) -> u32 {
+        0x170
     }
     pub unsafe fn nvlink_link_count(_: u32, _: u32) -> u32 {
         0
@@ -439,9 +446,148 @@ fn check_file_owner_lookup() {
     }
     assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
 }
+fn check_file_gpu_registrations() {
+    WORLD.with(|w| *w.borrow_mut() = World::default());
+    let mut node = Node {
+        gpus: MockGpus,
+        classes: Classes {
+            memory: memory::Table::new(),
+        },
+    };
+    node.classes.memory.insert(object(true)).unwrap();
+    unsafe {
+        RMAPI_NODE_PTR = &mut node;
+        CURRENT_UVM_FILE = 7;
+    }
+    WORLD.with(|w| w.borrow_mut().vector_fail = true);
+    assert_eq!(retain_gpu_registration(1, 2, 12), status::NO_MEMORY);
+    WORLD.with(|w| w.borrow_mut().vector_fail = false);
+    assert_eq!(retain_gpu_registration(32, 2, 12), status::INVALID_DEVICE);
+    assert_eq!(
+        Backend
+            .retain_gpu(&[2; 16], &request())
+            .unwrap()
+            .unwrap()
+            .id,
+        1
+    );
+    assert_eq!(retain_gpu_registration(1, 2, 13), status::INVALID_STATE);
+    WORLD.with(|w| w.borrow_mut().retiring = Some(2));
+    assert_eq!(
+        Backend
+            .retain_gpu(&[2; 16], &request())
+            .unwrap()
+            .unwrap_err(),
+        status::INVALID_STATE
+    );
+    WORLD.with(|w| w.borrow_mut().retiring = None);
+    unsafe {
+        (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).as_mut_slice()[0]
+            .as_mut()
+            .unwrap()
+            .references = u32::MAX;
+    }
+    assert_eq!(retain_gpu_registration(1, 2, 12), status::NO_MEMORY);
+    unsafe {
+        (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).as_mut_slice()[0]
+            .as_mut()
+            .unwrap()
+            .references = 1;
+    }
+    assert_eq!(retain_gpu_registration(1, 2, 12), status::OK);
+    for (owner, source) in [(7, 1), (8, 3)] {
+        unsafe {
+            CURRENT_UVM_FILE = owner;
+        }
+        if owner == 8 {
+            assert_eq!(retain_gpu_registration(1, 2, 12), status::OK);
+        }
+        let mut tree = SysmemPageTree::new();
+        assert!(tree.init(source, source as u32));
+        unsafe {
+            CURRENT_TREE = &mut tree;
+        }
+        assert_eq!(
+            Backend.map_external(source, &request(), PAGE_2M, PAGE_2M, 0, &attrs()),
+            Ok(status::OK)
+        );
+        unsafe {
+            (&mut *ptr::addr_of_mut!(PAGE_TREES)).push(tree).unwrap();
+        }
+    }
+    unsafe {
+        CURRENT_UVM_FILE = 7;
+        CURRENT_TREE = ptr::null_mut();
+    }
+    let maps = || unsafe {
+        (&*ptr::addr_of!(PAGE_TREES))
+            .iter()
+            .map(|t| t.external.iter().flatten().count())
+            .sum::<usize>()
+    };
+    let refs = || unsafe {
+        (&*ptr::addr_of!(GPU_REGISTRATIONS))
+            .iter()
+            .flatten()
+            .map(|r| r.references)
+            .sum::<u32>()
+    };
+    // Duplicate REGISTER cleanup drops only the temporary reference.
+    assert_eq!(Backend.release_gpu(1), Ok(()));
+    assert_eq!(refs(), 2);
+    assert_eq!(maps(), 2);
+    WORLD.with(|w| w.borrow_mut().flush_fail = true);
+    assert!(release_gpu_registration(1).is_err());
+    assert_eq!(refs(), 2);
+    assert_eq!(maps(), 2);
+    WORLD.with(|w| w.borrow_mut().flush_fail = false);
+    assert_eq!(release_gpu_registration(1), Ok(()));
+    assert_eq!(refs(), 1);
+    assert_eq!(maps(), 1); // the other file still owns its incoming mapping
+    finish_file_gpu_registrations(8, true);
+    unsafe {
+        let tree = &mut (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[1];
+        tree.owner = KEPT_OWNER;
+        tree.token = 0;
+        tree.hold = TreeHold::Kept;
+        CURRENT_UVM_FILE = 8;
+    }
+    // Reusing a file address cannot acquire or release the abandoned reference.
+    assert_eq!(release_gpu_registration(1), Ok(()));
+    assert_eq!(refs(), 1);
+    assert_eq!(retain_gpu_registration(1, 2, 12), status::OK);
+    assert_eq!(refs(), 2);
+    finish_file_gpu_registrations(8, false);
+    assert_eq!(refs(), 1);
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(2, 12, false) }, 0);
+    assert_eq!(maps(), 0);
+    assert_eq!(refs(), 1); // retained until verified whole-GPU stop
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(2, 99, true) }, 0);
+    assert_eq!(refs(), 1);
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(2, 12, true) }, 0);
+    assert_eq!(refs(), 0);
+    // A kept source tree also retains its own final registration.
+    unsafe {
+        CURRENT_UVM_FILE = 7;
+    }
+    assert_eq!(retain_gpu_registration(0, 1, 11), status::OK);
+    assert!(release_gpu_registration(0).is_err());
+    assert_eq!(refs(), 1);
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(1, 11, true) }, 0);
+    assert_eq!(refs(), 0);
+    assert_eq!(unsafe { nv_rs_uvm_retire_gpu_locked(3, 13, true) }, 0);
+    unsafe {
+        (&mut *ptr::addr_of_mut!(PAGE_TREES)).clear_and_free();
+        (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).clear_and_free();
+        RMAPI_NODE_PTR = ptr::null_mut();
+    }
+    assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
+}
+
 fn main() {
     check_peer_graph_retirement();
     check_file_owner_lookup();
+    check_file_gpu_registrations();
     // Real 2 MiB leaf: invalid partial split performs no write/flush; aligned
     // middle split retains two pins after the user's original handle closes.
     with_tree(true, |tree, node| {
@@ -634,5 +780,5 @@ fn main() {
         assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_2M), Ok(status::OK));
         WORLD.with(|w| w.borrow_mut().retiring = None);
     });
-    println!("external mapping production fixtures passed: pins, close-before-unmap, real 2M/4K walker, split, invalidate failure/retry, partial DMA/PT failure, allocation OOM, overlapping replacement, incoming graph/kept-tree retirement, runtime identity and file ownership");
+    println!("external mapping production fixtures passed: pins, close-before-unmap, real 2M/4K walker, split, invalidate failure/retry, partial DMA/PT failure, allocation OOM, overlapping replacement, incoming graph/kept-tree retirement, runtime identity, file ownership and registration retain/release/abandonment");
 }

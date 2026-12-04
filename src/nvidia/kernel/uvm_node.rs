@@ -1072,6 +1072,113 @@ static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
 
+/// A registration belongs to one UVM file and one GPU runtime. The temporary
+/// retain on a duplicate REGISTER is balanced without retiring existing maps.
+/// All accesses hold RM-node then UVM locks, like PAGE_TREES.
+#[derive(Clone, Copy)]
+struct GpuRegistration {
+    owner: usize,
+    minor: u8,
+    gpu_id: u32,
+    epoch: u64,
+    references: u32,
+}
+
+static mut GPU_REGISTRATIONS: KernelVec<Option<GpuRegistration>> = KernelVec::new();
+
+fn retain_gpu_registration(minor: u8, gpu_id: u32, epoch: u64) -> NvStatus {
+    let owner = unsafe { CURRENT_UVM_FILE };
+    if owner == 0
+        || owner == KEPT_OWNER
+        || gpu_id == 0
+        || usize::from(minor) >= nv_rs_core::uvm::va_space::MAX_GPUS
+    {
+        return status::INVALID_DEVICE;
+    }
+    let registrations = unsafe { &mut *ptr::addr_of_mut!(GPU_REGISTRATIONS) };
+    for registration in registrations.iter_mut().flatten() {
+        if registration.owner == owner && registration.minor == minor {
+            if registration.gpu_id != gpu_id || registration.epoch != epoch {
+                return status::INVALID_STATE;
+            }
+            let Some(references) = registration.references.checked_add(1) else {
+                return status::NO_MEMORY;
+            };
+            registration.references = references;
+            return status::OK;
+        }
+    }
+    let registration = Some(GpuRegistration {
+        owner,
+        minor,
+        gpu_id,
+        epoch,
+        references: 1,
+    });
+    if let Some(slot) = registrations.iter_mut().find(|slot| slot.is_none()) {
+        *slot = registration;
+    } else if registrations.push(registration).is_none() {
+        return status::NO_MEMORY;
+    }
+    status::OK
+}
+
+fn release_gpu_registration(minor: u8) -> Result<(), Unavailable> {
+    let owner = unsafe { CURRENT_UVM_FILE };
+    if owner == 0 || owner == KEPT_OWNER {
+        return Err(Unavailable("GPU release requires a live UVM file"));
+    }
+    let registrations = unsafe { &mut *ptr::addr_of_mut!(GPU_REGISTRATIONS) };
+    let Some(slot) = registrations.iter_mut().find(|slot| {
+        slot.is_some_and(|registration| registration.owner == owner && registration.minor == minor)
+    }) else {
+        // A completed global runtime retirement may have removed this entry.
+        return Ok(());
+    };
+    let registration = slot.as_mut().unwrap();
+    if registration.references > 1 {
+        registration.references -= 1;
+        return Ok(());
+    }
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    for tree in trees
+        .iter_mut()
+        .filter(|tree| tree.active && tree.owner == owner)
+    {
+        if tree.gpu_id == registration.gpu_id && tree.epoch == registration.epoch {
+            // A held/kept tree can survive core remove_gpu_va_space. Its source
+            // registration stays until the runtime confirms whole-GPU stop.
+            return Err(Unavailable("registered GPU still owns a page tree"));
+        }
+        for index in 0..tree.external.len() {
+            let Some(map) = tree.external.as_slice()[index] else {
+                continue;
+            };
+            if map.memory.gpu == registration.gpu_id && map.owner_epoch == registration.epoch {
+                if tree.unmap_external_range(map.range.start, map.range.length())? != status::OK {
+                    return Err(Unavailable("incoming GPU mapping could not be retired"));
+                }
+            }
+        }
+    }
+    *slot = None;
+    Ok(())
+}
+
+fn finish_file_gpu_registrations(owner: usize, kept: bool) {
+    let registrations = unsafe { &mut *ptr::addr_of_mut!(GPU_REGISTRATIONS) };
+    for slot in registrations.iter_mut() {
+        if let Some(registration) = slot.as_mut().filter(|r| r.owner == owner) {
+            if kept {
+                // Never attach abandoned references to a reused file address.
+                registration.owner = KEPT_OWNER;
+            } else {
+                *slot = None;
+            }
+        }
+    }
+}
+
 fn valid(file: *mut UvmFile) -> bool {
     !file.is_null() && (file as usize).is_multiple_of(mem::align_of::<UvmFile>())
 }
@@ -1093,15 +1200,23 @@ impl Backend for KernelUvmBackend {
                 return Ok(Err(st));
             }
         }
-        let Some((minor, _)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
+        let Some((minor, gpu_id)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
             return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
         };
+        let epoch = match unsafe { rmapi_node::uvm_gpu_epoch(gpu_id) } {
+            Ok(epoch) => epoch,
+            Err(st) => return Ok(Err(st)),
+        };
+        let st = retain_gpu_registration(minor, gpu_id, epoch);
+        if st != status::OK {
+            return Ok(Err(st));
+        }
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         Ok(Ok(GpuProperties::for_arch(minor, *uuid, arch)))
     }
 
-    fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
-        Ok(())
+    fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
+        release_gpu_registration(gpu)
     }
 
     fn create_gpu_va_space(
@@ -2237,7 +2352,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         if (&mut *file).release(&mut backend).is_err() {
             // The file storage is about to disappear. Keep every remaining
             // tree and its semaphore backing, with no reusable file/RM token.
-            // External allocation references are a separate integration gate.
+            // External backing pins and registrations follow the kept trees.
             let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
             for tree in trees.iter_mut() {
                 if tree.active && tree.owner == owner {
@@ -2264,6 +2379,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
                 }
             }
         }
+        finish_file_gpu_registrations(owner, kept);
         drain_deferred_tlb_and_frees(true);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
@@ -2324,6 +2440,14 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_locked(
             }
         }
     }
+    if stopped && result == 0 {
+        let registrations = unsafe { &mut *ptr::addr_of_mut!(GPU_REGISTRATIONS) };
+        for slot in registrations.iter_mut() {
+            if slot.is_some_and(|r| r.gpu_id == gpu_id && r.epoch == epoch) {
+                *slot = None;
+            }
+        }
+    }
     result
 }
 
@@ -2359,5 +2483,6 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
             }
         }
         trees.clear_and_free();
+        (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).clear_and_free();
     }
 }

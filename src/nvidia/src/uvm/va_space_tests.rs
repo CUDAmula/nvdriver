@@ -103,6 +103,9 @@ impl Backend for Mock {
     }
     fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
         self.log.push(format!("release_gpu {gpu}"));
+        if self.unavailable == Some("release_gpu") {
+            return Err(Unavailable("scripted GPU release failure"));
+        }
         Ok(())
     }
     fn create_gpu_va_space(
@@ -732,6 +735,66 @@ fn rejected_external_split_keeps_unsplit_mapping_metadata_for_retry() {
         0
     );
     assert_eq!(mock.taken(), ["unmap_external 101 200000000 3000"]);
+}
+
+#[test]
+fn failed_gpu_release_keeps_unregister_and_destroy_retryable() {
+    let (mut file, mut mock) = ready();
+    let route = ioctl::route_of(ioctl::UVM_UNREGISTER_GPU).unwrap();
+    let mut block = vec![0; route.size];
+    block[..16].copy_from_slice(&UUID_A);
+    mock.unavailable = Some("release_gpu");
+    assert!(file
+        .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+        .is_err());
+    assert_eq!(mock.taken(), ["destroy_gpu_va_space 101", "release_gpu 0"]);
+    // The VA space is already removed, but the registration must still exist.
+    mock.unavailable = None;
+    assert_eq!(
+        call(&mut file, &mut mock, route.command, &[(0, &UUID_A)]).0,
+        0
+    );
+    assert_eq!(mock.taken(), ["release_gpu 0"]);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    mock.taken();
+    mock.unavailable = Some("release_gpu");
+    assert!(file.release(&mut mock).is_err());
+    assert!(file.va_space().is_some());
+    assert_eq!(mock.taken(), ["release_gpu 0"]);
+    mock.unavailable = None;
+    assert!(file.release(&mut mock).is_ok());
+    assert_eq!(mock.taken(), ["release_gpu 0"]);
+    assert!(matches!(file, File::Uninitialized));
+}
+
+#[test]
+fn failed_registration_cleanup_keeps_gpu_for_unregister_retry() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(pool(&mut file, &mut mock, 0x2000_0000, 0x1000, &[], 0), 0);
+    mock.fail = Some(("pool_map_kernel", status::NO_MEMORY));
+    mock.unavailable = Some("release_gpu");
+    let route = ioctl::route_of(ioctl::UVM_REGISTER_GPU).unwrap();
+    let mut block = vec![0; route.size];
+    block[..16].copy_from_slice(&UUID_B);
+    put32(&mut block, 0x18, u32::MAX);
+    assert!(file
+        .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+        .is_err());
+    mock.fail = None;
+    mock.unavailable = None;
+    mock.taken();
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU,
+            &[(0, &UUID_B)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(mock.taken(), ["release_gpu 1"]);
+    file.release(&mut mock).unwrap();
 }
 
 #[test]

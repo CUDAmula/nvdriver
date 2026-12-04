@@ -335,6 +335,7 @@ mod uvm {
         }
     }
     static mut SEM_POOLS: Pools = Pools;
+    static mut GPU_REGISTRATIONS: Vec<Option<GpuRegistration>> = Vec::new();
     struct Backend;
     type KernelUvmBackend = Backend;
     #[allow(non_upper_case_globals)]
@@ -460,6 +461,22 @@ mod uvm {
         let owner = ptr::addr_of_mut!(file) as usize;
         unsafe {
             (&mut *ptr::addr_of_mut!(PAGE_TREES)).extend([tree(1, owner), tree(2, 123)]);
+            (&mut *ptr::addr_of_mut!(GPU_REGISTRATIONS)).extend([
+                Some(GpuRegistration {
+                    owner,
+                    minor: 0,
+                    gpu_id: 1,
+                    epoch: 11,
+                    references: 1,
+                }),
+                Some(GpuRegistration {
+                    owner: 123,
+                    minor: 1,
+                    gpu_id: 2,
+                    epoch: 12,
+                    references: 1,
+                }),
+            ]);
         }
         WORLD.with(|w| w.borrow_mut().file_error = true);
         unsafe {
@@ -474,6 +491,9 @@ mod uvm {
                 && kept.hold == TreeHold::Kept
         );
         assert_eq!(unsafe { CURRENT_UVM_FILE }, 0);
+        let registrations = unsafe { &*ptr::addr_of!(GPU_REGISTRATIONS) };
+        assert_eq!(registrations[0].unwrap().owner, KEPT_OWNER);
+        assert_eq!(registrations[1].unwrap().owner, 123);
         assert!(find_tree(2).is_none()); // release reset the current file
         unsafe {
             *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 123;

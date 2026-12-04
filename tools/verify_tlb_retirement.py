@@ -35,7 +35,7 @@ def main():
         ("uvm", "uvm_node.rs", "Backend", ["destroy_gpu_va_space", "unmap_external"],
          ["find_tree_mut", "find_tree", "keeps_memory", "free_managed_backing_pages",
           "drain_deferred_tlb_and_frees", "free_managed_range_slot",
-          "free_managed_ranges_for_owner", "nv_rs_uvm_file_release"]),
+          "free_managed_ranges_for_owner", "nv_rs_uvm_file_release", "finish_file_gpu_registrations"]),
     ]
     sources = [fixture, Path(__file__).resolve()]
     extracted = []
@@ -63,6 +63,8 @@ def main():
                 for name in ["VF_MMU_INVALIDATE", "VF_MMU_INVALIDATE_PDB", "VF_MMU_INVALIDATE_UPDB"]:
                     parts.append(re.search(r"^const " + name + r":[^;]+;", code, re.M)[0])
             if module == "uvm":
+                parts.append("#[derive(Clone, Copy)]\n" + re.search(
+                    r"^struct GpuRegistration \{.*?^\}", code, re.M | re.S)[0])
                 parts.append("#[derive(Clone, Copy)]\n" + re.search(
                     r"^struct ManagedRange \{.*?^\}", code, re.M | re.S)[0])
                 parts.append(re.search(r"^impl ManagedRange \{.*?^\}", code, re.M | re.S)[0])

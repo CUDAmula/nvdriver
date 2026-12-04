@@ -896,8 +896,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             };
             let result = backend.semaphore_pool_map_kernel(start, properties.id)?;
             if result != status::OK {
-                self.gpus[slot] = None;
+                // A failed release can retain mappings. Keep the registration
+                // visible to UNREGISTER/release until the backend confirms it.
                 backend.release_gpu(properties.id)?;
+                self.gpus[slot] = None;
                 return Ok(result);
             }
         }
@@ -921,6 +923,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if gpu.va_space.is_some() {
             self.remove_gpu_va_space(backend, id)?;
         }
+        // This also revokes incoming mappings in other GPU VA spaces. Do not
+        // discard the registration or peer/policy state if retirement fails.
+        backend.release_gpu(id)?;
         self.gpus[usize::from(id)] = None;
         // uvm_va_space_unregister_gpu (`uvm_va_space.c:1072`): disable peer access for all peers.
         for other in 0..MAX_GPUS as u8 {
@@ -955,7 +960,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 _ => {}
             }
         }
-        backend.release_gpu(id)?;
         Ok(status::OK)
     }
 
@@ -2305,8 +2309,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             *entry = None;
         }
         for (gpu, entry) in self.gpus.iter_mut().enumerate() {
-            if entry.take().is_some() {
+            if entry.is_some() {
                 backend.release_gpu(gpu as u8)?;
+                *entry = None;
             }
         }
         for map in self.maps.iter_mut() {
