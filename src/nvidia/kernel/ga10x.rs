@@ -24,6 +24,7 @@ use nv_rs_core::gpu::gsp_rpc::{
 unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
+    fn nv_rs_ga10x_raw_peer_dma(pci: *mut c_void) -> bool;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_runtime_park(pci: *mut c_void);
@@ -1466,7 +1467,14 @@ fn publish_facts(gpu_id: u32) {
     unsafe { nv_rs_rmapi_node_lock() };
     if let Some(g) = get(gpu_id) {
         let (base, last, uuid) = (g.mem.info.heap_base, g.mem.client_last, g.mem.info.uuid);
-        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid) };
+        let window = nv_rs_core::rmapi::client::PcieBar1Window {
+            bus_base: g.mem.bar1_phys,
+            mapped_bytes: g.mem.bar1_mapped,
+            heap_base: base,
+            heap_last: last,
+            dma_identity: unsafe { nv_rs_ga10x_raw_peer_dma(g.pci) },
+        };
+        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, window) };
         g.poll_telemetry_locked(true);
     }
     unsafe { nv_rs_rmapi_node_unlock() };
@@ -1503,6 +1511,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
 /// The GPU goes away (`nv_rs_rmapi_gpu_remove`, under the RM API node's lock): GSP-RM unloads, all state goes.
 #[inline(never)]
 pub(crate) fn end(gpu_id: u32) {
+    unsafe { crate::rmapi_node::ga10x_clear_peer_window(gpu_id) };
     for s in SLOTS.iter() {
         if s.gpu_id.load(Ordering::Relaxed) != gpu_id {
             continue;

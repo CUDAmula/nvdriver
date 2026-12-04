@@ -668,13 +668,13 @@ MODULE_PARM_DESC(system_memory_pool_retain_mb,
 module_param_named(NVreg_SystemMemoryPoolRetainMB, system_memory_pool_retain_mb, int, 0644);
 
 /*
- * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
- * unlocked; pass 0x211 to also opt into PCIe P2P Atomics).
+ * Requested ForceP2P read/write fields (default 0x11). Runtime BAR1 and DMA
+ * prerequisites still apply. This BAR1 path does not implement PCIe atomics.
  */
 static unsigned int force_p2p = 0x11;
 module_param(force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
-                 "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
+                 "PCIe P2P policy (default 0x11 = request Read+Write; runtime mapping required; no PCIe atomics)");
 module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
 
 /*

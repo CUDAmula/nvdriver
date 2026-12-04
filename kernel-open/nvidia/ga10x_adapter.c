@@ -5,6 +5,7 @@
 #include <linux/capability.h>
 #include <linux/delay.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -20,6 +21,22 @@
 #include <asm/tsc.h>
 #endif
 #include "pci_adapter.h"
+
+/* Raw peer BAR PTEs have no dma_map_resource translation. This is only an
+ * addressing precondition; it does not qualify root-complex peer routing. */
+bool nv_rs_ga10x_raw_peer_dma(struct nv_rs_pci *pci);
+bool nv_rs_ga10x_raw_peer_dma(struct nv_rs_pci *pci)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    struct iommu_domain *domain;
+    struct pci_dev *pdev;
+    if (!dev)
+        return false;
+    pdev = to_pci_dev(dev);
+    domain = iommu_get_domain_for_dev(dev);
+    return (!domain || domain->type == IOMMU_DOMAIN_IDENTITY) &&
+           pci_bus_address(pdev, 1) == pci_resource_start(pdev, 1);
+}
 
 static bool ga10x_gsp = true;
 module_param(ga10x_gsp, bool, 0444);

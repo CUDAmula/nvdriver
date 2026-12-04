@@ -2615,7 +2615,9 @@ pub(crate) fn mmu_v3(gpu: u32) -> bool {
 
 /// Where the doorbell page is in `gpu`'s BAR1. `None`: only in BAR0 (before Hopper).
 pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
-    ga10x::get(gpu).map(|g| g.mem.bar1_doorbell).filter(|d| *d != 0)
+    ga10x::get(gpu)
+        .map(|g| g.mem.bar1_doorbell)
+        .filter(|d| *d != 0)
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
@@ -2756,26 +2758,38 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
     Some(st)
 }
 
-/// P2P between GPUs one of which is a GA10x: the bus address of `owner`'s video memory at `vram_off` (`len` bytes)
-/// through its BAR1 identity window (the GA10x one maps all of VRAM; a V100's nvdriver window as far as
-/// `bar1_identity_bytes` says). The mapping GPU's PTEs then point there with the system-memory aperture: a PCIe write
-/// to the peer's BAR (no mailbox, nothing asked of GSP-RM). `None`: not such a pair, or outside the window.
+/// GA10x BAR1 route. `None` means this is another transport's pair. An applicable
+/// pair that is not ready returns an explicit error, never a mailbox fallback.
+/// Caller holds the RM API node lock across preflight and PTE installation.
 #[inline(never)]
-pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
+pub(crate) fn ga10x_peer_bar1(
+    local: u32,
+    owner: u32,
+    vram_off: u64,
+    len: u64,
+) -> Option<Result<u64, nv_rs_abi::NvStatus>> {
     if !ga10x_gpu(local) && !ga10x_gpu(owner) {
         return None;
     }
-    let end = vram_off.checked_add(len)?;
-    if let Some(g) = ga10x::get(owner) {
-        if end > g.mem.bar1_mapped {
-            return None;
-        }
-        return Some(g.mem.bar1_phys + vram_off);
+    if unsafe { crate::rmapi_node::pcie_peer_caps(local, owner) } & 3 == 0 {
+        return Some(Err(nv_rs_core::rmapi::status::NOT_SUPPORTED));
     }
-    if end > crate::rmapi_node::bar1_identity_bytes(owner) {
-        return None;
-    }
-    unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.map(|b| b + vram_off)
+    let Some(g) = ga10x::get(owner) else {
+        return Some(Err(nv_rs_core::rmapi::status::NOT_SUPPORTED));
+    };
+    let window = nv_rs_core::rmapi::client::PcieBar1Window {
+        bus_base: g.mem.bar1_phys,
+        mapped_bytes: g.mem.bar1_mapped,
+        heap_base: g.mem.info.heap_base,
+        heap_last: g.mem.client_last,
+        // The runtime facts checked above include both GPUs' DMA domains.
+        dma_identity: true,
+    };
+    Some(
+        window
+            .address(vram_off, len)
+            .ok_or(nv_rs_core::rmapi::status::INVALID_ARGUMENT),
+    )
 }
 
 #[cfg(test)]

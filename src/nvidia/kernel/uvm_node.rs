@@ -8,13 +8,13 @@ use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
-use nv_rs_core::uvm::{mmu_v2, mmu_v3};
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
     Backend, ChannelInfo, ChannelResource, ChannelStop, Environment, GpuProperties, KernelFile,
     Protection, RmUserObject, TreeHold, Vma,
 };
+use nv_rs_core::uvm::{mmu_v2, mmu_v3};
 
 unsafe extern "C" {
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
@@ -969,15 +969,13 @@ impl Backend for KernelUvmBackend {
                         }
                         if is_peer_vram {
                             #[cfg(not(nv_rs_edu_guest))]
-                            if crate::gsp_route::ga10x_peer_bar1(
+                            if let Some(route) = crate::gsp_route::ga10x_peer_bar1(
                                 tree.gpu_id,
                                 mem_gpu_id,
                                 seg_phys,
                                 seg_len,
-                            )
-                            .is_some()
-                            {
-                                return Ok(());
+                            ) {
+                                return route.map(|_| ());
                             }
                             if peer_id.is_none() {
                                 let Some(pid) =
@@ -1008,12 +1006,13 @@ impl Backend for KernelUvmBackend {
                         // system-memory PTEs (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
                         #[cfg(not(nv_rs_edu_guest))]
                         if is_peer_vram {
-                            if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(
+                            if let Some(route) = crate::gsp_route::ga10x_peer_bar1(
                                 tree.gpu_id,
                                 mem_gpu_id,
                                 seg_phys,
                                 seg_len,
                             ) {
+                                let bus = route?;
                                 let st = map_peer_bar1(tree, base + cur, bus, seg_len, attributes);
                                 return if st == status::OK {
                                     mapped_bytes = mapped_bytes.saturating_add(seg_len);
@@ -1088,12 +1087,7 @@ impl Backend for KernelUvmBackend {
             let page_idx = cur / PAGE_4K;
             let mut p = 0u64;
             if unsafe {
-                nv_rs_rmapi_os_page_dma(
-                    tree.gpu_id,
-                    token_or_vram,
-                    start_page + page_idx,
-                    &mut p,
-                )
+                nv_rs_rmapi_os_page_dma(tree.gpu_id, token_or_vram, start_page + page_idx, &mut p)
             } != 0
             {
                 return Ok(status::INVALID_ARGUMENT);

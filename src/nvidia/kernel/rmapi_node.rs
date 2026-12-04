@@ -256,7 +256,13 @@ static mut RMAPI_NODE_PTR: *mut Node = ptr::null_mut();
 /// The facts of a GA10x GPU run by GSP-RM (`ga10x.rs`): the user video-memory range of its heap split and the UUID
 /// GSP-RM reports (the UVM node finds GPUs by UUID). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option<[u8; 16]>) {
+pub(crate) unsafe fn ga10x_facts(
+    gpu_id: u32,
+    base: u64,
+    last: u64,
+    uuid: Option<[u8; 16]>,
+    window: nv_rs_core::rmapi::client::PcieBar1Window,
+) {
     unsafe {
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
@@ -264,10 +270,35 @@ pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option
         }
         if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
+            facts.pcie_bar1 = Some(window);
             if let Some(uuid) = uuid {
                 facts.uuid = uuid;
             }
         }
+    }
+}
+
+/// Caller holds the RM API node lock, including runtime removal.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_clear_peer_window(gpu_id: u32) {
+    unsafe {
+        let node = RMAPI_NODE_PTR;
+        if !node.is_null() {
+            if let Some(f) = (*node).gpus.facts_mut(gpu_id) {
+                f.pcie_bar1 = None;
+            }
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn pcie_peer_caps(local: u32, owner: u32) -> u32 {
+    unsafe {
+        let node = RMAPI_NODE_PTR;
+        if node.is_null() {
+            return 0;
+        }
+        nv_rs_core::rmapi::client::pcie_pair_caps(&(*node).gpus, local, owner)
     }
 }
 
@@ -1184,19 +1215,21 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
         } else {
             class
         };
-        let _ = (&mut *ptr).classes.insert_entry(nv_rs_core::rmapi::gpu::Entry {
-            client,
-            handle: object,
-            parent,
-            kind,
-            gpu_id,
-            instance,
-            cache_instance: None,
-            watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
-            va_mode: 0,
-            va_plain: false,
-            ctx_dma_offset: 0,
-        });
+        let _ = (&mut *ptr)
+            .classes
+            .insert_entry(nv_rs_core::rmapi::gpu::Entry {
+                client,
+                handle: object,
+                parent,
+                kind,
+                gpu_id,
+                instance,
+                cache_instance: None,
+                watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+                va_mode: 0,
+                va_plain: false,
+                ctx_dma_offset: 0,
+            });
     }
 }
 
@@ -1242,7 +1275,9 @@ pub(crate) unsafe fn on_gsp_object_free_pending(client: u32, object: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.mark_object_free_pending(client, object);
+            (&mut *ptr)
+                .gpu_nice
+                .mark_object_free_pending(client, object);
         }
     }
 }
@@ -3816,7 +3851,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_host_bridge(
 }
 
 /// Sets the PCIe P2P override bitmask (`force_p2p` module param; default `0x11`,
-/// `0x211` enables PCIe P2P Atomics).
+/// PCIe BAR1 atomics remain unsupported).
 ///
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.

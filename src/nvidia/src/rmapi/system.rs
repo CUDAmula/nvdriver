@@ -50,7 +50,7 @@ pub struct GpuTable {
     order: [u8; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
-    /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
+    /// Requested PCIe P2P read/write policy; BAR1 atomics remain unsupported.
     pub force_p2p: u32,
     pub props: SystemProps,
 }
@@ -341,6 +341,17 @@ impl SystemView for GpuTable {
     }
     fn force_p2p(&self) -> u32 {
         self.force_p2p
+    }
+    fn pcie_bar1_ready(&self, local_gpu: u32, remote_gpu: u32) -> bool {
+        [local_gpu, remote_gpu].iter().all(|id| {
+            self.gpus
+                .iter()
+                .flatten()
+                .find(|g| g.card.gpu_id == *id)
+                .and_then(|g| g.facts.as_ref())
+                .and_then(|f| f.pcie_bar1)
+                .is_some_and(|w| w.ready())
+        })
     }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self

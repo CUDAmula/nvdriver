@@ -2477,6 +2477,8 @@ pub struct GpuFacts {
     /// Effective total framebuffer size in bytes after any `vram_limit_mb` / `vram_limit_mb_map`
     /// clamp (0 if not explicitly supplied, falling back to `video` + 512 MiB).
     pub vram_total_bytes: u64,
+    /// Runtime identity mapping and DMA addressing; cleared on GSP teardown.
+    pub pcie_bar1: Option<crate::rmapi::client::PcieBar1Window>,
     /// PCI BAR bases and sizes from probe (`0x20801803`).
     pub bars: Option<PciBars>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
@@ -2718,6 +2720,7 @@ impl GpuFacts {
             ce: CeState::NotLoaded,
             video: None,
             vram_total_bytes: 0,
+            pcie_bar1: None,
             bars: None,
             gr_fs: None,
             ecc_enabled: false,
