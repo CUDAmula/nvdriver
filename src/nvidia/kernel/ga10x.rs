@@ -17,6 +17,7 @@ use crate::ga10x_gsp::{
 use crate::ga10x_mem::Ga10xMem;
 use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
+use nv_rs_core::gpu::gsp_reply;
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
@@ -230,27 +231,45 @@ impl Ga10xGpu {
         class: u32,
         params: &mut [u8],
     ) -> Result<u32, i32> {
+        self.rm_alloc_staged(client, parent, object, class, params)
+            .map_err(|(e, _)| e)
+    }
+
+    /// Published failures retain ambiguity; a malformed reply cannot certify
+    /// that no object or DMA reference exists on firmware.
+    #[inline(never)]
+    pub fn rm_alloc_staged(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<u32, (i32, bool)> {
         let h = RM_ALLOC_HEADER_BYTES;
         let len = params.len();
-        let b = self.scratch(h + len)?;
-        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| EINVAL);
+        let b = self.scratch(h + len).map_err(|e| (e, false))?;
+        let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| (EINVAL, false));
         w(b, 0, client)?;
         w(b, 4, parent)?;
         w(b, 8, object)?;
         w(b, 12, class)?;
         w(b, 20, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch(function::GSP_RM_ALLOC, h + len)?;
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_ALLOC, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let st = if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 16).unwrap_or(0x40)
-        };
-        if len > 0 && n >= h + len {
-            fw::copy(params, &b[h..h + len]);
-        }
-        Ok(st)
+        let received = b.get(..n).ok_or((EIO, true))?;
+        gsp_reply::alloc_reply(res, received, params).map_err(|_| {
+            ga10x_gsp::error(
+                self.pci,
+                b"alloc: incomplete or inconsistent reply (class, received, expected, result)\0",
+                u64::from(class),
+                n as u64,
+                (h + len) as u64,
+                u64::from(res),
+            );
+            (EIO, true)
+        })
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): staged variant returning `Err((errno, published))`.
@@ -337,13 +356,9 @@ impl Ga10xGpu {
         for (o, v) in [(0usize, client), (4, parent), (8, object)] {
             fw::wr32(b, o, v).map_err(|_| EINVAL)?;
         }
-        let (res, _) = self.rpc_scratch(function::FREE, FREE_PAYLOAD_BYTES)?;
+        let (res, n) = self.rpc_scratch(function::FREE, FREE_PAYLOAD_BYTES)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 12).unwrap_or(0x40)
-        })
+        gsp_reply::free_reply(res, b.get(..n).ok_or(EIO)?).map_err(|_| EIO)
     }
 
     /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS_v03_00`, 28 bytes): the RM status.
@@ -369,13 +384,9 @@ impl Ga10xGpu {
         ] {
             fw::wr32(b, o, v).map_err(|_| EINVAL)?;
         }
-        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
+        let (res, n) = self.rpc_scratch(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 24).unwrap_or(0x40)
-        })
+        gsp_reply::dup_reply(res, b.get(..n).ok_or(EIO)?).map_err(|_| EIO)
     }
 
     /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.

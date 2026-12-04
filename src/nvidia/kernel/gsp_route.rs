@@ -221,7 +221,7 @@ fn pointer_info_control(
 /// failures (`Err((_, true))`, including `ENODEV` if `drop_message` stops the transport in `wait`).
 #[inline]
 fn is_ga10x_ambiguous_staged(r: Result<u32, (i32, bool)>) -> bool {
-    matches!(r, Ok(0x65) | Err((_, true)))
+    nv_rs_core::gpu::gsp_reply::ambiguous(r)
 }
 
 #[inline]
@@ -298,8 +298,9 @@ fn record(g: &mut Ga10xGpu, m: Mirror) -> Result<(), u32> {
     if add(m) {
         return Ok(());
     }
-    let _ = g.rm_free(m.client, m.parent, m.object);
-    objs::obj_free(g, m.client, m.object);
+    if g.rm_free(m.client, m.parent, m.object) == Ok(0) {
+        objs::obj_free(g, m.client, m.object);
+    }
     Err(ST_NO_MEMORY)
 }
 
@@ -1771,8 +1772,14 @@ fn post_alloc(
                 );
                 if k.map(|(st, _)| st) != Ok(0) {
                     // both go: GSP-RM's object and the mirror
-                    let _ = g.rm_free(client, parent, object);
-                    drop_subtree(&mut node.gpu_nice, Some(g), par.gpu, client, object);
+                    let freed = g.rm_free(client, parent, object);
+                    drop_subtree(
+                        &mut node.gpu_nice,
+                        if freed == Ok(0) { Some(g) } else { None },
+                        par.gpu,
+                        client,
+                        object,
+                    );
                     return Some(status(k.map(|(st, _)| st)).max(ST_INVALID_STATE));
                 }
             }

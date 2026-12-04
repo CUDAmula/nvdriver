@@ -98,6 +98,7 @@ pub mod gsp_controls;
 pub mod gsp_image;
 pub mod gsp_live;
 pub mod gsp_pointer_controls;
+pub mod gsp_reply;
 pub mod gsp_rpc;
 pub mod gsp_runtime;
 pub mod gsp_sequencer;

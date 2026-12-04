@@ -343,24 +343,21 @@ pub(crate) fn vas_kernel_side(
         .ok_or(ENOSPC)?;
     let mut p = crate::ga10x_mem::params(0xb8)?;
     let root = g.mem.vas_server_pdes(&mut p.get()[..0xb8])?;
-    let st = match g.rm_control(client, object, 0x90f1_0106, &mut p.get()[..0xb8]) {
-        Ok(st) => st,
-        Err(e) => {
-            free_space(g, root);
-            return Err(e);
-        }
-    };
-    if st != 0 {
-        free_space(g, root);
-        return Ok((st, 0));
-    }
+    // Firmware may install the supplied directories before a reply is lost.
     g.objs.vas[slot] = Vas {
         client,
         handle: object,
         gsp_handle: object,
         root,
     };
-    Ok((0, root))
+    let result = g.rm_control_staged(client, object, 0x90f1_0106, &mut p.get()[..0xb8]);
+    if result == Ok(0) {
+        return Ok((0, root));
+    }
+    if !nv_rs_core::gpu::gsp_reply::ambiguous(result) {
+        vas_release(g, slot);
+    }
+    result.map(|st| (st, 0)).map_err(|(e, _)| e)
 }
 
 /// Returns the PD3 root physical address for a kernel-managed VA space (`FERMI_VASPACE_A` handle
@@ -423,11 +420,15 @@ pub(crate) fn ensure_device_vas_kernel_side(
             Ok((0, gsp_handle))
         }
         Ok((st, _)) => {
-            let _ = g.rm_free(client, device, gsp_handle);
+            if g.rm_free(client, device, gsp_handle) == Ok(0) {
+                obj_free(g, client, gsp_handle);
+            }
             Ok((st, 0))
         }
         Err(e) => {
-            let _ = g.rm_free(client, device, gsp_handle);
+            if g.rm_free(client, device, gsp_handle) == Ok(0) {
+                obj_free(g, client, gsp_handle);
+            }
             Err(e)
         }
     }
@@ -829,6 +830,11 @@ pub(crate) fn channel_alloc(
     if err_pa != 0 && err_size < 32 {
         return Ok(0x1f); // NV_ERR_INVALID_ARGUMENT: notifier backing too small for slot 1 (32 B)
     }
+    // A prior uncertain allocation can remain after the native placeholder was
+    // removed. Reusing its handle would make metadata refer to a different ChID.
+    if g.objs.chan(client, object).is_some() {
+        return Ok(ST_INVALID_STATE);
+    }
     let input = ChannelLayout::from_size(user.len()).map_err(|_| EINVAL)?;
     if let Err(e) = input.check_user(user) {
         return Ok(if e == fw::Error::Unsupported {
@@ -923,23 +929,6 @@ pub(crate) fn channel_alloc(
     )
     .map_err(e)?;
     fw::wr32(p, layout.process, unsafe { nv_rs_os_tgid() }).map_err(e)?;
-    let st = match g.rm_alloc(client, parent, object, class, p) {
-        Ok(st) => st,
-        Err(err) => {
-            g.mem.free(inst, 0x1000);
-            if own_mthd != 0 {
-                g.sys.free(own_mthd, u64::from(mthd_size));
-            }
-            return Err(err);
-        }
-    };
-    if st != 0 {
-        g.mem.free(inst, 0x1000);
-        if own_mthd != 0 {
-            g.sys.free(own_mthd, u64::from(mthd_size));
-        }
-        return Ok(st);
-    }
     {
         let h_ctxshare = fw::rd32(user, 0x18).unwrap_or(0);
         let share_vas = if h_ctxshare != 0 {
@@ -989,6 +978,24 @@ pub(crate) fn channel_alloc(
         c.err_mem = if err_pa != 0 { err_mem } else { 0 };
     }
     g.objs.chid_set(chid as usize, true);
+    // Reserve every backing and dependency before publication. An ambiguous
+    // reply leaves this record for a confirmed free, rather than reusing frames.
+    let result = g.rm_alloc_staged(client, parent, object, class, p);
+    if result != Ok(0) {
+        if !nv_rs_core::gpu::gsp_reply::ambiguous(result) {
+            chan_release(g, slot);
+        } else {
+            ga10x_gsp::error(
+                g.pci,
+                b"channel allocation uncertain: backing and ChID retained (client, object, chid)\0",
+                u64::from(client),
+                u64::from(object),
+                u64::from(chid),
+                0,
+            );
+        }
+        return result.map_err(|(e, _)| e);
+    }
     fw::wr32(user, input.cid, chid).map_err(e)?;
     Ok(0)
 }
@@ -1217,7 +1224,7 @@ fn golden_run(
         *client = true;
         let st = g.rm_alloc(GOLD_CLIENT, 0, GOLD_CLIENT, 0, p)?;
         if st != 0 {
-            *client = false;
+            *client = nv_rs_core::gpu::gsp_reply::ambiguous(Ok(st));
             return fail(g, b"golden: client (status)\0", st);
         }
     }
