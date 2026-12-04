@@ -58,6 +58,7 @@ struct Slot {
     epoch: AtomicU64,
     retiring: AtomicBool,
     uvm_pending: AtomicBool,
+    cache_stopped: AtomicBool,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -72,9 +73,48 @@ const EMPTY: Slot = Slot {
     epoch: AtomicU64::new(0),
     retiring: AtomicBool::new(false),
     uvm_pending: AtomicBool::new(false),
+    cache_stopped: AtomicBool::new(false),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
+// Native allocation/export lifetimes can outlast the reusable runtime slots.
+// Reserve a durable identity before boot, never during a fallible final free.
+const CACHE_STOP_BIT: u64 = 1 << 63;
+const CACHE_OWNERS: usize = MAX_GPUS * 4;
+static CACHE_LIFETIMES: [AtomicU64; CACHE_OWNERS] = [const { AtomicU64::new(0) }; CACHE_OWNERS];
+
+fn reserve_cache_lifetime(gpu_id: u32) -> bool {
+    let key = (u64::from(gpu_id) << 1) | 1;
+    for offset in 0..CACHE_OWNERS {
+        let entry = &CACHE_LIFETIMES[(gpu_id as usize % CACHE_OWNERS + offset) % CACHE_OWNERS];
+        let old = entry.load(Ordering::Acquire);
+        if old & !CACHE_STOP_BIT == key {
+            return true;
+        }
+        if old == 0 {
+            match entry.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(value) if value & !CACHE_STOP_BIT == key => return true,
+                Err(_) => {}
+            }
+        }
+    }
+    false
+}
+
+fn record_cache_stop(gpu_id: u32, stopped: bool) {
+    let key = (u64::from(gpu_id) << 1) | 1;
+    for entry in &CACHE_LIFETIMES {
+        if entry.load(Ordering::Acquire) & !CACHE_STOP_BIT == key {
+            if stopped {
+                entry.fetch_or(CACHE_STOP_BIT, Ordering::Release);
+            } else {
+                entry.fetch_and(!CACHE_STOP_BIT, Ordering::Release);
+            }
+            return;
+        }
+    }
+}
 
 /// A runtime boot has a unique identity, even across PM restart on the same PCI
 /// object. Never wrap an identity into one an old page tree could still hold.
@@ -111,6 +151,26 @@ pub(crate) fn flush_epoch(gpu_id: u32) -> Option<u64> {
         })
         .map(|s| s.epoch.load(Ordering::Relaxed))
         .filter(|&e| e != 0)
+}
+
+/// Durable evidence of verified stop permits native backing release after its
+/// runtime slot is reused. A new or unconfirmed runtime always vetoes that proof.
+/// The caller holds the RM lock, excluding new native mappings of that backing.
+pub(crate) fn cache_stop_confirmed(gpu_id: u32) -> bool {
+    if SLOTS.iter().any(|s| {
+        s.gpu_id.load(Ordering::Acquire) == gpu_id
+            && match s.state.load(Ordering::Acquire) {
+                ACTIVE | BOOTING => true,
+                ENDING | QUARANTINED => !s.cache_stopped.load(Ordering::Acquire),
+                _ => false,
+            }
+    }) {
+        return false;
+    }
+    let key = (u64::from(gpu_id) << 1) | 1 | CACHE_STOP_BIT;
+    CACHE_LIFETIMES
+        .iter()
+        .any(|entry| entry.load(Ordering::Acquire) == key)
 }
 
 /// GR context buffers of a GA102 by `NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID` (GRAPHICS 0,
@@ -1383,6 +1443,9 @@ pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
 }
 #[inline(never)]
 fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
+    if !reserve_cache_lifetime(gpu_id) {
+        return Err(-28);
+    }
     let cur_dsn = unsafe { nv_rs_pci_dsn(pci) };
     // Check any quarantined slot for this `gpu_id`:
     // - If DMA/falcons were not confirmed stopped (`dma_leaked`), refuse new boots until hardware reset.
@@ -1465,6 +1528,8 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     // first opens are serialized per GPU; if two ever race anyway, at least one sees the other here and backs off
     // instead of booting GSP-RM twice (SeqCst: each store is ordered before the other side's loads).
     // Also catches a concurrent transition to QUARANTINED (state != FREE).
+    slot.epoch.store(0, Ordering::Relaxed);
+    slot.cache_stopped.store(false, Ordering::Relaxed);
     slot.gpu_id.store(gpu_id, Ordering::SeqCst);
     let twin = SLOTS.iter().any(|o| {
         !ptr::eq(o, slot)
@@ -1482,6 +1547,8 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     slot.epoch.store(epoch, Ordering::Relaxed);
     slot.retiring.store(false, Ordering::Relaxed);
     slot.uvm_pending.store(false, Ordering::Relaxed);
+    slot.cache_stopped.store(false, Ordering::Relaxed);
+    record_cache_stop(gpu_id, false);
     let r = (|| -> Result<*mut Ga10xGpu, (i32, bool, u32)> {
         // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
         let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or((ENOMEM, false, 0))?;
@@ -1534,6 +1601,10 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             Ok(())
         }
         Err((e, dma_leaked, pending_hbm)) => {
+            // This result carries teardown's DMA verdict, including failures
+            // before a runtime could start; a failed boot alone is not a stop.
+            slot.cache_stopped.store(!dma_leaked, Ordering::Release);
+            record_cache_stop(gpu_id, !dma_leaked);
             let quarantine = dma_leaked || pending_hbm != 0;
             slot.pci_token
                 .store(if quarantine { pci as usize } else { 0 }, Ordering::Relaxed);
@@ -1669,6 +1740,8 @@ pub(crate) fn end(gpu_id: u32) -> Result<(), i32> {
         // Only verified whole-runtime DMA stop permits retiring its own page
         // trees without a hardware flush. A failed native release keeps the
         // slot identity and PCI owner through another cleanup attempt.
+        s.cache_stopped.store(!dma_retained, Ordering::Release);
+        record_cache_stop(gpu_id, !dma_retained);
         let uvm_pending =
             !dma_retained && unsafe { nv_rs_uvm_retire_gpu(gpu_id, epoch, true) } != 0;
         s.uvm_pending.store(uvm_pending, Ordering::Release);

@@ -37,18 +37,18 @@ def main():
         parts.append('impl ' + typename + ' {\n' + '\n'.join(methods) + '\n}')
         sources.append(source)
     code = (root / 'src/nvidia/kernel/ga10x.rs').read_text()
-    for name in ['MAX_GPUS', 'FREE', 'BOOTING', 'ACTIVE', 'ENDING', 'QUARANTINED']:
+    for name in ['MAX_GPUS', 'FREE', 'BOOTING', 'ACTIVE', 'ENDING', 'QUARANTINED', 'CACHE_STOP_BIT', 'CACHE_OWNERS']:
         match = re.search(r'^const ' + name + r':[^;]+;', code, re.M)
         if not match:
             raise ValueError('Missing slot constant: ' + name)
         parts.append(match[0])
     for pattern in [r'^struct Slot \{.*?^\}', r'^const EMPTY: Slot = Slot \{.*?^\};',
-                    r'^static SLOTS:[^\n]+;', r'^static NEXT_EPOCH:[^\n]+;']:
+                    r'^static SLOTS:[^\n]+;', r'^static NEXT_EPOCH:[^\n]+;', r'^static CACHE_LIFETIMES:.*?;\s*$']:
         match = re.search(pattern, code, re.M | re.S)
         if not match:
             raise ValueError('Missing production slot state: ' + pattern)
         parts.append(match[0])
-    functions = ['reserve_epoch', 'mapping_epoch', 'flush_epoch', 'end', 'end_all', 'nv_rs_ga10x_retry_retire']
+    functions = ['reserve_epoch', 'mapping_epoch', 'flush_epoch', 'reserve_cache_lifetime', 'record_cache_stop', 'cache_stop_confirmed', 'end', 'end_all', 'nv_rs_ga10x_retry_retire']
     for name in functions:
         match = re.search(r'^(?:pub\(crate\) |pub )?(?:unsafe extern "C" )?fn ' + name +
                           r'\([^{}]*?\{.*?^\}', code, re.M | re.S)

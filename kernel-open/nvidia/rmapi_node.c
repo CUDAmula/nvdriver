@@ -660,7 +660,6 @@ struct nv_rs_rmapi_alloc {
 };
 /* The user mappings of system memory (nv_rs_rmapi_mmap); vm_private_data is the allocation. */
 static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
-static unsigned long nv_rs_rmapi_gpu_cache_flushes;
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 
 /*
@@ -1606,7 +1605,6 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
-void nv_rs_rmapi_os_flush_gpu_cache(void);
 
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
 {
@@ -2851,14 +2849,6 @@ void nv_rs_current_comm(u8 *out, size_t len)
     rcu_read_unlock();
 }
 
-/* The release of GPU-cacheable system memory. The original writes 1 to the BAR0
- * registers 0x70000, 0x70010 and 0x70004 and polls each; that needs the GPU's register
- * mapping, which these nodes do not have. Counted, nothing else. */
-void nv_rs_rmapi_os_flush_gpu_cache(void)
-{
-    nv_rs_rmapi_gpu_cache_flushes++;
-}
-
 /* Resolves a POSIX fd belonging to the calling process to the `owner` token of the
  * `/dev/nvidiactl` file it refers to, or 0 if invalid or not a control node file.
  * Caller holds nv_rs_rmapi_lock, preventing concurrent release of that owner. */
@@ -2963,9 +2953,13 @@ static int nv_rs_rmapi_close_context(void *opaque)
     mutex_lock(&nv_rs_rmapi_lock);
     if (!context->owner_closed) {
         result = nv_rs_rmapi_close(nv_rs_rmapi_state, context->owner);
-        if (result < 0)
+        /* -EAGAIN uniquely means firmware/client close completed but native
+         * cache backing is still retained. Allow this file's GPU-open release
+         * to establish a verified runtime stop; keep the file/mapping owner. */
+        if (result < 0 && result != -EAGAIN)
             goto retry;
-        context->owner_closed = true;
+        if (result >= 0)
+            context->owner_closed = true;
     }
     if (!context->gpu_released) {
         if (context->gpu >= 0 &&
@@ -2975,6 +2969,10 @@ static int nv_rs_rmapi_close_context(void *opaque)
                 goto retry;
         }
         context->gpu_released = true;
+    }
+    if (!context->owner_closed) {
+        result = -EAGAIN;
+        goto retry;
     }
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     mapped_alloc = nv_rs_file_map_remove(context->owner);

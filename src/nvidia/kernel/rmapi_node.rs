@@ -29,6 +29,9 @@ pub type Node = ControlNode<MAX_CLIENTS, MAX_RESOURCES, kernel_alloc::KernelAllo
 /// Largest escape block (the 32-entry `NV_ESC_CARD_INFO` reply is 2,304 bytes).
 pub const TOP_MAX: usize = 16_384;
 const EINVAL: i32 = -22;
+// C close may release its GPU-open reference once firmware/client destruction
+// finished, while retaining the file owner for native backing-release retry.
+const CLOSE_MEMORY_PENDING: i32 = -11; // -EAGAIN
 /// Sentinel `owner` passed to `nv_rs_rmapi_close` during `nv_rs_rmapi_node_exit` to drop
 /// all dynamic RM slabs and release kernel-heap storage before `kvfree(nv_rs_rmapi_state)`.
 const CLOSE_SHUTDOWN_OWNER: u64 = u64::MAX;
@@ -807,15 +810,7 @@ pub(crate) unsafe fn release_uvm_memory(object: &nv_rs_core::rmapi::memory::Obje
         let Some(node) = RMAPI_NODE_PTR.as_mut() else {
             return false;
         };
-        let memory = &mut node.classes.memory;
-        if !memory.unpin_backing(object.gpu, object.backing) {
-            return false;
-        }
-        if !memory.has_backing_ref(object.gpu, object.backing) {
-            memory.release_video_scatter(object.backing);
-            nv_rs_core::rmapi::memory::release(object, &mut KernelOs);
-        }
-        true
+        node.classes.memory.release_pin(object, &mut KernelOs)
     }
 }
 
@@ -3300,6 +3295,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             return EINVAL;
         }
         ptr::write(write_count, 0);
+        // Failed native frees remain in pre-existing orphan slots. Every new
+        // request can make progress; failed file close also retries via C worker.
+        (&mut *node).retry_released_memory(&mut KernelOs);
         let top = block(top, top_length);
         #[cfg(not(nv_rs_edu_guest))]
         let caller_pid = {
@@ -3846,8 +3844,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
             });
-            (&mut *node).close_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), owner)
-                as i32
+            let closed = (&mut *node).close_full(
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                owner,
+            );
+            if (&*node).close_memory_pending(owner) {
+                CLOSE_MEMORY_PENDING
+            } else {
+                closed as i32
+            }
         }
         #[cfg(nv_rs_edu_guest)]
         {

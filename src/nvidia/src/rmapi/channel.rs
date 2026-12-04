@@ -1041,11 +1041,7 @@ pub fn release_userd_orphan<A: RmAlloc>(
             }
         }
         Aperture::SystemCoherent if !channels.has_sysmem_userd(userd_pages) => {
-            if let Some(orphan) = memory.take_system_orphan(userd_pages) {
-                if !memory.has_backing_ref(orphan.gpu, orphan.backing) {
-                    memory::release(&orphan, os);
-                }
-            }
+            memory.release_system_orphan(userd_pages, os);
         }
         _ => {}
     }
@@ -5775,7 +5771,9 @@ mod unit_tests {
             fn reserve_page_tables(&mut self, g: u32, b: u64, s: u64) -> NvStatus {
                 NoOs.reserve_page_tables(g, b, s)
             }
-            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn flush_gpu_cache(&mut self, _: u32) -> bool {
+                true
+            }
             fn map_video(&mut self, g: u32, o: u64, l: u64, d: i32) -> Result<u64, NvStatus> {
                 NoOs.map_video(g, o, l, d)
             }

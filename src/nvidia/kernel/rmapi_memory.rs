@@ -93,7 +93,6 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
-    fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
@@ -217,11 +216,19 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// Counts the request and touches nothing. The original writes 1 to BAR0 0x70000,
-    /// 0x70010 and 0x70004 and polls each; that needs the GPU's register mapping.
-    fn flush_gpu_cache(&mut self, _gpu: u32) {
-        // SAFETY: no arguments; node mutex held.
-        unsafe { nv_rs_rmapi_os_flush_gpu_cache() }
+    /// The RM lock serializes allocation ownership against runtime retirement.
+    /// Runtime absence is not evidence that the GPU stopped or its cache drained.
+    fn flush_gpu_cache(&mut self, gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            crate::ga10x::cache_stop_confirmed(gpu)
+                || crate::gsp_route::ga10x_cache_evict(gpu, false).unwrap_or(false)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            false
+        }
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.
@@ -274,7 +281,8 @@ impl OsMemory for KernelOs {
         owner: u64,
         block: u32,
     ) -> Result<(u64, u64), NvStatus> {
-        let offset = super::pascal_userd_offset(gpu, address, length, block).ok_or(status::INVALID_ADDRESS)?;
+        let offset = super::pascal_userd_offset(gpu, address, length, block)
+            .ok_or(status::INVALID_ADDRESS)?;
         let mut address = 0;
         let mut cookie = 0;
         // The RM node mutex protects the engine and caller's owner token.
@@ -493,8 +501,12 @@ pub unsafe extern "C" fn nv_rs_dma_reg_find(
     dev_ptr: *mut c_void,
 ) -> *mut c_void {
     let slots = unsafe { &*ptr::addr_of!(DMA_MAP_SLOTS) };
-    DmaMapLedger::find(slots.as_slice(), alloc_ptr as usize, gpu_id, dev_ptr as usize)
-        as *mut c_void
+    DmaMapLedger::find(
+        slots.as_slice(),
+        alloc_ptr as usize,
+        gpu_id,
+        dev_ptr as usize,
+    ) as *mut c_void
 }
 
 #[unsafe(no_mangle)]

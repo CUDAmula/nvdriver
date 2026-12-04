@@ -11,6 +11,7 @@ struct World {
     reads: VecDeque<u32>,
     control: i32,
     missing: bool,
+    stopped: bool,
 }
 thread_local! { static WORLD:RefCell<World>=RefCell::new(World::default()); }
 fn event(e: String) {
@@ -98,6 +99,9 @@ static mut GPU: Gpu = Gpu {
 };
 mod ga10x {
     use super::*;
+    pub fn cache_stop_confirmed(_: u32) -> bool {
+        WORLD.with(|w| w.borrow().stopped)
+    }
     pub fn get(gpu: u32) -> Option<&'static mut Gpu> {
         assert_eq!(gpu, 2);
         if WORLD.with(|w| w.borrow().missing) {
@@ -108,6 +112,11 @@ mod ga10x {
     }
 }
 include!("route.inc");
+mod gsp_route {
+    pub(crate) use super::ga10x_cache_evict;
+}
+struct KernelOs;
+include!("os.inc");
 fn reset() {
     WORLD.with(|w| *w.borrow_mut() = World::default());
     unsafe {
@@ -115,6 +124,18 @@ fn reset() {
     }
 }
 fn main() {
+    reset();
+    WORLD.with(|w| w.borrow_mut().missing = true);
+    assert!(!KernelOs.flush_gpu_cache(2));
+    WORLD.with(|w| w.borrow_mut().stopped = true);
+    assert!(KernelOs.flush_gpu_cache(2));
+    assert!(events().is_empty());
+    reset();
+    WORLD.with(|w| w.borrow_mut().control = EIO);
+    assert!(!KernelOs.flush_gpu_cache(2));
+    reset();
+    assert!(KernelOs.flush_gpu_cache(2));
+    assert_eq!(events()[0], "barrier");
     assert_eq!(
         [
             UFLUSH_L2_FLUSH_DIRTY,
@@ -183,5 +204,5 @@ fn main() {
         Err(EINVAL)
     );
     assert!(events().is_empty());
-    println!("Cache sequence, six vendor constants, 12 MMIO fault cases, barrier failures and runtime guards passed");
+    println!("Cache sequence, six vendor constants, 12 MMIO fault cases, barrier failures, runtime guards and actual KernelOs release-flush routing passed");
 }

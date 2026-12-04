@@ -5887,11 +5887,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // A video memory object that still holds the USERD of a live channel: the frames
         // Freeing a USERD memory object immediately returns its frames to the allocator
         // (verified against the executed original in chan-channel-free line 38818).
-        let held_by_channel = self
-            .classes
+        self.classes
             .channels
             .userd_released(object.client, object.handle);
-        if let Some(memory) = self.classes.memory.remove(object.client, object.handle) {
+        if let Some(memory) = self.classes.memory.find(object.client, object.handle) {
             // The object's CPU mappings end with it, in the order they were made.
             let os = &mut *self.os;
             self.classes
@@ -5904,28 +5903,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         _ => {}
                     }
                 });
-            if let Backing::System { pages, .. } = memory.backing {
-                let keep_orphan = (held_by_channel
-                    || !self
-                        .classes
-                        .memory
-                        .has_backing_ref(memory.gpu, memory.backing))
-                    && self.classes.channels.has_sysmem_userd(pages);
-                if keep_orphan && !self.classes.memory.has_system_orphan(pages) {
-                    let mut orphan = memory;
-                    orphan.client = 0;
-                    orphan.handle = 0;
-                    let _ = self.classes.memory.insert(orphan);
-                }
-            }
-            if !self
-                .classes
+            let keep_system = matches!(memory.backing, Backing::System {pages,..} if self.classes.channels.has_sysmem_userd(pages));
+            // The existing object slot becomes an orphan on failed release;
+            // neither a fresh allocation nor the disappearing user handle is needed.
+            self.classes
                 .memory
-                .has_backing_ref(memory.gpu, memory.backing)
-            {
-                self.classes.memory.release_video_scatter(memory.backing);
-                memory::release(&memory, self.os);
-            }
+                .retire_object(object.client, object.handle, self.os, keep_system);
         }
         if object.client == object.handle {
             self.classes.remove_client(object.client);

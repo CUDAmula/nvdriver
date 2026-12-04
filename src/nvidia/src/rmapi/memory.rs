@@ -1508,9 +1508,9 @@ pub trait OsMemory {
     /// reservation that is neither lazy nor externally managed (`mmuWalkReserveEntries`,
     /// from the memory manager's page-level pools, which are framebuffer memory).
     fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus;
-    /// Hardware: the three cache operations the original issues when GPU-cacheable system
-    /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
-    fn flush_gpu_cache(&mut self, gpu: u32);
+    /// Confirm cached system-memory writeback/invalidation or a verified DMA stop.
+    /// False leaves all backing and kernel mappings owned by the caller for retry.
+    fn flush_gpu_cache(&mut self, gpu: u32) -> bool;
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
@@ -1636,7 +1636,9 @@ impl OsMemory for NoOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> bool {
+        false
+    }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
@@ -1985,6 +1987,35 @@ impl<A: RmAlloc> Table<A> {
     pub fn unpin_export(&mut self, gpu: u32, backing: Backing) {
         let _ = self.unpin_backing(gpu, backing);
     }
+
+    /// Release one FD/UVM pin. The final pin survives failed cache completion;
+    /// its caller must retain the complete Object descriptor until this succeeds.
+    pub fn release_pin(&mut self, object: &Object, os: &mut dyn OsMemory) -> bool {
+        let Some(index) = self.export_pins.iter().position(|s| {
+            s.is_some_and(|(g, b)| backing_shares_resource(g, b, object.gpu, object.backing))
+        }) else {
+            return false;
+        };
+        let other = self
+            .objects
+            .iter()
+            .flatten()
+            .any(|o| backing_shares_resource(o.gpu, o.backing, object.gpu, object.backing))
+            || self.export_pins.iter().enumerate().any(|(i, s)| {
+                i != index
+                    && s.is_some_and(|(g, b)| {
+                        backing_shares_resource(g, b, object.gpu, object.backing)
+                    })
+            });
+        if !other && !release(object, os) {
+            return false;
+        }
+        self.export_pins[index] = None;
+        if !other {
+            self.release_video_scatter(object.backing);
+        }
+        true
+    }
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
     /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
     fn collect_video_extents(&mut self, gpu: u32) -> Result<(), NvStatus> {
@@ -2138,6 +2169,95 @@ impl<A: RmAlloc> Table<A> {
                 .iter()
                 .flatten()
                 .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
+    }
+
+    /// Retire a native handle using its existing table slot as failure storage.
+    /// No allocation is needed after a failed flush or while retaining USERD.
+    pub fn retire_object(
+        &mut self,
+        client: u32,
+        handle: u32,
+        os: &mut dyn OsMemory,
+        keep_system: bool,
+    ) -> bool {
+        let Some(index) = self
+            .objects
+            .iter()
+            .position(|s| s.is_some_and(|o| o.client == client && o.handle == handle))
+        else {
+            return true;
+        };
+        let object = self.objects[index].unwrap();
+        let keep = keep_system
+            && matches!(object.backing, Backing::System {pages,..} if !self.has_system_orphan(pages));
+        if !keep && self.release_object_slot(index, os) {
+            return true;
+        }
+        let mut orphan = object;
+        orphan.client = 0;
+        orphan.handle = 0;
+        self.objects[index] = Some(orphan);
+        keep
+    }
+
+    fn release_object_slot(&mut self, index: usize, os: &mut dyn OsMemory) -> bool {
+        let Some(object) = self.objects[index] else {
+            return true;
+        };
+        let other = self.objects.iter().enumerate().any(|(i, s)| {
+            i != index
+                && s.is_some_and(|o| {
+                    backing_shares_resource(o.gpu, o.backing, object.gpu, object.backing)
+                })
+        }) || self
+            .export_pins
+            .iter()
+            .flatten()
+            .any(|&(g, b)| backing_shares_resource(g, b, object.gpu, object.backing));
+        if !other && !release(&object, os) {
+            return false;
+        }
+        self.objects[index] = None;
+        if !other {
+            self.release_video_scatter(object.backing);
+        }
+        true
+    }
+
+    /// Called after the last USERD channel has stopped using this allocation.
+    pub fn release_system_orphan(&mut self, pages: OsToken, os: &mut dyn OsMemory) -> bool {
+        let mut complete = true;
+        for i in 0..self.objects.len() {
+            if self.objects[i].is_some_and(|o| {
+                o.handle == 0
+                    && matches!(o.backing,Backing::System {pages:p,..} if p==pages && p!=0)
+            }) {
+                complete &= self.release_object_slot(i, os);
+            }
+        }
+        complete
+    }
+
+    pub fn retry_system_orphans(
+        &mut self,
+        os: &mut dyn OsMemory,
+        held: impl Fn(OsToken) -> bool,
+    ) -> bool {
+        let mut complete = true;
+        for i in 0..self.objects.len() {
+            if self.objects[i].is_some_and(|o| {
+                o.handle == 0 && matches!(o.backing,Backing::System {pages,..} if !held(pages))
+            }) {
+                complete &= self.release_object_slot(i, os);
+            }
+        }
+        complete
+    }
+
+    pub fn has_releasable_system_orphans(&self, held: impl Fn(OsToken) -> bool) -> bool {
+        self.objects.iter().flatten().any(|o| {
+            o.handle == 0 && matches!(o.backing,Backing::System {pages,..} if !held(pages))
+        })
     }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
@@ -2450,8 +2570,10 @@ impl<A: RmAlloc> Table<A> {
     }
 }
 
-/// Releases what an object holds, in the order the original calls the operating system.
-pub fn release(object: &Object, os: &mut dyn OsMemory) {
+/// Release backing only after fallible cache completion. Failure changes no OS
+/// mapping/page ownership, so the complete object can be retried without undo.
+#[must_use]
+pub fn release(object: &Object, os: &mut dyn OsMemory) -> bool {
     match object.backing {
         Backing::Video { .. } | Backing::Virtual { .. } | Backing::Register { .. } => {}
         Backing::System {
@@ -2461,11 +2583,11 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             gpu_cacheable,
             kernel_mapped,
         } => {
+            if gpu_cacheable && !os.flush_gpu_cache(object.gpu) {
+                return false;
+            }
             if kernel_mapped {
                 os.kernel_unmap(object.gpu, pages);
-            }
-            if gpu_cacheable {
-                os.flush_gpu_cache(object.gpu);
             }
             os.free_pages(object.gpu, pages, object.size / PAGE_4K, contiguous, cache);
         }
@@ -2478,6 +2600,7 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             os.unlock_user_pages(lock, object.size / PAGE_4K, writable);
         }
     }
+    true
 }
 
 /// What `NV_ESC_RM_MAP_MEMORY` checks of its flags (NVOS33) for a caller below kernel

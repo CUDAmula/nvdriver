@@ -2740,7 +2740,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Snapshots `(client, h_object)` into export slot `(fd_owner, index)` (`_nv000759rm`).
     #[inline(never)]
-    fn export_slot(&mut self, fd_owner: u64, index: u16, client: u32, h_object: u32) -> NvStatus {
+    fn export_slot(
+        &mut self,
+        fd_owner: u64,
+        index: u16,
+        client: u32,
+        h_object: u32,
+        os: &mut dyn OsMemory,
+    ) -> NvStatus {
         let Some((class, internal_class, high_priority)) =
             self.server.resource_meta(client, h_object)
         else {
@@ -2766,17 +2773,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
-        if let Some(old_exp) = self.exports.slots[slot_idx].take() {
+        if let Some(old_exp) = self.exports.slots[slot_idx] {
             if let Some(old_mem) = old_exp.mem {
-                self.classes
-                    .memory
-                    .unpin_export(old_mem.gpu, old_mem.backing);
-                if !self
-                    .classes
-                    .memory
-                    .has_backing_ref(old_mem.gpu, old_mem.backing)
-                {
-                    self.classes.memory.release_video_scatter(old_mem.backing);
+                if !self.classes.memory.release_pin(&old_mem, os) {
+                    // The newly pinned object still has its live native handle.
+                    // Keep the old export slot unchanged when its release fails.
+                    if let Some(new_mem) = mem {
+                        self.classes
+                            .memory
+                            .unpin_export(new_mem.gpu, new_mem.backing);
+                    }
+                    return status::INVALID_STATE;
                 }
             }
         }
@@ -2846,7 +2853,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     #[inline(never)]
     fn handle_os_unix_fd_control(
         &mut self,
-        os: &dyn OsMemory,
+        os: &mut dyn OsMemory,
         caller: &Caller,
         request: &Control,
         params: &mut [u8],
@@ -2874,7 +2881,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if st != status::OK {
                     return st;
                 }
-                let st = self.export_slot(fd_owner, 0, request.client, h_object);
+                let st = self.export_slot(fd_owner, 0, request.client, h_object, os);
                 if st != status::OK {
                     self.exports.purge_owner(fd_owner);
                 }
@@ -3000,7 +3007,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 while i < num_objects {
                     let h_obj = word(params, 0x4c + 4 * usize::from(i));
                     if h_obj != 0 {
-                        let st = self.export_slot(fd_owner, index + i, request.client, h_obj);
+                        let st = self.export_slot(fd_owner, index + i, request.client, h_obj, os);
                         if st != status::OK {
                             return st;
                         }
@@ -3091,18 +3098,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // orphaned backing whose source handle was already freed before import.
         for slot in self.exports.slots.iter_mut() {
             if slot.is_some_and(|s| s.fd_owner == owner) {
-                if let Some(exp) = slot.take() {
+                if let Some(exp) = *slot {
                     if let Some(mem) = exp.mem {
-                        self.classes.memory.unpin_export(mem.gpu, mem.backing);
-                        if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                            self.classes.memory.release_video_scatter(mem.backing);
-                            memory::release(&mem, os);
+                        if !self.classes.memory.release_pin(&mem, os) {
+                            continue;
                         }
                     }
+                    *slot = None;
                 }
             }
         }
-        self.exports.purge_owner(owner);
+        if !self
+            .exports
+            .slots
+            .iter()
+            .flatten()
+            .any(|s| s.fd_owner == owner)
+        {
+            self.exports.purge_owner(owner);
+        }
         for slot in self.negotiated_versions.iter_mut() {
             if slot.is_some_and(|entry| entry.owner == owner) {
                 *slot = None;
@@ -3118,7 +3132,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             engine,
             nested: &mut [],
         };
-        self.server.close_owner(owner, &mut bound)
+        let closed = self.server.close_owner(owner, &mut bound);
+        self.retry_released_memory(os);
+        closed
+    }
+
+    /// Retry failed native/USERD final releases without allocating retry records.
+    /// Existing live channels continue to own their USERD orphans.
+    pub fn retry_released_memory(&mut self, os: &mut dyn OsMemory) -> bool {
+        let channels = &self.classes.channels;
+        self.classes
+            .memory
+            .retry_system_orphans(os, |pages| channels.has_sysmem_userd(pages))
+    }
+
+    /// The C file owner must stay retained while its export close is incomplete.
+    /// Ready native orphans are node-owned: conservatively keep the closing file
+    /// worker available until they drain, even if another file created them.
+    pub fn close_memory_pending(&self, owner: u64) -> bool {
+        self.exports
+            .slots
+            .iter()
+            .flatten()
+            .any(|s| s.fd_owner == owner)
+            || self.classes.memory.has_releasable_system_orphans(|pages| {
+                self.classes.channels.has_sysmem_userd(pages)
+            })
     }
 
     /// A file of the device node with this minor number was opened. The first open
@@ -3371,6 +3410,169 @@ mod version_negotiation_tests {
     extern crate std;
     use super::*;
     use nv_rs_abi::{RmApiVersion, Wire};
+
+    fn cached_memory(handle: u32, pages: u64) -> memory::Object {
+        memory::Object {
+            client: 0xc1000001,
+            handle,
+            gpu: 2,
+            size: 4096,
+            p2p: 0,
+            duped: false,
+            backing: memory::Backing::System {
+                pages,
+                contiguous: false,
+                cache: 0,
+                gpu_cacheable: true,
+                kernel_mapped: true,
+            },
+        }
+    }
+
+    #[test]
+    fn native_cache_failed_destroy_keeps_descriptor_through_userd_retry() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        let mut os = super::super::memory_tests::Recorder::default();
+        os.cache_fail = true;
+        os.bytes.insert(77, 4096);
+        let mem = cached_memory(20, 77);
+        node.classes.memory.insert(mem).unwrap();
+        let mut engine = NoEngine;
+        let mut bound = Bound {
+            classes: &mut node.classes,
+            gpus: &mut node.gpus,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        server::Objects::destruct(
+            &mut bound,
+            &server::ObjectRef {
+                client: mem.client,
+                handle: mem.handle,
+                parent: mem.client,
+                class: 0x3e,
+                internal_class: 0x3e,
+            },
+        );
+        assert!(node.classes.memory.find(mem.client, mem.handle).is_none());
+        assert!(node.classes.memory.has_system_orphan(77));
+        assert!(node.close_memory_pending(999));
+        assert!(os.events.is_empty());
+        assert_eq!(os.flushes, 1);
+        super::super::channel::release_userd_orphan(
+            &node.classes.channels,
+            &mut node.classes.memory,
+            &mut os,
+            2,
+            crate::mmu::ramin::Aperture::SystemCoherent,
+            0,
+            77,
+        );
+        assert!(node.classes.memory.has_system_orphan(77));
+        assert!(os.events.is_empty());
+        os.cache_fail = false;
+        assert!(node.retry_released_memory(&mut os));
+        assert!(!node.classes.memory.has_backing_ref(mem.gpu, mem.backing));
+        assert!(!node.close_memory_pending(999));
+        assert_eq!(os.events.len(), 2);
+        assert!(os.events[0].starts_with("os kernel-unmap"));
+        assert!(os.events[1].starts_with("os free-pages"));
+        assert!(node.retry_released_memory(&mut os));
+        assert_eq!(os.events.len(), 2);
+    }
+
+    #[test]
+    fn exported_cache_backing_survives_failed_replace_and_close() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        let mut os = super::super::memory_tests::Recorder::default();
+        let owner = 7;
+        let fd = 9;
+        let client = 0xc1000001;
+        alloc_root(&mut node, owner, client);
+        let old = cached_memory(20, 77);
+        let new = cached_memory(21, 88);
+        for mem in [old, new] {
+            let mut handle = mem.handle;
+            node.server
+                .import_resource(
+                    &caller_for(owner),
+                    client,
+                    client,
+                    &mut handle,
+                    0x3e,
+                    0x3e,
+                    false,
+                )
+                .unwrap();
+            node.classes
+                .insert_entry(super::super::gpu::Entry {
+                    client,
+                    handle,
+                    parent: client,
+                    kind: Kind::Memory,
+                    gpu_id: 2,
+                    instance: 0,
+                    cache_instance: None,
+                    watchdog: super::super::providers::kernel_rc::Requests::default(),
+                    va_mode: 0,
+                    va_plain: false,
+                    ctx_dma_offset: 0,
+                })
+                .unwrap();
+            node.classes.memory.insert(mem).unwrap();
+            if let memory::Backing::System { pages, .. } = mem.backing {
+                os.bytes.insert(pages, 4096);
+            }
+        }
+        assert_eq!(
+            node.export_slot(fd, 0, client, old.handle, &mut os),
+            status::OK
+        );
+        let mut engine = NoEngine;
+        let mut bound = Bound {
+            classes: &mut node.classes,
+            gpus: &mut node.gpus,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        assert_eq!(
+            node.server
+                .free(&caller_for(owner), client, old.handle, &mut bound)
+                .status,
+            status::OK
+        );
+        assert!(os.events.is_empty());
+        os.cache_fail = true;
+        assert_eq!(
+            node.export_slot(fd, 0, client, new.handle, &mut os),
+            status::INVALID_STATE
+        );
+        assert!(!node.classes.memory.unpin_backing(new.gpu, new.backing));
+        let index = node.exports.find_slot(fd, 0).unwrap();
+        assert_eq!(node.exports.slots[index].unwrap().mem, Some(old));
+        assert_eq!(node.close_with(&mut os, fd), 0);
+        assert!(node.close_memory_pending(fd));
+        assert!(!node.close_memory_pending(owner));
+        assert!(os.events.is_empty());
+        os.cache_fail = false;
+        assert_eq!(
+            node.export_slot(fd, 0, client, new.handle, &mut os),
+            status::OK
+        );
+        assert!(!os.bytes.contains_key(&77));
+        assert!(os.bytes.contains_key(&88));
+        assert_eq!(node.close_with(&mut os, owner), 1);
+        os.cache_fail = true;
+        assert_eq!(node.close_with(&mut os, fd), 0);
+        assert!(node.close_memory_pending(fd));
+        assert!(os.bytes.contains_key(&88));
+        os.cache_fail = false;
+        assert_eq!(node.close_with(&mut os, fd), 0);
+        assert!(!node.close_memory_pending(fd));
+        assert!(os.bytes.is_empty());
+    }
 
     fn caller_for(owner: u64) -> Caller {
         Caller {

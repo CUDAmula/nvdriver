@@ -18,7 +18,7 @@ struct delayed_work { struct work_struct work; };
 struct workqueue_struct { struct delayed_work *pending; };
 struct nv_rs_rmapi_alloc { unsigned refs; };
 static unsigned pins, destroyed, owner_calls, gpu_calls, gpu_commits, map_removes, trims;
-static unsigned owner_failures, gpu_failures;
+static unsigned owner_failures, gpu_failures, native_pending;
 static bool generation_live;
 static u64 expected_owner;
 static int nv_rs_rmapi_lock, nv_rs_rmapi_alloc_lock;
@@ -65,6 +65,7 @@ static int nv_rs_rmapi_close(void *state,u64 owner) {
     assert(state==nv_rs_rmapi_state && nv_rs_rmapi_lock && owner==expected_owner);
     owner_calls++;
     if (owner_failures) { owner_failures--; return -EBUSY; }
+    if (native_pending) { native_pending--; return -EAGAIN; }
     return 2; /* Native close returns a nonnegative client count, not boolean. */
 }
 static bool nv_rs_gpu_slot_is_live_gen(u32 gpu,unsigned generation) {
@@ -96,7 +97,7 @@ static void run_next(void) {
 static struct nv_rs_rmapi_file *setup(struct file *file,struct file *control,
                                     struct file *userd,int gpu) {
     pins=destroyed=owner_calls=gpu_calls=gpu_commits=map_removes=trims=0;
-    owner_failures=gpu_failures=0; generation_live=true;
+    owner_failures=gpu_failures=native_pending=0; generation_live=true;
     mapped.refs=1; mapping=&mapped; control->refs=userd->refs=1;
     struct nv_rs_rmapi_file *c=nv_rs_rmapi_context(file,gpu); assert(c);
     expected_owner=(u64)(uintptr_t)c; assert(c->owner==expected_owner);
@@ -128,10 +129,22 @@ int main(void) {
     run_next(); finished(&file,&control,&userd);
     assert(owner_calls==3 && gpu_calls==2 && gpu_commits==1);
 
+    held=setup(&file,&control,&userd,1);
+    native_pending=3; gpu_failures=1;
+    assert(nv_rs_rmapi_release(NULL,&file)==-EBUSY);
+    assert(!held->owner_closed && !held->gpu_released && pins==1 && !map_removes);
+    run_next();
+    assert(!held->owner_closed && held->gpu_released && gpu_calls==2 && gpu_commits==1);
+    assert(pins==1 && !map_removes && mapped.refs==1 && control.refs==1);
+    run_next();
+    assert(!held->owner_closed && held->gpu_released && gpu_calls==2 && pins==1);
+    run_next(); finished(&file,&control,&userd);
+    assert(owner_calls==4 && gpu_calls==2 && gpu_commits==1);
+
     setup(&file,&control,&userd,1); generation_live=false;
     assert(!nv_rs_rmapi_release(NULL,&file)); finished(&file,&control,&userd);
     assert(owner_calls==1 && !gpu_calls); /* Never decrement a replacement GPU. */
     nv_rs_file_cleanup_queue_destroy(&nv_rs_rmapi_cleanup_queue);
-    puts("RM close production callbacks: synchronous/deferred owner and GPU failures, stable owner, single pin/release, generation isolation and unlocked destruction passed");
+    puts("RM close production callbacks: synchronous/deferred owner and GPU failures, cache-pending GPU close with single decrement, retained file/map ownership, generation isolation and unlocked destruction passed");
     return 0;
 }

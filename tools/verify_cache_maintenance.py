@@ -23,7 +23,8 @@ def main():
     files = [Path(__file__).resolve(), root/'tools/verify_tlb_retirement.py', fixture]
     specs = [('regs', 'ga10x_gsp.rs', 'Regs', ['rd_checked', 'wr_checked'], []),
              ('mem', 'ga10x_mem.rs', 'Mem', ['cache_operation', 'cache_evict'], []),
-             ('route', 'gsp_route.rs', None, [], ['ga10x_cache_evict'])]
+             ('route', 'gsp_route.rs', None, [], ['ga10x_cache_evict']),
+             ('os', 'rmapi_memory.rs', 'KernelOs', ['flush_gpu_cache'], [])]
     headers = ['src/common/inc/swref/published/turing/tu102/dev_vm.h',
                'src/common/inc/swref/published/maxwell/gm107/dev_flush.h',
                'src/common/inc/swref/published/maxwell/gm200/dev_flush.h',

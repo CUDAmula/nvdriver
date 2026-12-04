@@ -29,6 +29,7 @@ struct World {
     allocations: HashMap<usize, usize>,
     flush_fail: bool,
     cache_fail: bool,
+    native_cache_fail: bool,
     pin_fail: bool,
     vector_fail: bool,
     dma_fail_at: Option<u64>,
@@ -991,6 +992,98 @@ fn check_vendor_location_policy() {
     }
 }
 
+fn check_native_cache_release() {
+    with_tree(false, |_, node| {
+        let object = node.classes.memory.find_mut(1, 2).unwrap();
+        if let Backing::System {
+            gpu_cacheable,
+            kernel_mapped,
+            ..
+        } = &mut object.backing
+        {
+            *gpu_cacheable = true;
+            *kernel_mapped = true;
+        }
+        let object = *object;
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.native_cache_fail = true;
+            w.pin_fail = true;
+            w.vector_fail = true;
+        });
+        assert!(!node
+            .classes
+            .memory
+            .retire_object(1, 2, &mut KernelOs, false));
+        assert!(node.classes.memory.find(1, 2).is_none());
+        assert!(node
+            .classes
+            .memory
+            .has_backing_ref(object.gpu, object.backing));
+        assert!(node.classes.memory.has_system_orphan(42));
+        assert_eq!(events(), ["flush_gpu_cache"]);
+        WORLD.with(|w| w.borrow_mut().native_cache_fail = false);
+        assert!(node
+            .classes
+            .memory
+            .retry_system_orphans(&mut KernelOs, |_| false));
+        assert_eq!(
+            events(),
+            [
+                "flush_gpu_cache",
+                "flush_gpu_cache",
+                "kernel_unmap",
+                "free_pages"
+            ]
+        );
+        assert!(!node
+            .classes
+            .memory
+            .has_backing_ref(object.gpu, object.backing));
+    });
+    with_tree(false, |tree, node| {
+        let object = node.classes.memory.find_mut(1, 2).unwrap();
+        if let Backing::System {
+            gpu_cacheable,
+            kernel_mapped,
+            ..
+        } = &mut object.backing
+        {
+            *gpu_cacheable = true;
+            *kernel_mapped = true;
+        }
+        assert_eq!(
+            Backend.map_external(1, &request(), PAGE_2M, PAGE_4K, 0, &attrs(), u32::MAX),
+            Ok(status::OK)
+        );
+        let object = node.classes.memory.remove(1, 2).unwrap();
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.native_cache_fail = true;
+            w.pin_fail = true;
+            w.vector_fail = true;
+            w.events.clear();
+        });
+        assert!(tree.unmap_external_range(PAGE_2M, PAGE_4K).is_err());
+        assert_eq!(raw_small_pte(tree, PAGE_2M), 0);
+        assert_eq!(tree.external.iter().flatten().count(), 1);
+        assert!(node
+            .classes
+            .memory
+            .has_backing_ref(object.gpu, object.backing));
+        assert!(!events().contains(&"kernel_unmap"));
+        assert!(!events().contains(&"free_pages"));
+        WORLD.with(|w| w.borrow_mut().native_cache_fail = false);
+        assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_4K), Ok(status::OK));
+        assert!(!node
+            .classes
+            .memory
+            .has_backing_ref(object.gpu, object.backing));
+        assert!(tree.external.iter().flatten().next().is_none());
+        assert_eq!(events().iter().filter(|e| **e == "free_pages").count(), 1);
+    });
+}
+
 fn check_external_cache() {
     let mut cached = attrs();
     cached.caching_type = 2;
@@ -1159,6 +1252,7 @@ fn check_external_cache() {
 }
 
 fn main() {
+    check_native_cache_release();
     check_external_cache();
     check_vendor_location_policy();
     check_address_space_identity();
@@ -1367,5 +1461,5 @@ fn main() {
         assert_eq!(tree.unmap_external_range(PAGE_2M, PAGE_2M), Ok(status::OK));
         WORLD.with(|w| w.borrow_mut().retiring = None);
     });
-    println!("external mapping production fixtures passed: pins, close-before-unmap, real 2M/4K walker, split, invalidate failure/retry, partial DMA/PT failure, allocation OOM, overlapping replacement, incoming graph/kept-tree retirement, runtime identity, registration retain/release/abandonment, RM VA-space aliases, peer disable, 16 actual NVIDIA location-policy cases, Turing map/Ampere unmap cache ordering, failed-cache retention, and stopped-runtime cache bypass");
+    println!("external mapping production fixtures passed: pins, close-before-unmap, real 2M/4K walker, split, invalidate failure/retry, partial DMA/PT failure, allocation OOM, overlapping replacement, incoming graph/kept-tree retirement, runtime identity, registration retain/release/abandonment, RM VA-space aliases, peer disable, 16 actual NVIDIA location-policy cases, Turing map/Ampere unmap cache ordering, failed-cache retention, stopped-runtime cache bypass, and native final-pin/orphan cache-failure retention under allocation failure");
 }

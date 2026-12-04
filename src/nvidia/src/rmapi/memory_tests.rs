@@ -43,11 +43,12 @@ fn number(text: &str) -> u64 {
 /// The fixture's operating system: allocation n gets the address 0x100000000 +
 /// 0x10000000 * n, and every call is written down in the record's own form.
 #[derive(Default)]
-struct Recorder {
+pub(super) struct Recorder {
     next: u64,
-    bytes: BTreeMap<u64, u64>,
-    events: Vec<String>,
-    flushes: usize,
+    pub(super) bytes: BTreeMap<u64, u64>,
+    pub(super) events: Vec<String>,
+    pub(super) flushes: usize,
+    pub(super) cache_fail: bool,
     context_status: u32,
     lock_status: u32,
 }
@@ -194,8 +195,9 @@ impl OsMemory for Recorder {
         // The oracle's fixture has no page-level pools: the original answers this.
         status::INSUFFICIENT_RESOURCES
     }
-    fn flush_gpu_cache(&mut self, _: u32) {
+    fn flush_gpu_cache(&mut self, _: u32) -> bool {
         self.flushes += 1;
+        !self.cache_fail
     }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NO_MEMORY)

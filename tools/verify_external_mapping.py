@@ -109,6 +109,8 @@ int main(void) {
             body = 'unreachable!("unused OS boundary")'
             if name in ['free_pages', 'unlock_user_pages', 'unregister_user_pages', 'kernel_unmap', 'flush_gpu_cache']:
                 body = 'event("'+name+'");'
+            if name == 'flush_gpu_cache':
+                body += ' !WORLD.with(|w| w.borrow().native_cache_fail)'
             impl.append(fn[:-1]+' { '+body+' }')
         (td/'os.inc').write_text('#[allow(unused_variables)]\nimpl OsMemory for KernelOs {\n'+'\n'.join(impl)+'\n}')
         (td/'fixture.rs').write_bytes(sources[2].read_bytes())
