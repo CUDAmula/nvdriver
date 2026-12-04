@@ -173,6 +173,8 @@ pub(crate) struct PciInfo {
     pub fhb_businfo: u64,
     pub fhb_revision: u32,
     pub config_accessible: u32,
+    pub chipset_businfo: u64,
+    pub chipset_revision: u32,
 }
 
 // ---- logging: a static message and up to four values ----
@@ -2776,15 +2778,13 @@ impl Ga10xGsp {
             pcie_atomics_cpl_dev_cap_mask: 0,
             max_user_va: pci.max_user_va,
             host_page_size: u32::try_from(pci.page_size).map_err(|_| EINVAL)?,
-            chipset: Some(gmcapi::ChipsetInfo {
-                // clConstruct: I/O coherent by default outside Tegra. PCI config
-                // accessibility was checked by the Linux provider, not assumed.
-                flags: u64::from(pci.config_accessible != 0) | (1 << 32),
-                fhb_businfo: pci.fhb_businfo,
-                fhb_revision: pci.fhb_revision,
-                chipset: 0x1000, // CS_UNKNOWN_PCIE; no invented vendor workaround classification.
-                ..Default::default()
-            }),
+            chipset: Some(gmcapi::ChipsetInfo::from_pci(
+                pci.fhb_businfo,
+                pci.fhb_revision,
+                pci.chipset_businfo,
+                pci.chipset_revision,
+                pci.config_accessible != 0,
+            )),
             timeout_us_vgpu: 1_800_000,
             timeout_us_graphics_mode: 4_000_000,
             timeout_us_compute_mode: 30_000_000,

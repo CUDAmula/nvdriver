@@ -22,6 +22,8 @@ pub struct Chipset {
     /// Chipset object +0xaa and +0xa8: PCI vendor and device id of the first host bridge.
     pub bridge_vendor: u16,
     pub bridge_device: u16,
+    /// Read-only platform identity used consistently by CPU queries and GSP.
+    pub platform: Option<crate::gpu::gmcapi::ChipsetInfo>,
 }
 
 impl Chipset {
@@ -31,6 +33,7 @@ impl Chipset {
             io_coherent: true,
             bridge_vendor: 0,
             bridge_device: 0,
+            platform: None,
         }
     }
 }
@@ -39,6 +42,89 @@ impl Default for Chipset {
     fn default() -> Self {
         Self::new()
     }
+}
+
+// Published R620 nvcst.h vendorName table; independent of chipset setup.
+fn chipset_vendor_name(vendor: u16) -> &'static [u8] {
+    match vendor {
+        0x10de => b"NVIDIA",
+        0x8086 => b"Intel",
+        0x1106 => b"VIA",
+        0x1166 => b"ServerWorks",
+        0x1042 => b"Micron",
+        0x1344 => b"Micron",
+        0x106b => b"Apple",
+        0x1039 => b"SiS",
+        0x1002 => b"ATI",
+        0x1279 => b"Transmeta",
+        0x103c => b"HP",
+        0x1022 => b"AMD",
+        0x10b9 => b"ALi",
+        0x10e8 => b"AppliedMicro",
+        0x1014 => b"IBM",
+        0x177d => b"MarvellThunderX2",
+        0x1b36 => b"QemuRedhat",
+        0x1def => b"AmpereComputing",
+        0x19e5 => b"Huawei",
+        0x15b3 => b"Mellanox",
+        0x1d0f => b"Amazon",
+        0x10cf => b"Fujitsu",
+        0x17cd => b"Cadence",
+        0x13b5 => b"ARM",
+        0x1ded => b"Alibaba",
+        0x17cb => b"Qualcomm",
+        0xf15e => b"SiFive",
+        0x1556 => b"PLDA",
+        0x1db7 => b"Phytium",
+        _ => b"Unknown",
+    }
+}
+
+/// CPU-owned SYSTEM_GET_CHIPSET_INFO. R620 appends chipsetId at offset152;
+/// the legacy layout ends after flags. Unknown PCI identities stay invalid.
+pub fn chipset_info(chipset: &Chipset, params: &mut [u8]) -> nv_rs_abi::NvStatus {
+    use crate::rmapi::status;
+    if !matches!(params.len(), 152 | 156) {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    params[..16].fill(0xff);
+    params[16..20].fill(0); // This platform has no SLI bond.
+    let mut vendor = 0xffff;
+    let mut subvendor = 0xffff;
+    let mut name: &[u8] = b"Unknown";
+    let mut flags = u32::from(cfg!(target_arch = "x86_64")) << 1;
+    let mut chipset_id = 0x1000u32;
+    if let Some(info) = chipset.platform {
+        for (base, packed) in [(0, info.chipset_businfo), (8, info.fhb_businfo)] {
+            for (i, shift) in [16, 0, 48, 32].into_iter().enumerate() {
+                params[base + i * 2..base + i * 2 + 2]
+                    .copy_from_slice(&((packed >> shift) as u16).to_le_bytes());
+            }
+        }
+        vendor = (info.chipset_businfo >> 16) as u16;
+        subvendor = (info.chipset_businfo >> 48) as u16;
+        if info.chipset_businfo as u32 == 0x1022_790e {
+            name = b"X370/X399/X470/ TRX40/X570/WRX80";
+        }
+        flags |= ((info.flags >> 34) & 1) as u32;
+        chipset_id = info.chipset;
+    }
+    for (base, text) in [
+        (20, chipset_vendor_name(vendor)),
+        (52, chipset_vendor_name(subvendor)),
+        (84, name),
+        (116, b"Unknown".as_slice()),
+    ] {
+        // portStringCopy always terminates and leaves the unused tail alone.
+        let len = text.len().min(31);
+        params[base..base + len].copy_from_slice(&text[..len]);
+        params[base + len] = 0;
+    }
+    params[148..152].copy_from_slice(&flags.to_le_bytes());
+    if params.len() == 156 {
+        params[152..156].copy_from_slice(&chipset_id.to_le_bytes());
+    }
+    status::OK
 }
 
 /// `_nv039407rm` with no earlier table to reconcile. `gpu_93f` is the GPU byte +0x93f.
@@ -64,6 +150,7 @@ mod tests {
             io_coherent: true,
             bridge_vendor: 0x8086,
             bridge_device: 0x800,
+            platform: None,
         };
         assert_eq!(host_caps(&chipset, true), [0, 0, 0]);
         assert_eq!(host_caps(&Chipset::new(), false), [0, 0, 0]);

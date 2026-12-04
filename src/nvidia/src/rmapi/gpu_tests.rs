@@ -5195,6 +5195,91 @@ fn turing_gsp_objects_get_placeholders_and_other_gpus_keep_their_constructors() 
 }
 
 #[test]
+fn chipset_query_uses_cpu_platform_identity_and_exact_caller_layout() {
+    let mut node = Box::new(Node::new());
+    let who = caller(0, false, 0);
+    let client = root(&mut node, &who);
+    let info = crate::gpu::gmcapi::ChipsetInfo::from_pci(
+        0x1043_8761_1022_1450,
+        0,
+        0x1043_8761_1022_790e,
+        1,
+        true,
+    );
+    node.gpus.props.chipset.platform = Some(info);
+    let query = |node: &mut Node, owner: Caller, bytes: usize| {
+        let mut req = [0u8; 32];
+        req[..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&client.to_le_bytes());
+        req[8..12].copy_from_slice(&0x104u32.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(bytes as u32).to_le_bytes());
+        let mut params = std::vec![0xa5; bytes];
+        let (rc, top) = escape_call(
+            node,
+            &Call {
+                caller: owner,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            },
+            &req,
+            &mut params,
+        );
+        assert_eq!(rc, 0);
+        (word(&top, 28), params)
+    };
+    let (st, current) = query(&mut node, who, 156);
+    assert_eq!(st, 0);
+    assert_eq!(
+        &current[..8],
+        &[0x22, 0x10, 0x0e, 0x79, 0x43, 0x10, 0x61, 0x87]
+    );
+    assert_eq!(
+        &current[8..16],
+        &[0x22, 0x10, 0x50, 0x14, 0x43, 0x10, 0x61, 0x87]
+    );
+    assert_eq!(word(&current, 148), 2);
+    assert_eq!(word(&current, 152), 0x1043);
+    assert!(current[20..52].starts_with(b"AMD\0"));
+    assert_eq!(&current[84..116], b"X370/X399/X470/ TRX40/X570/WRX8\0");
+    assert!(current[24..52].iter().all(|b| *b == 0xa5));
+    let (st, legacy) = query(&mut node, who, 152);
+    assert_eq!(st, 0);
+    assert_eq!(legacy, current[..152]);
+    for bytes in [151, 153, 155, 157] {
+        let (st, bytes_after) = query(&mut node, who, bytes);
+        assert_eq!(st, status::INVALID_ARGUMENT.0);
+        assert!(bytes_after.iter().all(|b| *b == 0xa5));
+    }
+    assert_eq!(
+        query(&mut node, caller(1, true, 0), 156).0,
+        status::INVALID_CLIENT.0
+    );
+    node.gpus.props.chipset.platform = None;
+    let (st, unknown) = query(&mut node, who, 156);
+    assert_eq!(st, 0);
+    assert!(unknown[..16].iter().all(|b| *b == 0xff));
+    assert!(unknown[20..52].starts_with(b"Unknown\0"));
+    assert_eq!(word(&unknown, 152), 0x1000);
+}
+
+#[test]
+fn chipset_workaround_requires_exact_vendor_and_device() {
+    use crate::gpu::gmcapi::ChipsetInfo;
+    let known = ChipsetInfo::from_pci(0x1022_1450, 2, 0x1022_790e, 3, true);
+    assert_eq!(known.flags, 1 | (1 << 7) | (1 << 32) | (1 << 37));
+    assert_eq!(
+        (known.chipset, known.fhb_revision, known.chipset_revision),
+        (0x1043, 2, 3)
+    );
+    for ids in [u64::MAX, 0x8086_790e, 0x1022_1450] {
+        let other = ChipsetInfo::from_pci(u64::MAX, 0, ids, 0, false);
+        assert_eq!(other.flags, 1 << 32);
+        assert_eq!(other.chipset, 0x1000);
+    }
+}
+
+#[test]
 fn r620_resized_controls_execute_cleanly_on_gv100() {
     let mut node = Box::new(Node::new());
     let mut g = v100(0);

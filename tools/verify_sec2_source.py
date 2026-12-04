@@ -14,7 +14,7 @@ p.add_argument('--output', required=True, type=Path)
 a = p.parse_args()
 r = a.reference
 if not re.search(r'^NVIDIA_VERSION\s*[:]?=\s*620\.85\.02\s*$', (r/'version.mk').read_text(), re.M):
-    raise ValueError('Requires pinned R620.178.04 source')
+    raise ValueError('Requires pinned R620.85.02 source')
 eng = r/'src/nvidia/generated/g_eng_desc_nvoc.h'
 prelude = r/'src/nvidia/inc/libraries/nvoc/prelude.h'
 class_table = r/'src/nvidia/generated/g_gpu_class_list.c'

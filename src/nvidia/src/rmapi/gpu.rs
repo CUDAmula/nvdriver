@@ -5965,6 +5965,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
 
     fn client_control(&mut self, client: u32, cmd: u32, params: &mut [u8]) -> NvStatus {
         match cmd {
+            0x104 => kernel_bus::chipset_info(&self.gpus.props.chipset, params),
             memory::CMD_ADDR_SPACE_TYPE => self.address_space_type(client, params),
             0x275 => self.gpu_uuid_from_gpu_id(params),
             _ => status::NOT_SUPPORTED,

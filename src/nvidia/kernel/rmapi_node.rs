@@ -4279,24 +4279,33 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_cpu_info(
     }
 }
 
-/// PCI vendor and device id of the machine's first host bridge: the chipset inputs of the
-/// host capabilities (0x801402).
+/// Read-only host bridge and chipset identities for CPU controls. The same
+/// collector and classifier supply GSP system information.
 ///
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_set_host_bridge(
     node: *mut Node,
-    vendor: u16,
-    device: u16,
+    host: u64,
+    host_revision: u32,
+    chipset_ids: u64,
+    chipset_revision: u32,
 ) -> i32 {
     unsafe {
         if !valid(node) {
             return EINVAL;
         }
         let chipset = &mut (&mut *node).gpus.props.chipset;
-        chipset.bridge_vendor = vendor;
-        chipset.bridge_device = device;
+        chipset.bridge_vendor = (host >> 16) as u16;
+        chipset.bridge_device = host as u16;
+        chipset.platform = Some(nv_rs_core::gpu::gmcapi::ChipsetInfo::from_pci(
+            host,
+            host_revision,
+            chipset_ids,
+            chipset_revision,
+            false,
+        ));
         0
     }
 }

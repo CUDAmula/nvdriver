@@ -239,11 +239,12 @@ pub const fn is_null_command(cmd: u32) -> bool {
     cmd & 0x3fff == 0
 }
 
-/// Individually supported R620 sizes relative to the legacy table. GPU/name,
-/// GR info and FIFO sizes are also compiled against 620.85.02 in the port oracle;
-/// other entries retain their original 620.73.04 scope.
+/// Individually supported R620 sizes relative to the legacy table. Chipset,
+/// GPU/name, GR info and FIFO sizes are compiled against 620.85.02 in their
+/// source oracles; other entries retain their original 620.73.04 scope.
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
+        0x0000_0104 => Some(156),
         0x0073_010c => Some(20),
         0x0080_1110 | 0x2080_1228 => Some(528),
         0x2080_0102 => Some(588),

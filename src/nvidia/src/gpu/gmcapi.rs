@@ -331,6 +331,31 @@ pub struct ChipsetInfo {
     pub chipset: u32,
 }
 
+impl ChipsetInfo {
+    /// Reviewed X370/X399 PCI identity, independent of the first host bridge.
+    /// R620 nvcst.h selects AMD_X370_setupFunc for bridge 1022:790e.
+    /// Other chipset-specific setup remains outside this platform adapter.
+    pub fn from_pci(
+        host: u64,
+        host_revision: u32,
+        chipset: u64,
+        chipset_revision: u32,
+        config_accessible: bool,
+    ) -> Self {
+        let amd_x370 = chipset as u32 == 0x1022_790e;
+        Self {
+            flags: u64::from(config_accessible)
+                | (1 << 32)
+                | if amd_x370 { (1 << 7) | (1 << 37) } else { 0 },
+            fhb_businfo: host,
+            chipset_businfo: chipset,
+            fhb_revision: host_revision,
+            chipset_revision,
+            chipset: if amd_x370 { 0x1043 } else { 0x1000 },
+        }
+    }
+}
+
 /// Each MUX tuple is (ACPI ID, mode, NV_STATUS). Array position is the NVKV index.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AcpiMuxEntry {

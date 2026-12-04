@@ -21,6 +21,7 @@
 #include <asm/tsc.h>
 #endif
 #include "pci_adapter.h"
+#include "chipset_info.h"
 
 /* Raw peer BAR PTEs have no dma_map_resource translation. This is only an
  * addressing precondition; it does not qualify root-complex peer routing. */
@@ -132,6 +133,8 @@ struct nv_rs_ga10x_pci_info {
     u64 fhb_businfo;
     u32 fhb_revision;
     u32 config_accessible;
+    u64 chipset_businfo;
+    u32 chipset_revision;
 };
 
 int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out);
@@ -171,8 +174,7 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
     {
         u16 devctl2 = 0;
         u32 devcap2 = 0;
-        struct pci_bus *root = pdev->bus;
-        struct pci_dev *host;
+        struct nv_rs_chipset_facts chipset;
         if (pcie_capability_read_word(pdev, PCI_EXP_DEVCTL2, &devctl2) ||
             pcie_capability_read_dword(pdev, PCI_EXP_DEVCAP2, &devcap2))
             return -EIO;
@@ -180,15 +182,11 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
         out->atomics_completer_cap = devcap2 &
             (PCI_EXP_DEVCAP2_ATOMIC_COMP32 | PCI_EXP_DEVCAP2_ATOMIC_COMP64 |
              PCI_EXP_DEVCAP2_ATOMIC_COMP128);
-        while (root && root->parent)
-            root = root->parent;
-        host = root ? pci_get_domain_bus_and_slot(pci_domain_nr(root), root->number, PCI_DEVFN(0, 0)) : NULL;
-        if (host && (host->class >> 8) == PCI_CLASS_BRIDGE_HOST) {
-            out->fhb_businfo = (u64)host->device | ((u64)host->vendor << 16) |
-                              ((u64)host->subsystem_device << 32) | ((u64)host->subsystem_vendor << 48);
-            out->fhb_revision = host->revision;
-        }
-        pci_dev_put(host);
+        chipset = nv_rs_collect_chipset();
+        out->fhb_businfo = chipset.host;
+        out->fhb_revision = chipset.host_revision;
+        out->chipset_businfo = chipset.chipset;
+        out->chipset_revision = chipset.chipset_revision;
     }
 #ifdef CONFIG_X86
     out->is_passthru = boot_cpu_has(X86_FEATURE_HYPERVISOR) ? 1u : 0u;
