@@ -29,6 +29,7 @@ const MAX_TSG: usize = 128;
 const MAX_CHAN: usize = 512;
 const MAX_SHARE: usize = 256;
 const MAX_VAS: usize = 64;
+const MAX_ALIASES: usize = 2 * MAX_CHAN;
 const CHIDS: usize = 2048;
 const CHID_MIN: usize = 8;
 
@@ -88,6 +89,8 @@ pub(crate) const KERNEL_CTX_VA_END: u64 = 0x0000_00ff_ffff_ffff;
 
 #[derive(Clone, Copy)]
 struct Tsg {
+    /// The original firmware handle still exists; retained slots stay occupied after close.
+    live: bool,
     client: u32,
     handle: u32,
     engine: u32,
@@ -107,6 +110,8 @@ struct Tsg {
 
 #[derive(Clone, Copy)]
 struct Chan {
+    /// The original firmware handle still exists; retained slots stay occupied after close.
+    live: bool,
     client: u32,
     handle: u32,
     /// RM parent handle (`tsg` for TSG channels, `device` for standalone channels).
@@ -114,10 +119,14 @@ struct Chan {
     /// Parent TSG handle (`0xa06c`), or `0` for standalone Device-parented channels
     /// (used by NVENC/NVDEC/NVJPG/OFA and non-TSG Vulkan/CUDA clients).
     tsg: u32,
+    /// Stable canonical group slot plus one; zero means no group.
+    tsg_slot: usize,
     /// `NV2080_ENGINE_TYPE_*` for this channel (standalone or TSG).
     engine: u32,
     /// Bound `FERMI_VASPACE_A` handle (from `hContextShare`, `hVASpace`, parent TSG, or `DEV_DEFAULT_VAS`).
     vas: u32,
+    /// Stable canonical context-share slot plus one.
+    share_slot: usize,
     chid: u32,
     inst: u64,
     /// Kernel-owned method buffer for standalone Device-parented channels (`0` when TSG-owned).
@@ -126,6 +135,7 @@ struct Chan {
     /// Kernel-allocated Falcon engine context buffer for NVDEC/NVENC/NVJPG/OFA (`kflcnAllocContext`).
     flcn_ctx_pa: u64,
     flcn_ctx_va: u64,
+    flcn_map_root: u64,
     flcn_ctx_size: u64,
     flcn_promotion: PromotionState,
     /// The error notifier's system-memory allocation (nvdriver's OS token), 0 = none.
@@ -148,9 +158,13 @@ struct Chan {
 
 #[derive(Clone, Copy)]
 struct Share {
+    /// The original firmware handle still exists; retained slots stay occupied after close.
+    live: bool,
     client: u32,
     handle: u32,
     tsg: u32,
+    /// Stable canonical group slot plus one; zero means no group.
+    tsg_slot: usize,
     vas: u32,
     id: u32,
 }
@@ -165,12 +179,21 @@ struct Vas {
     root: u64,
 }
 
+#[derive(Clone, Copy)]
+struct ObjectAlias {
+    client: u32,
+    handle: u32,
+    class: u32,
+    slot: usize,
+}
+
 /// The kernel-side object tables of one GA10x GPU. Valid all-zero.
 pub(crate) struct Objects {
     tsg: [Tsg; MAX_TSG],
     chan: [Chan; MAX_CHAN],
     share: [Share; MAX_SHARE],
     vas: [Vas; MAX_VAS],
+    aliases: [ObjectAlias; MAX_ALIASES],
     chids: [u64; CHIDS / 64],
     /// Cached `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO` (`engDesc`, `ctxBufferSize`).
     flcn_loaded: bool,
@@ -180,22 +203,56 @@ pub(crate) struct Objects {
 }
 
 impl Objects {
-    fn tsg(&mut self, client: u32, handle: u32) -> Option<usize> {
-        self.tsg
+    fn alias(&self, client: u32, handle: u32) -> Option<usize> {
+        self.aliases
             .iter()
-            .position(|t| t.handle != 0 && t.client == client && t.handle == handle)
+            .position(|a| a.handle != 0 && a.client == client && a.handle == handle)
     }
 
-    fn chan(&mut self, client: u32, handle: u32) -> Option<usize> {
+    fn tsg(&self, client: u32, handle: u32) -> Option<usize> {
+        self.tsg
+            .iter()
+            .position(|t| t.live && t.client == client && t.handle == handle)
+            .or_else(|| {
+                self.alias(client, handle).and_then(|i| {
+                    let a = self.aliases[i];
+                    (a.class == 0xa06c).then_some(a.slot)
+                })
+            })
+    }
+
+    fn share(&self, client: u32, handle: u32) -> Option<usize> {
+        self.share
+            .iter()
+            .position(|s| s.live && s.client == client && s.handle == handle)
+            .or_else(|| {
+                self.alias(client, handle).and_then(|i| {
+                    let a = self.aliases[i];
+                    (a.class == 0x9067).then_some(a.slot)
+                })
+            })
+    }
+
+    fn chan(&self, client: u32, handle: u32) -> Option<usize> {
         self.chan
             .iter()
-            .position(|c| c.handle != 0 && c.client == client && c.handle == handle)
+            .position(|c| c.live && c.client == client && c.handle == handle)
+    }
+
+    fn chan_tsg(&self, i: usize) -> Option<usize> {
+        self.chan[i].tsg_slot.checked_sub(1)
+    }
+
+    fn aliased(&self, class: u32, slot: usize) -> bool {
+        self.aliases
+            .iter()
+            .any(|a| a.handle != 0 && a.class == class && a.slot == slot)
     }
 
     pub(crate) fn channel_tsg(&self, client: u32, handle: u32) -> Option<u32> {
         self.chan
             .iter()
-            .find(|c| c.handle != 0 && c.client == client && c.handle == handle)
+            .find(|c| c.live && c.client == client && c.handle == handle)
             .map(|c| c.tsg)
     }
 
@@ -506,6 +563,78 @@ pub(crate) fn vas_dup(
     Ok(())
 }
 
+/// Reserve backing ownership before the duplicate RPC. A definite rejection frees
+/// only this alias; uncertain publication keeps it until checked firmware free.
+#[inline(never)]
+pub(crate) fn object_dup(
+    g: &mut Ga10xGpu,
+    class: u32,
+    src_client: u32,
+    src_object: u32,
+    dst_client: u32,
+    dst_parent: u32,
+    dst_object: u32,
+) -> Result<(), i32> {
+    let slot = match class {
+        0xa06c => g.objs.tsg(src_client, src_object).ok_or(EINVAL)?,
+        0x9067 => {
+            let slot = g.objs.share(src_client, src_object).ok_or(EINVAL)?;
+            let parent = g.objs.tsg(dst_client, dst_parent).ok_or(EINVAL)?;
+            if g.objs.share[slot].tsg_slot != parent + 1 {
+                return Err(EINVAL);
+            }
+            slot
+        }
+        _ => return Err(EINVAL),
+    };
+    if dst_object == 0
+        || g.objs.alias(dst_client, dst_object).is_some()
+        || g.objs
+            .tsg
+            .iter()
+            .any(|t| t.live && t.client == dst_client && t.handle == dst_object)
+        || g.objs
+            .share
+            .iter()
+            .any(|s| s.live && s.client == dst_client && s.handle == dst_object)
+        || g.objs.chan(dst_client, dst_object).is_some()
+    {
+        return Err(EINVAL);
+    }
+    let i = g
+        .objs
+        .aliases
+        .iter()
+        .position(|a| a.handle == 0)
+        .ok_or(ENOSPC)?;
+    g.objs.aliases[i] = ObjectAlias {
+        client: dst_client,
+        handle: dst_object,
+        class,
+        slot,
+    };
+    Ok(())
+}
+
+/// A mapped context owns its page-table root even after the last VA handle closes.
+fn release_unreferenced_root(g: &mut Ga10xGpu, root: u64) {
+    if root != 0
+        && !g.objs.vas.iter().any(|v| v.handle != 0 && v.root == root)
+        && !g
+            .objs
+            .tsg
+            .iter()
+            .any(|t| t.handle != 0 && t.ctx_map_root == root)
+        && !g
+            .objs
+            .chan
+            .iter()
+            .any(|c| c.handle != 0 && c.flcn_map_root == root)
+    {
+        free_space(g, root);
+    }
+}
+
 #[inline(never)]
 fn vas_release(g: &mut Ga10xGpu, i: usize) {
     let root = g.objs.vas[i].root;
@@ -515,50 +644,46 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         gsp_handle: 0,
         root: 0,
     };
-    if root != 0 && !g.objs.vas.iter().any(|v| v.handle != 0 && v.root == root) {
-        free_space(g, root);
-    }
+    release_unreferenced_root(g, root);
 }
 
 // ---- channel groups, context shares, channels ----
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
+    g.objs.chan[i].live = false;
     let c = g.objs.chan[i];
-    g.objs.chid_set(c.chid as usize, false);
-    if c.own_mthd != 0 && c.own_mthd_size != 0 {
-        g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
-    }
     if c.flcn_ctx_pa != 0 && c.flcn_ctx_size != 0 {
-        if c.flcn_ctx_va != 0 {
-            if let Some(root) = g
-                .objs
-                .vas
-                .iter()
-                .find(|v| v.root != 0 && v.client == c.client && v.handle == c.vas)
-                .map(|v| v.root)
-            {
-                let mut off = 0u64;
-                while off < c.flcn_ctx_size {
-                    g.mem.unmap4k(root, c.flcn_ctx_va + off);
-                    off += 0x1000;
-                }
-                let _ = g.mem.tlb_invalidate(root);
+        if c.flcn_ctx_va != 0 && c.flcn_map_root != 0 {
+            let mut off = 0u64;
+            while off < c.flcn_ctx_size {
+                g.mem.unmap4k(c.flcn_map_root, c.flcn_ctx_va + off);
+                off += 0x1000;
+            }
+            if g.mem.tlb_invalidate(c.flcn_map_root).is_err() {
+                return; // Retire the entire slot and dependencies until verified DMA stop/retry.
             }
         }
         g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
     }
-    let inst = c.inst;
+    g.objs.chid_set(c.chid as usize, false);
+    if c.own_mthd != 0 && c.own_mthd_size != 0 {
+        g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
+    }
+    let (inst, root, tsg_slot, share_slot) = (c.inst, c.flcn_map_root, c.tsg_slot, c.share_slot);
     let c = &mut g.objs.chan[i];
     c.handle = 0;
     c.client = 0;
     c.parent = 0;
     c.tsg = 0;
+    c.tsg_slot = 0;
+    c.share_slot = 0;
     c.engine = 0;
     c.vas = 0;
     c.own_mthd = 0;
     c.own_mthd_size = 0;
     c.flcn_ctx_pa = 0;
     c.flcn_ctx_va = 0;
+    c.flcn_map_root = 0;
     c.flcn_ctx_size = 0;
     c.flcn_promotion = PromotionState::Empty;
     c.err = 0;
@@ -570,11 +695,18 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.userd_mem = 0;
     c.err_mem = 0;
     g.mem.free(inst, 0x1000);
+    release_unreferenced_root(g, root);
+    if let Some(s) = share_slot.checked_sub(1) {
+        share_collect(g, s);
+    }
+    if let Some(t) = tsg_slot.checked_sub(1) {
+        tsg_collect(g, t);
+    }
 }
 #[inline(never)]
-fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) {
+fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) -> bool {
     if root == 0 {
-        return;
+        return true;
     }
     let mut any = false;
     for k in 0..3 {
@@ -590,18 +722,37 @@ fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) 
             off += 0x1000;
         }
     }
-    if any {
-        let _ = g.mem.tlb_invalidate(0);
-    }
+    !any || g.mem.tlb_invalidate(root).is_ok()
 }
 
 fn tsg_release(g: &mut Ga10xGpu, i: usize) {
+    g.objs.tsg[i].live = false;
+    tsg_collect(g, i);
+}
+
+fn tsg_collect(g: &mut Ga10xGpu, i: usize) {
+    if g.objs.tsg[i].handle == 0
+        || g.objs.tsg[i].live
+        || g.objs.aliased(0xa06c, i)
+        || g.objs
+            .chan
+            .iter()
+            .any(|c| c.handle != 0 && c.tsg_slot == i + 1)
+        || g.objs
+            .share
+            .iter()
+            .any(|s| s.handle != 0 && s.tsg_slot == i + 1)
+    {
+        return;
+    }
+    if !release_gr_context(g, i) {
+        return;
+    }
     let mthd_size = u64::from(g.objs.tsg[i].mthd_size);
     let m0 = g.objs.tsg[i].mthd[0];
     let m1 = g.objs.tsg[i].mthd[1];
     g.sys.free(m0, mthd_size);
     g.sys.free(m1, mthd_size);
-    release_gr_context(g, i);
     let t = &mut g.objs.tsg[i];
     t.handle = 0;
     t.client = 0;
@@ -612,14 +763,15 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
 
 /// Called only for an unpublished promotion or after confirmed parent cleanup.
 /// Held (uncertain) and Ready backing have the same lifetime requirement.
-fn release_gr_context(g: &mut Ga10xGpu, i: usize) {
+fn release_gr_context(g: &mut Ga10xGpu, i: usize) -> bool {
     let ctx = g.objs.tsg[i].ctx;
     let ctx_size = g.objs.tsg[i].ctx_size;
     let ctx_map_root = g.objs.tsg[i].ctx_map_root;
     let ctx_map_va = g.objs.tsg[i].ctx_map_va;
     let ctx_map_len = g.objs.tsg[i].ctx_map_len;
-    if ctx_map_root != 0 {
-        unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
+    if !unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len) {
+        g.objs.tsg[i].ctx_promotion = PromotionState::Held;
+        return false;
     }
     for k in 0..3 {
         if ctx[k] != 0 && ctx_size[k] != 0 {
@@ -635,20 +787,43 @@ fn release_gr_context(g: &mut Ga10xGpu, i: usize) {
         t.ctx_map_va[k] = core::hint::black_box(0);
         t.ctx_map_len[k] = core::hint::black_box(0);
     }
+    release_unreferenced_root(g, ctx_map_root);
+    true
 }
 #[inline(never)]
 fn share_release(g: &mut Ga10xGpu, i: usize) {
+    g.objs.share[i].live = false;
+    share_collect(g, i);
+}
+
+fn share_collect(g: &mut Ga10xGpu, i: usize) {
     let s = g.objs.share[i];
-    if let Some(t) = g.objs.tsg(s.client, s.tsg) {
-        g.objs.tsg[t].subctx &= !(1u64 << (s.id & 63));
+    if s.handle == 0
+        || s.live
+        || g.objs.aliased(0x9067, i)
+        || g.objs
+            .chan
+            .iter()
+            .any(|c| c.handle != 0 && c.share_slot == i + 1)
+    {
+        return;
     }
-    g.objs.share[i] = Share {
-        client: 0,
-        handle: 0,
-        tsg: 0,
-        vas: 0,
-        id: 0,
-    };
+    let t = s.tsg_slot - 1;
+    g.objs.tsg[t].subctx &= !(1u64 << (s.id & 63));
+    g.objs.share[i].handle = 0;
+    g.objs.share[i].client = 0;
+    g.objs.share[i].tsg_slot = 0;
+    tsg_collect(g, t);
+}
+
+fn alias_release(g: &mut Ga10xGpu, i: usize) {
+    let a = g.objs.aliases[i];
+    g.objs.aliases[i].handle = 0;
+    match a.class {
+        0xa06c => tsg_collect(g, a.slot),
+        0x9067 => share_collect(g, a.slot),
+        _ => {}
+    }
 }
 
 fn put_memdesc(
@@ -714,6 +889,7 @@ pub(crate) fn tsg_alloc(
     };
     {
         let t = &mut g.objs.tsg[slot];
+        t.live = true;
         t.client = client;
         t.handle = object;
         t.engine = engine;
@@ -799,6 +975,8 @@ pub(crate) fn ctxshare_alloc(
         let vas = fw::rd32(params, 0).unwrap_or(0);
         g.objs.tsg[t].subctx |= 1 << id;
         g.objs.share[slot] = Share {
+            live: true,
+            tsg_slot: t + 1,
             client,
             handle: object,
             tsg: parent,
@@ -938,15 +1116,8 @@ pub(crate) fn channel_alloc(
     fw::wr32(p, layout.process, unsafe { nv_rs_os_tgid() }).map_err(e)?;
     {
         let h_ctxshare = fw::rd32(user, 0x18).unwrap_or(0);
-        let share_vas = if h_ctxshare != 0 {
-            g.objs
-                .share
-                .iter()
-                .find(|s| s.handle == h_ctxshare && s.client == client)
-                .map_or(0, |s| s.vas)
-        } else {
-            0
-        };
+        let share_slot = g.objs.share(client, h_ctxshare);
+        let share_vas = share_slot.map_or(0, |s| g.objs.share[s].vas);
         let chan_vas = if share_vas != 0 {
             share_vas
         } else if chan_vas_key != 0 {
@@ -957,6 +1128,9 @@ pub(crate) fn channel_alloc(
             0
         };
         let c = &mut g.objs.chan[slot];
+        c.live = true;
+        c.tsg_slot = tsg_idx.map_or(0, |t| t + 1);
+        c.share_slot = share_slot.map_or(0, |s| s + 1);
         c.client = client;
         c.handle = object;
         c.parent = parent;
@@ -969,6 +1143,7 @@ pub(crate) fn channel_alloc(
         c.own_mthd_size = if own_mthd != 0 { mthd_size } else { 0 };
         c.flcn_ctx_pa = 0;
         c.flcn_ctx_va = 0;
+        c.flcn_map_root = 0;
         c.flcn_ctx_size = 0;
         c.flcn_promotion = PromotionState::Empty;
         c.err = if err_pa != 0 && !err_vram {
@@ -1412,9 +1587,8 @@ pub(crate) fn gr_object_alloc(
     params: &mut [u8],
 ) -> Result<u32, i32> {
     let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
-    let tsg_handle = g.objs.chan[c].tsg;
     let ch_vas = g.objs.chan[c].vas;
-    let t = g.objs.tsg(client, tsg_handle).ok_or(EINVAL)?;
+    let t = g.objs.chan_tsg(c).ok_or(EINVAL)?;
     // A failed published promotion may still initialize shared global buffers.
     // Do not retry/replace its backing or start another global initialization.
     if g.objs
@@ -1739,6 +1913,7 @@ pub(crate) fn media_object_alloc(
         let ch = &mut g.objs.chan[c];
         ch.flcn_ctx_pa = pa;
         ch.flcn_ctx_va = va;
+        ch.flcn_map_root = vas_root;
         ch.flcn_ctx_size = sz;
         ch.flcn_promotion = PromotionState::Held;
         let st = g.rm_control_staged(client, subdevice, 0x2080_012b, p);
@@ -1757,6 +1932,7 @@ pub(crate) fn media_object_alloc(
                 let ch = &mut g.objs.chan[c];
                 ch.flcn_ctx_pa = 0;
                 ch.flcn_ctx_va = 0;
+                ch.flcn_map_root = 0;
                 ch.flcn_ctx_size = 0;
             }
             return st.map_err(|(e, _)| e);
@@ -1776,9 +1952,7 @@ pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Op
     g.objs
         .chan
         .iter()
-        .find(|c| {
-            c.handle != 0 && c.client == client && (c.userd_mem == memory || c.err_mem == memory)
-        })
+        .find(|c| c.live && c.client == client && (c.userd_mem == memory || c.err_mem == memory))
         .map(|c| (c.handle, c.parent))
 }
 
@@ -1847,7 +2021,7 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
     let c = g.objs.chan(client, object)?;
     let ch = g.objs.chan[c];
     let engine_nv2080 = if ch.tsg != 0 {
-        let t = g.objs.tsg(client, ch.tsg)?;
+        let t = g.objs.chan_tsg(c)?;
         if g.objs.tsg[t].engine != 0 {
             g.objs.tsg[t].engine
         } else {
@@ -1920,7 +2094,7 @@ pub(crate) fn stop_channel(
     };
     let ch = g.objs.chan[c];
     let engine = if ch.tsg != 0 {
-        g.objs.tsg(client, ch.tsg).map_or(1, |t| {
+        g.objs.chan_tsg(c).map_or(1, |t| {
             if g.objs.tsg[t].engine != 0 {
                 g.objs.tsg[t].engine
             } else {
@@ -1985,7 +2159,7 @@ pub(crate) fn channel_info(
     size: &mut [u64; 12],
 ) -> Option<(u32, u32, usize)> {
     let c = g.objs.chan(client, handle)?;
-    let t = g.objs.tsg(client, g.objs.chan[c].tsg)?;
+    let t = g.objs.chan_tsg(c)?;
     let tsg = g.objs.tsg[t];
     if tsg.ctx_promotion == PromotionState::Held {
         return None;
@@ -2036,7 +2210,7 @@ pub(crate) fn bind_channel(
     let c = g.objs.chan(client, handle).ok_or(EINVAL)?;
     if g.objs.chan[c].flcn_promotion == PromotionState::Held
         || g.objs
-            .tsg(client, g.objs.chan[c].tsg)
+            .chan_tsg(c)
             .is_some_and(|t| g.objs.tsg[t].ctx_promotion == PromotionState::Held)
     {
         return Ok(ST_INVALID_STATE);
@@ -2208,6 +2382,10 @@ pub(crate) fn time_correlation(g: &mut Ga10xGpu, p: &mut [u8]) -> Option<u32> {
 /// An object of the GPU went away in GSP-RM: its kernel-side state and memory go.
 #[inline(never)]
 pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
+    if let Some(i) = g.objs.alias(client, object) {
+        alias_release(g, i);
+        return;
+    }
     if let Some(c) = g.objs.chan(client, object) {
         chan_release(g, c);
     }
@@ -2215,7 +2393,7 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
         .objs
         .share
         .iter()
-        .position(|s| s.handle == object && s.client == client)
+        .position(|s| s.live && s.handle == object && s.client == client)
     {
         share_release(g, i);
     }
@@ -2248,6 +2426,11 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
     for i in 0..MAX_TSG {
         if g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client {
             tsg_release(g, i);
+        }
+    }
+    for i in 0..MAX_ALIASES {
+        if g.objs.aliases[i].handle != 0 && g.objs.aliases[i].client == client {
+            alias_release(g, i);
         }
     }
     for i in 0..MAX_VAS {

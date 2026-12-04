@@ -1688,6 +1688,18 @@ fn duplicate_mirror(
         finish_reservation(m, false);
         return ST_NO_MEMORY;
     }
+    if matches!(src.class, 0xa06c | 0x9067) {
+        if let Err(e) = objs::object_dup(
+            g, src.class, src_client, src_object, dst_client, dst_parent, dst_object,
+        ) {
+            finish_reservation(m, false);
+            return if e == crate::ga10x_gsp::EINVAL {
+                ST_INVALID_ARGUMENT
+            } else {
+                ST_NO_MEMORY
+            };
+        }
+    }
     let r = g.rm_dup_object_staged(
         dst_client, dst_parent, dst_object, src_client, src_object, flags,
     );

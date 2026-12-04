@@ -61,7 +61,7 @@ def main():
         raise ValueError('Missing production VA alias type')
     rust_parts.append(vas[0])
     vas_parts = []
-    for name in ['vas_dup', 'vas_release']:
+    for name in ['vas_dup', 'vas_release', 'release_unreferenced_root']:
         match = re.search(r'^(?:pub\(crate\) )?fn ' + name + r'\([^{}]*?\{.*?^\}', object_code, re.M | re.S)
         if not match:
             raise ValueError('Missing production VA alias function: ' + name)

@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Execute production object ownership/retirement with scripted memory boundaries."""
+import argparse, hashlib, json, os, re, subprocess, tempfile
+from pathlib import Path
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument('--output',type=Path,required=True)
+    ap.add_argument('--rustc',default=os.environ.get('RUSTC','rustc'))
+    args=ap.parse_args(); root=Path(__file__).resolve().parent.parent
+    source=root/'src/nvidia/kernel/ga10x_objects.rs'; code=source.read_text()
+    fixture=root/'tests/file-cleanup/object_ownership_fixture.rs'
+    parts=[]
+    for name in ['MAX_TSG','MAX_CHAN','MAX_SHARE','MAX_VAS','MAX_ALIASES','CHIDS','CHID_MIN']:
+        parts.append(re.search(r'^const '+name+r':[^;]+;',code,re.M)[0])
+    for name in ['Tsg','Chan','Share','Vas','ObjectAlias']:
+        parts.append('#[derive(Clone, Copy)]\n'+re.search(r'^struct '+name+r' \{.*?^\}',code,re.M|re.S)[0])
+    parts.append(re.search(r'^pub\(crate\) struct Objects \{.*?^\}',code,re.M|re.S)[0])
+    parts.append(re.search(r'^impl Objects \{.*?^\}',code,re.M|re.S)[0])
+    names=['object_dup','vas_dup','vas_release','release_unreferenced_root','chan_release','unmap_ctx_bufs','tsg_release','tsg_collect','release_gr_context','share_release','share_collect','alias_release','obj_free','client_free']
+    for name in names:
+        parts.append(re.search(r'^(?:pub\(crate\) )?fn '+name+r'\([^{}]*?\{.*?^\}',code,re.M|re.S)[0])
+    reply=root/'src/nvidia/src/gpu/gsp_reply.rs'
+    parts.insert(0,'#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n'+re.search(r'^pub enum PromotionState \{.*?^\}',reply.read_text(),re.M|re.S)[0])
+    with tempfile.TemporaryDirectory(prefix='object-ownership-') as d:
+        d=Path(d);(d/'object_ownership_production.inc').write_text('\n'.join(parts)+'\n');(d/fixture.name).write_bytes(fixture.read_bytes())
+        subprocess.run([args.rustc,'--edition=2024','-D','warnings',str(d/fixture.name),'-o',str(d/'fixture')],check=True)
+        out=subprocess.check_output([str(d/'fixture')],text=True)
+    paths=[source,reply,fixture,Path(__file__).resolve()]
+    args.output.write_text(json.dumps(dict(passed=True,extracted_functions=names,output=out.strip(),sources=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in paths],scope='Actual production fixed tables, alias reservation, dependency and root ownership, object/client retirement. Scripted allocation/firmware-completed-free and memory/TLB boundaries. No firmware, DMA, concurrency, full channel retainer or physical acceptance.'),indent=2)+'\n')
+    print(out,end='')
+if __name__=='__main__':main()

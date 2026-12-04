@@ -2,6 +2,9 @@
 //! thread only; mirrors/backing are observed separately after every failure.
 #![allow(dead_code)]
 use std::cell::UnsafeCell;
+mod ga10x_gsp {
+    pub const EINVAL: i32 = -22;
+}
 const CLASS_ROOT: u32 = 0;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
@@ -48,6 +51,8 @@ struct Ga10xGpu {
     subdevice_result: Option<Result<u32, (i32, bool)>>,
     device_params: Vec<Vec<u8>>,
     dup_result: Option<Result<u32, (i32, bool)>>,
+    alias_result: Option<Result<(), i32>>,
+    object_aliases: Vec<(u32, u32, u32)>,
     alloc_calls: usize,
     dup_calls: usize,
     freed_roots: Vec<u64>,
@@ -67,7 +72,14 @@ struct Ga10xGpu {
 struct ResultStatus(Option<Result<u32, i32>>);
 #[derive(Default)]
 struct Objects {
+    tsg: Vec<RootOwner>,
+    chan: Vec<RootOwner>,
     vas: Vec<Vas>,
+}
+struct RootOwner {
+    handle: u32,
+    ctx_map_root: u64,
+    flcn_map_root: u64,
 }
 impl Ga10xGpu {
     fn rm_alloc_staged(
@@ -109,6 +121,9 @@ impl Ga10xGpu {
         flags: u32,
     ) -> Result<u32, (i32, bool)> {
         self.dup_flags.push(flags);
+        if matches!(find(c, o).unwrap().class, 0xa06c | 0x9067) {
+            assert!(self.object_aliases.iter().any(|a| a.0 == c && a.1 == o));
+        }
         assert!(find(c, o).unwrap().pending);
         if let Some(src) = self
             .objs
@@ -162,6 +177,19 @@ mod ga10x {
 }
 mod objs {
     use super::{Ga10xGpu, Vas};
+    pub fn object_dup(
+        g: &mut Ga10xGpu,
+        class: u32,
+        _: u32,
+        _: u32,
+        c: u32,
+        _: u32,
+        h: u32,
+    ) -> Result<(), i32> {
+        g.alias_result.unwrap_or(Ok(()))?;
+        g.object_aliases.push((c, h, class));
+        Ok(())
+    }
     const ENOSPC: i32 = -28;
     include!("vas_alias_production.inc");
     fn free_space(g: &mut Ga10xGpu, root: u64) {
@@ -169,6 +197,7 @@ mod objs {
     }
     pub(super) fn client_free(g: &mut super::Ga10xGpu, c: u32) {
         g.freed_backing.push(c);
+        g.object_aliases.retain(|a| a.0 != c);
         for i in 0..g.objs.vas.len() {
             if g.objs.vas[i].handle != 0 && g.objs.vas[i].client == c {
                 vas_release(g, i);
@@ -180,6 +209,7 @@ mod objs {
             g.freed_backing.push(h);
         }
         g.users.retain(|(ch, _, _)| *ch != h);
+        g.object_aliases.retain(|a| !(a.0 == c && a.1 == h));
         if let Some(i) = g
             .objs
             .vas
@@ -427,6 +457,7 @@ fn object_free_cases() {
     assert!(gpu(0).calls.is_empty());
 }
 fn main() {
+    group_duplicate_cases();
     private_subdevice_cases();
     private_uvm_bridge_cases();
     for failure in [Err(-5), Ok(0x65), Ok(0x40)] {
@@ -1144,4 +1175,59 @@ fn private_subdevice_cases() {
     );
     assert_eq!(gpu(0).object_calls.len(), before);
     println!("Private subdevice bridge: staged allocation/free, parent/epoch/owner guards and exact-stop cleanup pass");
+}
+
+fn group_duplicate_cases() {
+    for class in [0xa06c, 0x9067] {
+        for outcome in [
+            Ok(0),
+            Ok(0x1f),
+            Err((-5, false)),
+            Err((-5, true)),
+            Err((-110, true)),
+            Ok(0x65),
+        ] {
+            let mut n = node();
+            object(102, 101, class);
+            reserve_room(1);
+            gpu(0).dup_result = Some(outcome);
+            assert_eq!(
+                duplicate_mirror(find(100, 102).unwrap(), 100, 101, 103, 1, 7),
+                status(outcome.map_err(|(e, _)| e))
+            );
+            assert_eq!(gpu(0).dup_calls, 1);
+            let held = outcome == Ok(0) || is_ga10x_ambiguous_staged(outcome);
+            assert_eq!(gpu(0).object_aliases.contains(&(100, 103, class)), held);
+            assert_eq!(find(100, 103).is_some(), held);
+            if held {
+                gpu(0).result.0 = Some(Err(-5));
+                assert!(free_mirrored_object(&mut n.gpu_nice, find(100, 103).unwrap()).is_err());
+                assert!(gpu(0).object_aliases.contains(&(100, 103, class)));
+                gpu(0).result.0 = Some(Ok(0));
+                assert_eq!(
+                    free_mirrored_object(&mut n.gpu_nice, find(100, 103).unwrap()),
+                    Ok(())
+                );
+                assert!(gpu(0).object_aliases.is_empty());
+            }
+        }
+        for error in [-22, -28] {
+            let _n = node();
+            object(102, 101, class);
+            reserve_room(1);
+            gpu(0).alias_result = Some(Err(error));
+            assert_eq!(
+                duplicate_mirror(find(100, 102).unwrap(), 100, 101, 103, 1, 7),
+                if error == -22 {
+                    ST_INVALID_ARGUMENT
+                } else {
+                    ST_NO_MEMORY
+                }
+            );
+            assert_eq!(gpu(0).dup_calls, 0);
+            assert!(find(100, 103).is_none());
+            assert!(gpu(0).object_aliases.is_empty());
+        }
+    }
+    println!("Group/share duplicate bridge: host reservation before RPC, six staged outcomes, checked-free retention and prepublication capacity/identity errors passed");
 }
