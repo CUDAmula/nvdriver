@@ -5216,16 +5216,17 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
         0
     );
     assert!(name620[4..].starts_with(b"Tesla V100-SXM2-32GB\0"));
-    let mut name620_u16 = std::vec![0u8; 68];
-    name620_u16[0..4].copy_from_slice(&1u32.to_le_bytes());
-    assert_eq!(
-        run_ctrl(&mut node, subdev, CMD_GPU_NAME_STRING, &mut name620_u16),
-        0
-    );
-    assert_eq!(name620_u16[4], b'T');
-    assert_eq!(name620_u16[5], 0);
-    assert_eq!(name620_u16[66], 0);
-    assert_eq!(name620_u16[67], 0);
+    // 620.85.02 removed the UTF16 union and ignores this deprecated flags scalar.
+    for flags in [1u32, u32::MAX] {
+        let mut name620_flags = std::vec![0u8; 68];
+        name620_flags[0..4].copy_from_slice(&flags.to_le_bytes());
+        assert_eq!(
+            run_ctrl(&mut node, subdev, CMD_GPU_NAME_STRING, &mut name620_flags),
+            0
+        );
+        assert!(name620_flags[4..].starts_with(b"Tesla V100-SXM2-32GB\0"));
+        assert_eq!(word(&name620_flags, 0), flags);
+    }
 
     let mut name580 = std::vec![0u8; 132];
     assert_eq!(
@@ -5233,6 +5234,12 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
         0
     );
     assert!(name580[4..].starts_with(b"Tesla V100-SXM2-32GB\0"));
+    name580[0..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_GPU_NAME_STRING, &mut name580),
+        0
+    );
+    assert_eq!(&name580[4..12], b"T\0e\0s\0l\0");
 
     // 3. 0x2080_0102 (NV2080_CTRL_CMD_GPU_GET_INFO_V2): 588 B accepts 73 entries; 564 B caps at 70.
     let mut info620 = std::vec![0u8; 588];

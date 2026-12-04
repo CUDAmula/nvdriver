@@ -3016,7 +3016,12 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let flags = get(params, 0);
+    // R620 removed UTF16 and explicitly ignores the deprecated flags scalar.
+    let flags = if params.len() == 68 {
+        0
+    } else {
+        get(params, 0)
+    };
     let name: &[u8] = match gpu.pci_device_id >> 16 {
         0x1db5 => b"Tesla V100-SXM2-32GB",
         0x1db1 => b"Tesla V100-SXM2-16GB",

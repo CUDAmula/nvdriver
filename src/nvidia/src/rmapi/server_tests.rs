@@ -680,3 +680,108 @@ fn may_share_follows_the_dup_share_policy() {
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
 }
+
+#[test]
+fn r620_public_info_copy_plan_keeps_ownership_and_blocks_legacy_gr_fallback() {
+    struct Spy(usize);
+    impl Objects for Spy {
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn destruct(&mut self, _: &ObjectRef) {}
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            self.0 += 1;
+            status::OK
+        }
+    }
+    let mut server = Server::<4, 16>::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    assert_eq!(
+        child(&mut server, &mut objects, root, root, 0x80, 0x80),
+        status::OK
+    );
+    for (cmd, size) in [
+        (0x20800102, 588),
+        (0x20800182, 588),
+        (0x20800110, 68),
+        (0x00801110, 528),
+        (0x20801228, 528),
+        (0x20801112, 3468),
+    ] {
+        let mut request = Control {
+            client: root,
+            object: 0x80,
+            cmd,
+            flags: 0,
+            params_size: size,
+            pointer_nonnull: true,
+        };
+        assert_eq!(
+            server.control_plan(&CALLER, &request),
+            ControlPlan::Copy(size as usize)
+        );
+        let stranger = Caller {
+            owner: CALLER.owner + 1,
+            ..CALLER
+        };
+        assert_eq!(
+            server.control_plan(&stranger, &request),
+            ControlPlan::Done(status::INVALID_CLIENT)
+        );
+        request.params_size += 1;
+        assert_eq!(
+            server.control_plan(&CALLER, &request),
+            ControlPlan::Done(status::INVALID_ARGUMENT)
+        );
+        request.params_size = size;
+        request.pointer_nonnull = false;
+        assert_eq!(
+            server.control_plan(&CALLER, &request),
+            ControlPlan::Done(status::INVALID_ARGUMENT)
+        );
+    }
+    let mut spy = Spy(0);
+    let mut writes = UserWrites::default();
+    let mut request = Control {
+        client: root,
+        object: 0x80,
+        cmd: 0x00801110,
+        flags: 0,
+        params_size: 528,
+        pointer_nonnull: true,
+    };
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &request,
+            &mut [0; 528],
+            &EMPTY,
+            &mut spy,
+            &mut writes
+        ),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(spy.0, 0);
+    request.params_size = 488;
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &request,
+            &mut [0; 488],
+            &EMPTY,
+            &mut spy,
+            &mut writes
+        ),
+        status::OK
+    );
+    assert_eq!(spy.0, 1);
+}

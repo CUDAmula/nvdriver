@@ -15,6 +15,7 @@ use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gsp_channel::{is_gsp_channel_class, ChannelLayout};
+use nv_rs_core::gpu::gsp_controls::{self as controls, InfoKind, InfoLayout};
 use nv_rs_core::rmapi::pid_info as pi;
 
 unsafe extern "C" {
@@ -157,6 +158,60 @@ fn scratch(len: usize) -> &'static mut [u8] {
     let b = &mut b[..len.min(4096)];
     fw::zero(b);
     b
+}
+
+fn layout_status(e: fw::Error) -> u32 {
+    if e == fw::Error::Unsupported {
+        ST_NOT_SUPPORTED
+    } else {
+        ST_INVALID_ARGUMENT
+    }
+}
+
+/// A successful reply must actually contain every requested byte.
+fn checked_control(g: &mut Ga10xGpu, client: u32, object: u32, cmd: u32, p: &mut [u8]) -> u32 {
+    match g.rm_control_with_copyback(client, object, cmd, p) {
+        Ok((0, true)) => 0,
+        Ok((0, false)) | Err(_) => ST_INVALID_STATE,
+        Ok((st, _)) => st,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pointer_info_control(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    kind: InfoKind,
+    count: usize,
+    nested: &mut [u8],
+    route: &[u8],
+) -> u32 {
+    let layout = InfoLayout::for_abi(kind, g.gsp_abi());
+    if count == 0 || count > layout.count {
+        return ST_INVALID_ARGUMENT;
+    }
+    let Some(entries) = nested.get_mut(..count * 8) else {
+        return ST_INVALID_ARGUMENT;
+    };
+    let p = scratch(layout.bytes);
+    if let Err(e) = layout.pointer_request(p, entries, route) {
+        return layout_status(e);
+    }
+    let mut st = checked_control(g, client, object, cmd, p);
+    if st == ST_NOT_SUPPORTED && cmd == 0x0080_1110 {
+        if let Err(e) = layout.pointer_request(p, entries, route) {
+            return layout_status(e);
+        }
+        let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
+        st = checked_control(g, ic, is, 0x2080_1228, p);
+    }
+    if st == 0 && layout.pointer_reply(entries, p).is_err() {
+        ST_INVALID_STATE
+    } else {
+        st
+    }
 }
 
 /// Returns `true` when a staged GSP-RM RPC result is ambiguous (post-publication transport/wait
@@ -462,6 +517,57 @@ pub(crate) fn pre(
         );
         return Some(0);
     }
+    if let Some(kind) = InfoKind::for_command(cmd) {
+        let layout = InfoLayout::for_abi(kind, g.gsp_abi());
+        let p = scratch(layout.bytes);
+        let st = match layout.request(p, params) {
+            Err(e) => layout_status(e),
+            Ok(()) => {
+                let mut st = checked_control(g, client, object, cmd, p);
+                if st == ST_NOT_SUPPORTED && cmd == 0x0080_1110 {
+                    // Device GR info has the same reviewed subdevice query as
+                    // its pointer form; restore the request before retrying it.
+                    if let Err(e) = layout.request(p, params) {
+                        wr(top, 28, layout_status(e));
+                        return Some(0);
+                    }
+                    let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
+                    st = checked_control(g, ic, is, 0x2080_1228, p);
+                }
+                if st == ST_NOT_SUPPORTED && cmd == 0x2080_0102 {
+                    // This native PDI handler explicitly supports both entry capacities.
+                    return None;
+                }
+                if st == 0 && layout.reply(params, p).is_err() {
+                    ST_INVALID_STATE
+                } else {
+                    st
+                }
+            }
+        };
+        wr(top, 28, st);
+        return Some(0);
+    }
+    if cmd == controls::GPU_NAME {
+        let p = scratch(controls::name_bytes(g.gsp_abi()));
+        let st = match controls::name_request(p, params) {
+            Err(e) => layout_status(e),
+            Ok(()) => {
+                let st = checked_control(g, client, object, cmd, p);
+                if st == ST_NOT_SUPPORTED {
+                    // Reviewed native handler preserves legacy UTF16 and R620 ignored flags.
+                    return None;
+                }
+                if st == 0 && controls::name_reply(params, p).is_err() {
+                    ST_INVALID_STATE
+                } else {
+                    st
+                }
+            }
+        };
+        wr(top, 28, st);
+        return Some(0);
+    }
     match cmd {
         // NV2080_CTRL_CMD_GPU_GET_PIDS, NV2080_CTRL_CMD_GPU_GET_PID_INFO (NVML's process list): the kernel side's own.
         // GSP-RM knows no processes and answers NOT_SUPPORTED.
@@ -692,60 +798,33 @@ pub(crate) fn pre(
                 }
             }
         }
-        // NV2080_CTRL_CMD_GR_GET_INFO: its list is behind a user pointer (nested); GSP-RM gets GR_GET_INFO_V2
-        // (0x20801228: count, 58 inline { index, data }, route info at +472; 488 bytes)
+        // Pointer forms use the actual firmware's inline capacity and route offset.
         0x2080_1201 if params.len() >= 32 => {
-            let n = rd(params, 0) as usize;
-            if n == 0 || n > 58 || nested.len() < n * 8 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(488);
-            wr(v2, 0, n as u32);
-            for i in 0..n {
-                wr(v2, 4 + i * 8, rd(nested, i * 8));
-            }
-            fw::copy(&mut v2[472..488], &params[16..32]);
-            let r = g.rm_control(client, object, 0x2080_1228, v2);
-            if r == Ok(0) {
-                for i in 0..n {
-                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
-                }
-            }
-            wr(top, 28, status(r));
-            trace(
-                b"control GR_GET_INFO (object, count, status)\0",
+            let st = pointer_info_control(
+                g,
+                client,
                 object,
-                n as u32,
-                status(r),
-                0,
+                0x2080_1228,
+                InfoKind::Gr,
+                rd(params, 0) as usize,
+                nested,
+                &params[16..32],
             );
+            wr(top, 28, st);
             return Some(0);
         }
-        // NV0080_CTRL_CMD_GR_GET_INFO (0x00801104): embedded user pointer `grInfoList` (16 bytes).
-        // Translate to inline V2 (`0x00801110` on Device, falling back to `0x20801228` on internal Subdevice).
         0x0080_1104 if params.len() >= 16 => {
-            let n = rd(params, 0) as usize;
-            if n == 0 || n > 58 || nested.len() < n * 8 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(488);
-            wr(v2, 0, n as u32);
-            for i in 0..n {
-                wr(v2, 4 + i * 8, rd(nested, i * 8));
-            }
-            let mut r = g.rm_control(client, object, 0x0080_1110, v2);
-            if r == Ok(ST_NOT_SUPPORTED) {
-                let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
-                r = g.rm_control(ic, is, 0x2080_1228, v2);
-            }
-            if r == Ok(0) {
-                for i in 0..n {
-                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
-                }
-            }
-            wr(top, 28, status(r));
+            let st = pointer_info_control(
+                g,
+                client,
+                object,
+                0x0080_1110,
+                InfoKind::Gr,
+                rd(params, 0) as usize,
+                nested,
+                &[],
+            );
+            wr(top, 28, st);
             return Some(0);
         }
         // NV0080_CTRL_CMD_GR_GET_CAPS (0x00801102): embedded user pointer `capsTbl` (23 bytes).
@@ -869,26 +948,18 @@ pub(crate) fn pre(
             wr(top, 28, status(r));
             return Some(0);
         }
-        // NV2080_CTRL_CMD_GPU_GET_INFO (0x20800101): embedded user pointer `gpuInfoList`.
-        // Translate to inline V2 (`0x20800102`, 564 bytes).
         0x2080_0101 if params.len() >= 16 => {
-            let n = rd(params, 0) as usize;
-            if n == 0 || n > 0x46 || nested.len() < n * 8 {
-                wr(top, 28, ST_INVALID_ARGUMENT);
-                return Some(0);
-            }
-            let v2 = scratch(564);
-            wr(v2, 0, n as u32);
-            for i in 0..n {
-                wr(v2, 4 + i * 8, rd(nested, i * 8));
-            }
-            let r = g.rm_control(client, object, 0x2080_0102, v2);
-            if r == Ok(0) {
-                for i in 0..n {
-                    wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
-                }
-            }
-            wr(top, 28, status(r));
+            let st = pointer_info_control(
+                g,
+                client,
+                object,
+                0x2080_0102,
+                InfoKind::Gpu,
+                rd(params, 0) as usize,
+                nested,
+                &[],
+            );
+            wr(top, 28, st);
             return Some(0);
         }
         // NV2080_CTRL_CMD_GPU_GET_ENGINES (0x20800123): embedded user pointer `engineList` (u32[]).

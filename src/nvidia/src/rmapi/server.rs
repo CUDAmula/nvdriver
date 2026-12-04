@@ -227,13 +227,17 @@ pub const fn is_null_command(cmd: u32) -> bool {
     cmd & 0x3fff == 0
 }
 
-/// R620 (620.73.04) resized RM controls whose parameter struct size changed relative to
-/// the 580.178.04 export table (`captures/golden/controls.tsv`).
+/// Individually supported R620 sizes relative to the legacy table. GPU/name,
+/// GR info and FIFO sizes are also compiled against 620.85.02 in the port oracle;
+/// other entries retain their original 620.73.04 scope.
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
         0x0073_010c => Some(20),
+        0x0080_1110 | 0x2080_1228 => Some(528),
         0x2080_0102 => Some(588),
+        0x2080_0182 => Some(588),
         0x2080_0110 => Some(68),
+        0x2080_1112 => Some(3468),
         0x2080_019f => Some(688),
         0x2080_121b => Some(10_264),
         0x2080_3002 => Some(27_704),
@@ -1390,6 +1394,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         if request.flags & CONTROL_FLAG_SERIALIZED != 0 {
             return status::LIB_RM_VERSION_MISMATCH;
+        }
+        // These newer layouts are served by the reviewed GSP adapters. The
+        // native legacy handlers are not implementations of their R620 ABI.
+        if params.len() != method.param_size as usize
+            && matches!(
+                request.cmd,
+                0x0080_1110 | 0x2080_1228 | 0x2080_1112 | 0x2080_0182
+            )
+        {
+            return status::NOT_SUPPORTED;
         }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);
