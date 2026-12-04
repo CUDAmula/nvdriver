@@ -5331,7 +5331,7 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
         let mut ecc = std::vec![0xa5u8; size];
         assert_eq!(
             run_ctrl(&mut node, subdev, CMD_GPU_ECC_STATUS, &mut ecc),
-            status::INVALID_ARGUMENT
+            status::INVALID_ARGUMENT.0
         );
         assert_eq!(ecc, std::vec![0xa5u8; size]);
     }
