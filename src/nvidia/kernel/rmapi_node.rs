@@ -2157,26 +2157,36 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
 
 /// Issues an exact GV100 GPU MMU TLB invalidate (`0x100cb8/0x100cec/0x100cbc`) + FB flush
 /// on `gpu_id` (or all active GPUs if `gpu_id == 0`). Caller must hold `nv_rs_rmapi_lock`.
+/// Returns false on any failed invalidate or when no runtime can confirm it.
+/// An absent runtime is not evidence of quiescence; freeing callers must retain backing.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
+pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) -> bool {
     unsafe {
         if gpu_id == 0 {
             // Broadcast flush: invalidate both GSP-RM and Pre-GSP GPUs so mixed
             // Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts never skip either side (#127).
-            crate::gsp_route::ga10x_flush_all();
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
-            return;
+            // Evaluate both families even if the first one fails.
+            let gsp = crate::gsp_route::ga10x_flush_all();
+            let native = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(0, pdb_phys);
+            return match (gsp, native) {
+                (Some(a), Some(b)) => a && b,
+                (Some(ok), None) | (None, Some(ok)) => ok,
+                (None, None) => false,
+            };
         }
-        if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
-            return;
+        if let Some(ok) = crate::gsp_route::ga10x_flush(gpu_id) {
+            return ok;
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .flush_gpu_tlb(gpu_id, pdb_phys)
+            .unwrap_or(false)
     }
 }
 
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
-/// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy (caller defers).
+/// Returns true only after confirmed invalidation. Busy locks, absent runtimes
+/// and hardware failures all return false so freeing callers defer release.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
     unsafe extern "C" {
@@ -2187,9 +2197,9 @@ pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
         if nv_rs_rmapi_node_trylock() == 0 {
             return false;
         }
-        flush_gpu_tlb(gpu_id, pdb_phys);
+        let ok = flush_gpu_tlb(gpu_id, pdb_phys);
         nv_rs_rmapi_node_unlock();
-        true
+        ok
     }
 }
 

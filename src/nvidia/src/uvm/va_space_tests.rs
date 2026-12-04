@@ -33,6 +33,7 @@ const UUID_C: [u8; 16] = [0xc3; 16];
 struct Mock {
     log: Vec<String>,
     fail: Option<(&'static str, NvStatus)>,
+    unavailable: Option<&'static str>,
     known: Vec<[u8; 16]>,
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
@@ -137,6 +138,9 @@ impl Backend for Mock {
     }
     fn destroy_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("destroy_gpu_va_space {token:x}"));
+        if self.unavailable == Some("destroy_gpu_va_space") {
+            return Err(Unavailable("unconfirmed page-tree retirement"));
+        }
         self.trees.retain(|tree| tree.token != token);
         Ok(())
     }
@@ -182,6 +186,9 @@ impl Backend for Mock {
     fn unmap_external(&mut self, token: u64, base: u64, length: u64) -> Result<(), Unavailable> {
         self.log
             .push(format!("unmap_external {token:x} {base:x} {length:x}"));
+        if self.unavailable == Some("unmap_external") {
+            return Err(Unavailable("unconfirmed external invalidate"));
+        }
         if let Some(tree) = self.tree(token) {
             tree.mapped
                 .retain(|&(start, end)| end <= base || start >= base + length);
@@ -562,6 +569,71 @@ const ADDRESS: u32 = status::INVALID_ADDRESS.0;
 const ARGUMENT: u32 = status::INVALID_ARGUMENT.0;
 const DEVICE: u32 = status::INVALID_DEVICE.0;
 const IN_USE: u32 = status::UVM_ADDRESS_IN_USE.0;
+
+#[test]
+fn failed_external_invalidate_keeps_unsplit_mapping_metadata_for_retry() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x3000
+        ),
+        0
+    );
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            base,
+            0x3000,
+            &[attributes(&UUID_A, [0; 5])],
+            1
+        ),
+        0
+    );
+    mock.taken();
+    let route = ioctl::route_of(ioctl::UVM_UNMAP_EXTERNAL).unwrap();
+    let mut block = vec![0u8; route.size];
+    put64(&mut block, 0, base + 0x1000);
+    put64(&mut block, 8, 0x1000);
+    block[0x10..0x20].copy_from_slice(&UUID_A);
+    mock.unavailable = Some("unmap_external");
+    assert!(file
+        .ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_UNMAP_EXTERNAL,
+            &mut block,
+            MmTarget::NotUvm
+        )
+        .is_err());
+    assert_eq!(mock.taken(), ["unmap_external 101 200001000 1000"]);
+    mock.unavailable = None;
+    // A whole-range retry must still see one original span, not two split tails.
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, base, 0x3000),
+        0
+    );
+    assert_eq!(mock.taken(), ["unmap_external 101 200000000 3000"]);
+}
+
+#[test]
+fn failed_page_tree_retirement_preserves_gpu_registration_until_retry() {
+    let (mut file, mut mock) = ready();
+    mock.unavailable = Some("destroy_gpu_va_space");
+    assert!(file.release(&mut mock).is_err());
+    assert!(file.va_space().is_some());
+    assert!(mock.tree(0x101).is_some());
+    assert_eq!(mock.taken(), ["destroy_gpu_va_space 101"]);
+    mock.unavailable = None;
+    assert!(file.release(&mut mock).is_ok());
+    assert!(matches!(file, File::Uninitialized));
+    assert_eq!(mock.taken(), ["destroy_gpu_va_space 101", "release_gpu 0"]);
+}
 
 #[test]
 fn file_states_follow_uvm_ioctl_and_uvm_api_initialize() {

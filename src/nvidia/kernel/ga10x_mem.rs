@@ -48,7 +48,13 @@ const VF_MMU_INVALIDATE: u32 = 0xb8_0000 + 0x30b0;
 /// keeps room for its CUDA working set; peak use measured there with llama.cpp was 11 MiB).
 pub(crate) const fn internal_bytes(heap: u64) -> u64 {
     let b = heap / 32;
-    let b = if b < (128 << 20) { 128 << 20 } else if b > (512 << 20) { 512 << 20 } else { b };
+    let b = if b < (128 << 20) {
+        128 << 20
+    } else if b > (512 << 20) {
+        512 << 20
+    } else {
+        b
+    };
     b & !0x1f_ffff
 }
 
@@ -152,7 +158,11 @@ impl Ga10xMem {
     /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
     fn window(&self, fb: u64) -> u32 {
         let want = (fb >> 16) as u32; // TARGET (25:24) 0: video memory
-        let reg = if self.v3 { XAL_EP_BAR0_WINDOW } else { PBUS_BAR0_WINDOW };
+        let reg = if self.v3 {
+            XAL_EP_BAR0_WINDOW
+        } else {
+            PBUS_BAR0_WINDOW
+        };
         if self.regs.rd(reg) != want {
             self.regs.wr(reg, want);
             let _ = self.regs.rd(reg);
@@ -304,10 +314,15 @@ impl Ga10xMem {
         }
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB).
+    /// TLB invalidate of `pdb` (0 = every PDB), including completed downgrades.
+    /// R620 kgmmuSetTlbInvalidateMembarWarParameters_TU102, selected for both
+    /// TU106 and GA104, requires SYS_MEMBAR and ACK_GLOBALLY before waiting for
+    /// TRIGGER to clear. Use the stronger operation for these shared callers:
+    /// they include unmaps and backing retirement, not only new mappings.
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        let mut v = (1u32 << 31) | 1; // TRIGGER, ALL_VA
+        let mut v = (1u32 << 31) | 1 | (1 << 6) | (1 << 7);
+        // TRIGGER, ALL_VA, SYS_MEMBAR_TRUE, ACK_GLOBALLY.
         self.invalidate_wait()?;
         if pdb != 0 {
             // PDB ADDR 31:4 = address >> 12, aperture 1:1 = video memory; upper bits 19:0
@@ -364,7 +379,16 @@ impl Ga10xMem {
         let (pd2, pd1) = (((va >> 38) & 0x1ff) * 8, ((va >> 29) & 0x1ff) * 8);
         let pd0 = ((va >> 21) & 0xff) * 16 + 8;
         if self.v3 {
-            ([((va >> 56) & 1) * 8, ((va >> 47) & 0x1ff) * 8, pd2, pd1, pd0], 5)
+            (
+                [
+                    ((va >> 56) & 1) * 8,
+                    ((va >> 47) & 0x1ff) * 8,
+                    pd2,
+                    pd1,
+                    pd0,
+                ],
+                5,
+            )
         } else {
             ([((va >> 47) & 3) * 8, pd2, pd1, pd0, 0], 4)
         }
@@ -429,7 +453,16 @@ impl Ga10xMem {
             };
             for i in 0..BAR1_DOORBELL_BYTES >> 12 {
                 let reg = VF_DOORBELL_PAGE + (i << 12);
-                self.wr64(pt + 8 * i, self.pte(reg, true, mmu_v3::PTE_KIND_SMSKED_MESSAGE as u8, false, false));
+                self.wr64(
+                    pt + 8 * i,
+                    self.pte(
+                        reg,
+                        true,
+                        mmu_v3::PTE_KIND_SMSKED_MESSAGE as u8,
+                        false,
+                        false,
+                    ),
+                );
             }
             let [big, small_pde] = mmu_v3::make_dual_pde(None, Some((pt, true)), false);
             self.wr64(pd0 + (vram >> 21) * 16, big);
@@ -518,7 +551,11 @@ impl Ga10xMem {
     #[inline(never)]
     pub fn vas_server_pdes(&mut self, params: &mut [u8]) -> Result<u64, i32> {
         const SHIFT: [u32; 5] = [56, 47, 38, 29, 21];
-        let (shift, root_size) = if self.v3 { (&SHIFT[..], 0x10) } else { (&SHIFT[1..], 0x20) };
+        let (shift, root_size) = if self.v3 {
+            (&SHIFT[..], 0x10)
+        } else {
+            (&SHIFT[1..], 0x20)
+        };
         let n = shift.len();
         let mut pd = [0u64; 5];
         let va = SPLIT_VAS_START;

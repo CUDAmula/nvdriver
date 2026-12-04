@@ -860,10 +860,12 @@ impl Backend for KernelUvmBackend {
         // `vma_closed` drains may still rely on this tree to flush pending translations
         // before freeing host backing pages — keep the tree (leak, never UAF/reuse).
         if st != status::OK {
-            return Ok(());
+            return Err(Unavailable("page-directory unset was not confirmed"));
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                return Err(Unavailable("page-tree retirement invalidate failed"));
+            }
             tree.destroy();
         }
         Ok(())
@@ -1109,7 +1111,9 @@ impl Backend for KernelUvmBackend {
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree(gpu_va_space) {
             tree.unmap_range(base, length);
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) } {
+                return Err(Unavailable("external unmap invalidate failed"));
+            }
         }
         Ok(())
     }
@@ -1449,31 +1453,20 @@ impl Backend for KernelUvmBackend {
             }
         }
         if failed {
-            for i in 0..allocated {
-                if !on_demand {
-                    for tree in trees.iter() {
-                        if takes_owner_mappings(tree, owner) {
-                            tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
-                        }
-                    }
-                }
-                let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-                if !cpu.is_null() {
-                    unsafe { nv_rs_uvm_free_pt_page(cpu) };
-                }
-            }
-            unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
-            if !on_demand {
-                for tree in trees.iter() {
-                    if takes_owner_mappings(tree, owner) {
-                        if !unsafe {
-                            rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys)
-                        } {
-                            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-                        }
-                    }
-                }
-            }
+            // A published prefix may still be reachable. Transfer ownership to
+            // the reserved slot before clearing PTEs, and use the same checked
+            // retirement as a complete range. A busy RM lock or failed flush
+            // leaves the slot pending rather than freeing pages before the flush.
+            let slot = &mut table.as_mut_slice()[slot_idx];
+            *slot = ManagedRange {
+                active: true,
+                pending_free: false,
+                owner,
+                base,
+                pages: allocated as u32,
+                cpu_pages: ptr_array,
+            };
+            free_managed_range_slot(slot, false);
             return Ok(status::NO_MEMORY);
         }
         if !on_demand {
@@ -1648,9 +1641,12 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     let mut all_flushed = true;
     for tree in trees.iter() {
         if tree.active {
-            if rmapi_lock_held {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+            let flushed = if rmapi_lock_held {
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) }
+            } else {
+                unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) }
+            };
+            if !flushed {
                 all_flushed = false;
             }
         }
@@ -1688,16 +1684,19 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     let mut all_flushed = true;
     for tree in trees.iter() {
         if tree.active && tree.owner == owner {
-            if rmapi_lock_held {
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-            } else if !unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) } {
+            let flushed = if rmapi_lock_held {
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) }
+            } else {
+                unsafe { rmapi_node::flush_gpu_tlb_trylock(tree.gpu_id, tree.root_phys) }
+            };
+            if !flushed {
                 all_flushed = false;
             }
         }
     }
     // 3. Free backing host pages only after GPU TLB invalidation has completed.
-    //    If trylock contended under mmap_lock, keep ownership in-place in this
-    //    slot (allocation-free) marked `pending_free` until the next TLB flush.
+    //    On lock contention or an unconfirmed invalidate, keep ownership in
+    //    this slot (allocation-free) until a later confirmed flush.
     if all_flushed || ptr_array.is_null() {
         free_managed_backing_pages(pages, ptr_array);
         *slot = ManagedRange::empty();
@@ -2075,7 +2074,18 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         let owner = file as usize;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
         let mut backend = KernelUvmBackend;
-        let _ = (&mut *file).release(&mut backend);
+        if (&mut *file).release(&mut backend).is_err() {
+            // The file storage is about to disappear. Keep every remaining
+            // tree and its semaphore backing, with no reusable file/RM token.
+            // External allocation references are a separate integration gate.
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            for tree in trees.iter_mut() {
+                if tree.active && tree.owner == owner {
+                    tree.token = 0;
+                    tree.hold = TreeHold::Kept;
+                }
+            }
+        }
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         let kept = keeps_memory(owner);
         if kept {
