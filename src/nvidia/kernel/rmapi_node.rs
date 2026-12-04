@@ -3353,7 +3353,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         {
             let params_slice = block(params, params_length);
             // GA10x GPUs run by GSP-RM are routed per GPU (gsp_route.rs)
-            if crate::ga10x::any_active() {
+            if crate::gsp_route::needs_preflight(escape) {
                 if let Some(v) = crate::gsp_route::pre(
                     &mut *node,
                     owner,

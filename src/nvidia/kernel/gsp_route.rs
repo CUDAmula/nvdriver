@@ -1,6 +1,7 @@
 //! Per-GPU routing of RM escapes for GA10x GPUs run by GSP-RM (`ga10x.rs`), as NVIDIA's split RM does it.
 //!
-//! Every escape goes to nvdriver's own server (`Node`) first. Devices (0x80) and subdevices (0x2080) made on a GA10x
+//! Allocation escapes go to nvdriver's own server (`Node`) first. RM_FREE has a
+//! firmware preflight before native destruction. Devices (0x80) and subdevices (0x2080) made on a GA10x
 //! GPU are mirrored into its GSP-RM with the same client / object handles (the client itself is created there on
 //! first use per GPU, as NVIDIA's kernel side does for its `RS_FLAGS_ALLOC_RPC_TO_PHYS_RM` classes), and so are the
 //! objects that only GSP-RM can run (channel groups, context shares, channels, compute and copy objects, events, the
@@ -466,20 +467,9 @@ pub(crate) fn pre(
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
         let (client, object) = (rd(top, 0), rd(top, 8));
-        // Match Server::free's owner gate before any firmware side effect.
-        // Root cleanup must finish before native memory/export destruction.
-        if object == client && node.server.client_owner(client) == Some(owner) {
-            if let Err(st) = free_client(&mut node.gpu_nice, client) {
-                wr(top, 12, st);
-                return Some(0);
-            }
-            return None;
-        }
-        if object != client && find(client, object).is_none() {
-            if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object) {
-                wr(top, 12, st);
-                return Some(0);
-            }
+        if let Some(st) = prepare_object_free(node, owner, client, object) {
+            wr(top, 12, st);
+            return Some(0);
         }
         return None;
     }
@@ -1600,40 +1590,6 @@ pub(crate) fn post(
             }
             post_unmap_memory_dma(node, top);
         }
-        0x29 if top.len() >= 16 => {
-            if rd(top, 12) != 0 {
-                return;
-            }
-            let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
-            if object == root {
-                // Authorized root frees were completed by pre(), before the
-                // native owner/export/memory tree could be destroyed.
-                return;
-            } else if let Some(m) = find(root, object) {
-                match ga10x::get(m.gpu) {
-                    Some(g) => {
-                        let r = g.rm_free(root, parent, object);
-                        trace(
-                            b"free (client, object, class, status)\0",
-                            root,
-                            object,
-                            m.class,
-                            err(r),
-                        );
-                        // kernel-side state (and memory) goes only once GSP-RM freed the object; after a failure
-                        // GSP-RM may still use it, so that stays (a leak, not a reuse)
-                        drop_subtree(
-                            &mut node.gpu_nice,
-                            if r == Ok(0) { Some(g) } else { None },
-                            m.gpu,
-                            root,
-                            object,
-                        );
-                    }
-                    None => drop_subtree(&mut node.gpu_nice, None, m.gpu, root, object),
-                }
-            }
-        }
         0x2a => {
             // NV_SEMAPHORE_SURFACE_CTRL_CMD_BIND_CHANNEL (0x00da_0002): arm non-stall engine
             // interrupts on the channel's GA10x GPU when notifyIndices are bound.
@@ -2028,7 +1984,9 @@ fn free_memory_users(
         }
     }
     for &gpu in &gpus[..n] {
-        let Some(g) = ga10x::get(gpu) else { continue };
+        let Some(g) = ga10x::get(gpu) else {
+            return Some(ST_INVALID_STATE);
+        };
         while let Some((chan, tsg)) = objs::channel_using_memory(g, client, object) {
             let r = g.rm_free(client, tsg, chan);
             trace(
@@ -2430,6 +2388,57 @@ fn free_client_on_gpu(
     Ok(())
 }
 
+/// RM_FREE preflight under the RM-node mutex. Server::free ignores the user's
+/// parent and only checks client ownership before destroying the dependency
+/// tree; apply that same gate before firmware effects. Failed completion leaves
+/// the native handle, mirrors and backing available for an identical retry.
+#[inline(never)]
+fn prepare_object_free(node: &mut Node, owner: u64, client: u32, object: u32) -> Option<u32> {
+    if node.server.client_owner(client) != Some(owner) {
+        return None; // The native server supplies its precise ownership error.
+    }
+    if object == client {
+        return free_client(&mut node.gpu_nice, client).err();
+    }
+    if let Some(m) = find(client, object) {
+        return free_mirrored_object(&mut node.gpu_nice, m).err();
+    }
+    free_memory_users(&mut node.gpu_nice, client, owner, object)
+}
+
+/// Pending mirrors can outlive every active runtime. RM_FREE must still pass
+/// through the ownership preflight in that state, or native backing could be
+/// destroyed merely because the firmware transport became unavailable.
+pub(crate) fn needs_preflight(escape: u32) -> bool {
+    escape == 0x29 || ga10x::any_active()
+}
+
+/// Release one firmware object/subtree before discarding its retry record or
+/// kernel backing. Only an explicit success certifies destruction; transport
+/// errors, RM errors and an absent runtime all leave ownership unchanged.
+#[inline(never)]
+fn free_mirrored_object(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    m: Mirror,
+) -> Result<(), u32> {
+    let g = ga10x::get(m.gpu).ok_or(ST_INVALID_STATE)?;
+    // R620 rpcRmApiFree_GSP writes NV01_NULL_OBJECT here. The user-supplied
+    // NVOS00.hObjectParent is ignored by the native thunk as well.
+    let r = g.rm_free(m.client, 0, m.object);
+    trace(
+        b"free (client, object, class, status)\0",
+        m.client,
+        m.object,
+        m.class,
+        err(r),
+    );
+    if r != Ok(0) {
+        return Err(status(r));
+    }
+    drop_subtree(gpu_nice, Some(g), m.gpu, m.client, m.object);
+    Ok(())
+}
+
 #[inline(never)]
 fn apply_tsg_policy_ga10x(
     g: &mut Ga10xGpu,
@@ -2632,7 +2641,6 @@ pub(crate) fn prepare_gpu_close(
 /// mirrors go too, so a client reopening the GPU can use the same handles again.
 #[inline(never)]
 pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
-    let Some(g) = ga10x::get(gpu) else { return };
     loop {
         let gone = table()
             .iter()
@@ -2644,21 +2652,9 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
             })
             .copied();
         let Some(m) = gone else { break };
-        let r = g.rm_free(m.client, m.parent, m.object);
-        trace(
-            b"free detached device (client, object, status)\0",
-            m.client,
-            m.object,
-            err(r),
-            0,
-        );
-        drop_subtree(
-            &mut node.gpu_nice,
-            if r == Ok(0) { Some(&mut *g) } else { None },
-            gpu,
-            m.client,
-            m.object,
-        );
+        if free_mirrored_object(&mut node.gpu_nice, m).is_err() {
+            return; // Keep the mirror for close/retry; do not spin on it.
+        }
     }
 }
 
