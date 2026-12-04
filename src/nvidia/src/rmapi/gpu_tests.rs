@@ -5318,6 +5318,24 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
         word(&top, 28)
     };
 
+    // The actual 620.85.02 cuInit trace sends 1824 bytes for ECC on each GPU.
+    // Both exact layouts must reach the handler, including the added R620
+    // units and tail; nearby incorrect lengths must leave the buffer untouched.
+    for size in [1464, 1824] {
+        let mut ecc = std::vec![0xffu8; size];
+        assert_eq!(run_ctrl(&mut node, subdev, CMD_GPU_ECC_STATUS, &mut ecc), 0);
+        assert_eq!(&ecc[1464..], &std::vec![0u8; size - 1464]);
+        assert_eq!(&ecc[size - 24..], &[0u8; 24]);
+    }
+    for size in [1463, 1465, 1823, 1825] {
+        let mut ecc = std::vec![0xa5u8; size];
+        assert_eq!(
+            run_ctrl(&mut node, subdev, CMD_GPU_ECC_STATUS, &mut ecc),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(ecc, std::vec![0xa5u8; size]);
+    }
+
     // 1. 0x0000_3d0f (R620 NV0000_CTRL_CMD_OS_UNIX_MEMACCT_GET_IMPL, 4 bytes) -> NV_OK
     //    and explicitly writes `impl = 0` (`NONE`), even when caller pre-fills 0xffffffff.
     let mut p3d0f = std::vec![0u8; 4];

@@ -240,7 +240,7 @@ pub const fn is_null_command(cmd: u32) -> bool {
 }
 
 /// Individually supported R620 sizes relative to the legacy table. Chipset,
-/// GPU/name, GR info and FIFO sizes are compiled against 620.85.02 in their
+/// GPU/name, ECC, GR info and FIFO sizes are compiled against 620.85.02 in their
 /// source oracles; other entries retain their original 620.73.04 scope.
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
@@ -250,6 +250,9 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_0102 => Some(588),
         0x2080_0182 => Some(588),
         0x2080_0110 => Some(68),
+        // R620 has 45 ECC units (40 bytes each) plus the 24-byte status/route
+        // tail. The R580 table keeps its 36-unit, 1464-byte layout.
+        0x2080_012f => Some(1_824),
         0x2080_1112 => Some(3468),
         0x2080_019f => Some(688),
         0x2080_121b => Some(10_264),

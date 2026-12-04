@@ -713,6 +713,7 @@ fn r620_public_info_copy_plan_keeps_ownership_and_blocks_legacy_gr_fallback() {
         (0x20800102, 588),
         (0x20800182, 588),
         (0x20800110, 68),
+        (0x2080012f, 1824),
         (0x00801110, 528),
         (0x20801228, 528),
         (0x20801112, 3468),
