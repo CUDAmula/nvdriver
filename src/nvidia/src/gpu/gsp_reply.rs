@@ -3,6 +3,7 @@
 use super::ga10x_gsp::{copy, rd32, span, Error, Result};
 
 pub const ALLOC_HEADER: usize = 32;
+pub const CONTROL_HEADER: usize = 40;
 pub const FREE_BYTES: usize = 16;
 pub const DUP_BYTES: usize = 28;
 
@@ -25,6 +26,47 @@ pub fn alloc_reply(outer: u32, received: &[u8], params: &mut [u8]) -> Result<u32
 
 pub fn free_reply(outer: u32, received: &[u8]) -> Result<u32> {
     fixed_reply(outer, received, FREE_BYTES, 12)
+}
+
+/// Flat control replies use the returned size and flags, just like allocations.
+/// A malformed success is a published failure, not an explicit RM rejection.
+pub fn control_reply(outer: u32, received: &[u8], params: &mut [u8]) -> Result<u32> {
+    if outer != 0 {
+        return Ok(outer);
+    }
+    span(received, 0, CONTROL_HEADER)?;
+    let status = rd32(received, 12)?;
+    if status != 0 {
+        return Ok(status);
+    }
+    if rd32(received, 16)? as usize != params.len() || rd32(received, 20)? != 0 {
+        return Err(Error::BadLayout);
+    }
+    let output = span(received, CONTROL_HEADER, params.len())?;
+    copy(params, output);
+    Ok(0)
+}
+
+/// Ownership of GR/Falcon backing published by PROMOTE_CTX. Zero is valid for
+/// the kernel's zero-initialized object table. A failed *published* promotion
+/// may have installed some entries even when RM returns an explicit error;
+/// only a pre-publication failure permits immediate buffer cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PromotionState {
+    Empty = 0,
+    Held = 1,
+    Ready = 2,
+}
+
+impl PromotionState {
+    pub fn after(result: core::result::Result<u32, (i32, bool)>) -> Self {
+        match result {
+            Ok(0) => Self::Ready,
+            Err((_, false)) => Self::Empty,
+            _ => Self::Held,
+        }
+    }
 }
 
 pub fn dup_reply(outer: u32, received: &[u8]) -> Result<u32> {
@@ -118,5 +160,65 @@ mod tests {
         assert!(!ambiguous(Ok(0)));
         assert!(ambiguous(Err((-22, true))));
         assert!(ambiguous(Ok(0x65)));
+    }
+
+    #[test]
+    fn control_bounds_preserve_output_and_published_promotion_backing() {
+        let mut packet = [0u8; CONTROL_HEADER + 4];
+        wr32(&mut packet, 16, 4).unwrap();
+        packet[CONTROL_HEADER..].copy_from_slice(&[1, 2, 3, 4]);
+        for n in 0..packet.len() {
+            let mut out = [0xa5; 4];
+            let reply = control_reply(0, &packet[..n], &mut out);
+            assert!(reply.is_err());
+            assert_eq!(out, [0xa5; 4]);
+            assert_eq!(
+                PromotionState::after(reply.map_err(|_| (-5, true))),
+                PromotionState::Held
+            );
+        }
+        for (offset, value) in [(16, 0), (16, 3), (16, 5), (16, u32::MAX), (20, 1), (20, 2)] {
+            let mut bad = packet;
+            wr32(&mut bad, offset, value).unwrap();
+            let mut out = [0xa5; 4];
+            assert!(control_reply(0, &bad, &mut out).is_err());
+            assert_eq!(out, [0xa5; 4]);
+        }
+        let mut out = [0xa5; 4];
+        assert_eq!(control_reply(0, &packet, &mut out), Ok(0));
+        assert_eq!(out, [1, 2, 3, 4]);
+        let mut padded = [0u8; CONTROL_HEADER + 8];
+        padded[..packet.len()].copy_from_slice(&packet);
+        assert_eq!(control_reply(0, &padded, &mut out), Ok(0));
+        assert_eq!(control_reply(0, &[0u8; CONTROL_HEADER], &mut []), Ok(0));
+    }
+
+    #[test]
+    fn rejected_promotion_is_not_proof_of_no_partial_firmware_side_effects() {
+        for status in [0x1f, 0x40, 0x56, 0x65] {
+            let mut header = [0; CONTROL_HEADER];
+            wr32(&mut header, 12, status).unwrap();
+            let mut out = [0xa5; 4];
+            for reply in [
+                control_reply(0, &header, &mut out),
+                control_reply(status, &[], &mut out),
+            ] {
+                assert_eq!(reply, Ok(status));
+                assert_eq!(
+                    PromotionState::after(reply.map_err(|_| (-5, true))),
+                    PromotionState::Held
+                );
+            }
+            assert_eq!(out, [0xa5; 4]);
+        }
+        assert_eq!(
+            PromotionState::after(Err((-19, false))),
+            PromotionState::Empty
+        );
+        assert_eq!(
+            PromotionState::after(Err((-19, true))),
+            PromotionState::Held
+        );
+        assert_eq!(PromotionState::after(Ok(0)), PromotionState::Ready);
     }
 }

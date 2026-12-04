@@ -292,18 +292,19 @@ impl Ga10xGpu {
         fw::copy(&mut b[h..], params);
         let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let st = if res != 0 {
-            res
-        } else if n >= h {
-            fw::rd32(b, 12).unwrap_or(0x40)
-        } else {
-            0x40
-        };
-        let copied_back = st == 0 && len > 0 && n >= h + len;
-        if copied_back {
-            fw::copy(params, &b[h..h + len]);
-        }
-        Ok((st, copied_back))
+        let received = b.get(..n).ok_or((EIO, true))?;
+        let st = gsp_reply::control_reply(res, received, params).map_err(|_| {
+            ga10x_gsp::error(
+                self.pci,
+                b"control: incomplete or inconsistent reply (command, received, expected, result)\0",
+                u64::from(cmd),
+                n as u64,
+                (h + len) as u64,
+                u64::from(res),
+            );
+            (EIO, true)
+        })?;
+        Ok((st, st == 0 && len > 0))
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where

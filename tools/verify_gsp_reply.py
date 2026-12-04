@@ -17,7 +17,7 @@ def main():
     rpc=ref/'src/nvidia/generated/g_rpc-structures.h';sdk=ref/'src/nvidia/generated/g_sdk-structures.h'
     parts=[]
     for source,names in [(sdk,['NVOS00_PARAMETERS_v03_00','NVOS55_PARAMETERS_v03_00']),
-        (rpc,['rpc_gsp_rm_alloc_v03_00','rpc_free_v03_00','rpc_dup_object_v03_00'])]:
+        (rpc,['rpc_gsp_rm_alloc_v03_00','rpc_free_v03_00','rpc_dup_object_v03_00','rpc_gsp_rm_control_v03_00'])]:
         for name in names:
             m=re.search(r'typedef struct '+name+r'\s*\{.*?\}\s*'+name+r';',source.read_text(),re.S)
             if not m:raise ValueError(name)
@@ -35,10 +35,10 @@ def main():
         'all_truncated_prefixes_rejected':list(map(int,rows[1:]))==[len(bytes.fromhex(p)) for p in vendor['packets']]}
     files=[rpc,sdk,fixture,root/'src/nvidia/src/gpu/gsp_reply.rs',root/'src/nvidia/examples/gsp_reply_probe.rs']
     result=dict(passed=all(checks.values()),checks=checks,reference=vendor,
-        rejected_prefixes=sum(map(int,rows[1:])),successful_complete_packets=3,
+        rejected_prefixes=sum(map(int,rows[1:])),successful_complete_packets=4,
         sources=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in files],
-        scope='Seven actual RPC layout facts and every truncated prefix of three synthetic success replies; complete replies decode. No GPU execution or whole cleanup-lifetime proof.')
+        scope='Eleven actual RPC layout facts and every truncated prefix of four synthetic success replies; complete replies decode. Truncated control replies retain promotion backing. No GPU execution or whole cleanup-lifetime proof.')
     a.output.write_text(json.dumps(result,indent=2)+'\n')
     if not result['passed']:raise ValueError(checks)
-    print('RPC layouts match; all 80 truncated prefixes refused; 3 complete packets accepted')
+    print('RPC layouts match; all 124 truncated prefixes refused; 4 complete packets accepted')
 if __name__=='__main__':main()

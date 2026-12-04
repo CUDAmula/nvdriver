@@ -14,6 +14,7 @@ use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gsp_channel::ChannelLayout;
+use nv_rs_core::gpu::gsp_reply::PromotionState;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
 
 unsafe extern "C" {
@@ -93,7 +94,7 @@ struct Tsg {
     vas: u32,
     mthd_size: u32,
     mthd: [u64; 2],
-    ctx_promoted: bool,
+    ctx_promotion: PromotionState,
     ctx: [u64; 3],
     ctx_size: [u64; 3],
     /// Kernel-managed VA space root and GPU VAs where per-TSG `ctx[0..3]` were mapped (0 = unmapped).
@@ -126,6 +127,7 @@ struct Chan {
     flcn_ctx_pa: u64,
     flcn_ctx_va: u64,
     flcn_ctx_size: u64,
+    flcn_promotion: PromotionState,
     /// The error notifier's system-memory allocation (nvdriver's OS token), 0 = none.
     err: u64,
     /// Byte offset inside the error notifier allocation (non-zero when bound via `NV01_CONTEXT_DMA`).
@@ -558,6 +560,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.flcn_ctx_pa = 0;
     c.flcn_ctx_va = 0;
     c.flcn_ctx_size = 0;
+    c.flcn_promotion = PromotionState::Empty;
     c.err = 0;
     c.err_off = 0;
     c.err_vram = false;
@@ -596,38 +599,42 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let mthd_size = u64::from(g.objs.tsg[i].mthd_size);
     let m0 = g.objs.tsg[i].mthd[0];
     let m1 = g.objs.tsg[i].mthd[1];
-    let ctx_promoted = g.objs.tsg[i].ctx_promoted;
+    g.sys.free(m0, mthd_size);
+    g.sys.free(m1, mthd_size);
+    release_gr_context(g, i);
+    let t = &mut g.objs.tsg[i];
+    t.handle = 0;
+    t.client = 0;
+    t.subctx = 0;
+    t.mthd[0] = core::hint::black_box(0);
+    t.mthd[1] = core::hint::black_box(0);
+}
+
+/// Called only for an unpublished promotion or after confirmed parent cleanup.
+/// Held (uncertain) and Ready backing have the same lifetime requirement.
+fn release_gr_context(g: &mut Ga10xGpu, i: usize) {
     let ctx = g.objs.tsg[i].ctx;
     let ctx_size = g.objs.tsg[i].ctx_size;
     let ctx_map_root = g.objs.tsg[i].ctx_map_root;
     let ctx_map_va = g.objs.tsg[i].ctx_map_va;
     let ctx_map_len = g.objs.tsg[i].ctx_map_len;
-    g.sys.free(m0, mthd_size);
-    g.sys.free(m1, mthd_size);
     if ctx_map_root != 0 {
         unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
     }
-    if ctx_promoted {
-        for k in 0..3 {
-            if ctx[k] != 0 && ctx_size[k] != 0 {
-                g.mem.free(ctx[k], ctx_size[k]);
-            }
+    for k in 0..3 {
+        if ctx[k] != 0 && ctx_size[k] != 0 {
+            g.mem.free(ctx[k], ctx_size[k]);
         }
     }
     let t = &mut g.objs.tsg[i];
-    t.handle = 0;
-    t.client = 0;
-    t.ctx_promoted = false;
+    t.ctx_promotion = PromotionState::Empty;
     t.ctx_map_root = 0;
-    t.subctx = 0;
     for k in 0..3 {
         t.ctx[k] = core::hint::black_box(0);
         t.ctx_size[k] = core::hint::black_box(0);
         t.ctx_map_va[k] = core::hint::black_box(0);
         t.ctx_map_len[k] = core::hint::black_box(0);
     }
-    t.mthd[0] = core::hint::black_box(0);
-    t.mthd[1] = core::hint::black_box(0);
 }
 #[inline(never)]
 fn share_release(g: &mut Ga10xGpu, i: usize) {
@@ -713,7 +720,7 @@ pub(crate) fn tsg_alloc(
         t.vas = vas;
         t.mthd_size = size;
         t.mthd = [0; 2];
-        t.ctx_promoted = false;
+        t.ctx_promotion = PromotionState::Empty;
         t.ctx = [0; 3];
         t.subctx = 0;
     }
@@ -963,6 +970,7 @@ pub(crate) fn channel_alloc(
         c.flcn_ctx_pa = 0;
         c.flcn_ctx_va = 0;
         c.flcn_ctx_size = 0;
+        c.flcn_promotion = PromotionState::Empty;
         c.err = if err_pa != 0 && !err_vram {
             err_token
         } else {
@@ -1407,6 +1415,15 @@ pub(crate) fn gr_object_alloc(
     let tsg_handle = g.objs.chan[c].tsg;
     let ch_vas = g.objs.chan[c].vas;
     let t = g.objs.tsg(client, tsg_handle).ok_or(EINVAL)?;
+    // A failed published promotion may still initialize shared global buffers.
+    // Do not retry/replace its backing or start another global initialization.
+    if g.objs
+        .tsg
+        .iter()
+        .any(|t| t.handle != 0 && t.ctx_promotion == PromotionState::Held)
+    {
+        return Ok(ST_INVALID_STATE);
+    }
     // Ok also when the golden context is in place and only the cleanup of its attempt is pending
     if !g.golden_done || g.golden_held.held {
         if let Err(e) = golden(g) {
@@ -1418,7 +1435,7 @@ pub(crate) fn gr_object_alloc(
             });
         }
     }
-    if !g.objs.tsg[t].ctx_promoted {
+    if g.objs.tsg[t].ctx_promotion == PromotionState::Empty {
         let ctx = g.ctx_sizes();
         let mut pa = [0u64; 3];
         for k in 0..3 {
@@ -1564,7 +1581,16 @@ pub(crate) fn gr_object_alloc(
             }
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
-        let st = g.rm_control(client, subdevice, 0x2080_012b, p);
+        // Install ownership before publication; a partial/error reply does not
+        // prove that firmware discarded every physical/virtual address.
+        g.objs.tsg[t].ctx = pa;
+        g.objs.tsg[t].ctx_size = ctx;
+        g.objs.tsg[t].ctx_map_root = mapped_root;
+        g.objs.tsg[t].ctx_map_va = mapped_va;
+        g.objs.tsg[t].ctx_map_len = mapped_len;
+        g.objs.tsg[t].ctx_promotion = PromotionState::Held;
+        let st = g.rm_control_staged(client, subdevice, 0x2080_012b, p);
+        g.objs.tsg[t].ctx_promotion = PromotionState::after(st);
         if st != Ok(0) {
             ga10x_gsp::note(
                 g.pci,
@@ -1574,19 +1600,12 @@ pub(crate) fn gr_object_alloc(
                 u64::from(ch_vas),
                 u64::from(st.unwrap_or(u32::MAX)),
             );
-            unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
-            for k in 0..3 {
-                g.mem.free(pa[k], ctx[k]);
+            if g.objs.tsg[t].ctx_promotion == PromotionState::Empty {
+                release_gr_context(g, t);
             }
-            return st;
+            return st.map_err(|(e, _)| e);
         }
         g.gr_global_init = true;
-        g.objs.tsg[t].ctx_promoted = true;
-        g.objs.tsg[t].ctx = pa;
-        g.objs.tsg[t].ctx_size = ctx;
-        g.objs.tsg[t].ctx_map_root = mapped_root;
-        g.objs.tsg[t].ctx_map_va = mapped_va;
-        g.objs.tsg[t].ctx_map_len = mapped_len;
     }
     g.rm_alloc(client, parent, object, class, params)
 }
@@ -1646,6 +1665,9 @@ pub(crate) fn media_object_alloc(
     params: &mut [u8],
 ) -> Result<u32, i32> {
     let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
+    if g.objs.chan[c].flcn_promotion == PromotionState::Held {
+        return Ok(ST_INVALID_STATE);
+    }
     let (chid, eng_type, chan_vas, has_ctx) = {
         let ch = &g.objs.chan[c];
         (ch.chid, ch.engine, ch.vas, ch.flcn_ctx_pa != 0)
@@ -1713,25 +1735,34 @@ pub(crate) fn media_object_alloc(
             fw::wr8(p, 0x4e, 1).map_err(e)?;
             fw::wr8(p, 0x4f, 1).map_err(e)?;
         }
-        let st = g.rm_control(client, subdevice, 0x2080_012b, p);
-        if st != Ok(0) {
-            if vas_root != 0 {
-                let mut off = 0u64;
-                while off < sz {
-                    g.mem.unmap4k(vas_root, va + off);
-                    off += 0x1000;
-                }
-                let _ = g.mem.tlb_invalidate(vas_root);
-            }
-            g.mem.free(pa, sz);
-            return st;
-        }
-        // Retained on the channel until `chan_release` (even if `rm_alloc` below fails)
-        // because GSP-RM now holds the promoted context reference for the channel's lifetime.
+        // Retain the buffer on the parent before exposing it to firmware.
         let ch = &mut g.objs.chan[c];
         ch.flcn_ctx_pa = pa;
         ch.flcn_ctx_va = va;
         ch.flcn_ctx_size = sz;
+        ch.flcn_promotion = PromotionState::Held;
+        let st = g.rm_control_staged(client, subdevice, 0x2080_012b, p);
+        g.objs.chan[c].flcn_promotion = PromotionState::after(st);
+        if st != Ok(0) {
+            if g.objs.chan[c].flcn_promotion == PromotionState::Empty {
+                if vas_root != 0 {
+                    let mut off = 0u64;
+                    while off < sz {
+                        g.mem.unmap4k(vas_root, va + off);
+                        off += 0x1000;
+                    }
+                    let _ = g.mem.tlb_invalidate(vas_root);
+                }
+                g.mem.free(pa, sz);
+                let ch = &mut g.objs.chan[c];
+                ch.flcn_ctx_pa = 0;
+                ch.flcn_ctx_va = 0;
+                ch.flcn_ctx_size = 0;
+            }
+            return st.map_err(|(e, _)| e);
+        }
+        // Retained on the channel until `chan_release` (even if `rm_alloc` below fails)
+        // because GSP-RM now holds the promoted context reference for the channel's lifetime.
     }
     g.rm_alloc(client, parent, object, class, params)
 }
@@ -1956,6 +1987,9 @@ pub(crate) fn channel_info(
     let c = g.objs.chan(client, handle)?;
     let t = g.objs.tsg(client, g.objs.chan[c].tsg)?;
     let tsg = g.objs.tsg[t];
+    if tsg.ctx_promotion == PromotionState::Held {
+        return None;
+    }
     let engine =
         nv2080_to_rm_engine_type(if tsg.engine != 0 { tsg.engine } else { 1 }).unwrap_or(1);
     let runlist = if engine < g.runlist.len() {
@@ -1964,7 +1998,7 @@ pub(crate) fn channel_info(
         0
     };
     let mut k = 0usize;
-    if tsg.ctx_promoted {
+    if tsg.ctx_promotion == PromotionState::Ready {
         for (id, sz) in [
             (0u32, fw::align_up(tsg.ctx_size[0], 0x1000)),
             (1, fw::align_up(tsg.ctx_size[1], 0x1000)),
@@ -1999,6 +2033,14 @@ pub(crate) fn bind_channel(
     ids: &[u32],
     vas: &[u64],
 ) -> Result<u32, i32> {
+    let c = g.objs.chan(client, handle).ok_or(EINVAL)?;
+    if g.objs.chan[c].flcn_promotion == PromotionState::Held
+        || g.objs
+            .tsg(client, g.objs.chan[c].tsg)
+            .is_some_and(|t| g.objs.tsg[t].ctx_promotion == PromotionState::Held)
+    {
+        return Ok(ST_INVALID_STATE);
+    }
     let n = ids.len().min(vas.len());
     if n > 16 {
         return Err(EINVAL);
