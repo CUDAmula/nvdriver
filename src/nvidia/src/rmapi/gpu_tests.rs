@@ -1353,6 +1353,7 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         top[12..16].copy_from_slice(&class.to_le_bytes());
         let ptr_val: u64 = if params.is_empty() { 0 } else { 0x1000 };
         top[16..24].copy_from_slice(&ptr_val.to_le_bytes());
+        top[32..36].copy_from_slice(&(params.len() as u32).to_le_bytes());
         let mut writes = UserWrites::default();
         assert_eq!(
             node.execute(&call(escape::RM_ALLOC), &mut top, params, &mut writes),
@@ -1467,6 +1468,17 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         alloc(&mut node, client, client, 0x5002, CLASS_P2P, &mut rev).0,
         0
     );
+    // R620 adds two fabric-address outputs. Ordinary PCIe P2P has no fabric address.
+    assert_eq!(free(&mut node, client, client, 0x5002), 0);
+    let mut newer = [0u8; 88];
+    newer[..8].copy_from_slice(&rev[..8]);
+    assert_eq!(
+        alloc(&mut node, client, client, 0x5003, CLASS_P2P, &mut newer).0,
+        0
+    );
+    assert!(newer[72..88].iter().all(|&b| b == 0xff));
+    assert_eq!(&newer[40..72], &rev[40..72]);
+    assert_eq!(free(&mut node, client, client, 0x5003), 0);
 }
 
 #[test]

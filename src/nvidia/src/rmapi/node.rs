@@ -6,6 +6,7 @@
 //! copy the parameter block and the escape block back. Like `nvidia_ioctl`, the ioctl result
 //! is `-EINVAL` when the dispatcher refuses the request and 0 otherwise, with the NV status
 //! inside the escape block; the block is copied back in both cases.
+use crate::gpu::gsp_alloc::{AllocKind, AllocLayout};
 use crate::gpu::gsp_channel::{self, ChannelLayout};
 use crate::gpu::gsp_rpc::GspAbiVersion;
 use crate::gpu_nice::GpuNiceTable;
@@ -550,6 +551,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ChannelLayout::for_request(declared, &version[..n]).map_err(|_| status::INVALID_ARGUMENT)
     }
 
+    fn allocation_input_layout(
+        &self,
+        kind: AllocKind,
+        owner: u64,
+        top: &[u8],
+    ) -> Result<AllocLayout, NvStatus> {
+        let mut version = [0u8; 64];
+        let n = self.copy_negotiated_version(owner, &mut version);
+        let declared = word(top, if top.len() == 32 { 24 } else { 32 });
+        AllocLayout::for_request(kind, declared, &version[..n])
+            .map_err(|_| status::INVALID_ARGUMENT)
+    }
+
     /// What has to be copied before [`Self::execute`]. Only a request that ends
     /// before its parameter copy changes `top` (its status field).
     pub fn prepare(&self, call: &Call, top: &mut [u8]) -> Step {
@@ -584,6 +598,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let address = quad(top, 16);
                 if address != 0 && gsp_channel::is_gsp_channel_class(class) {
                     return match self.channel_input_layout(caller.owner, top) {
+                        Ok(layout) => Step::Copy {
+                            address,
+                            len: layout.bytes,
+                        },
+                        Err(st) => {
+                            set_word(top, if top.len() == 32 { 28 } else { 40 }, st.0);
+                            Step::Finish(0)
+                        }
+                    };
+                }
+                if let Some(kind) = AllocKind::for_class(class).filter(|_| address != 0) {
+                    return match self.allocation_input_layout(kind, caller.owner, top) {
                         Ok(layout) => Step::Copy {
                             address,
                             len: layout.bytes,
@@ -2079,6 +2105,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     } else {
                         Ok(None)
                     };
+                let allocation_layout =
+                    match AllocKind::for_class(class).filter(|_| quad(top, 16) != 0) {
+                        Some(kind) => self
+                            .allocation_input_layout(kind, caller.owner, top)
+                            .map(Some),
+                        None => Ok(None),
+                    };
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
@@ -2112,8 +2145,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     nested: &mut [],
                 };
                 let result = if fixed == status::OK {
-                    match channel_layout {
-                        Ok(Some(layout)) => alloc_channel_compat(
+                    match (channel_layout, allocation_layout) {
+                        (Ok(Some(layout)), _) => alloc_channel_compat(
                             &mut self.server,
                             caller,
                             &mut request,
@@ -2121,14 +2154,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             &mut bound,
                             layout,
                         ),
-                        Ok(None) => self.server.alloc(
+                        (_, Ok(Some(layout))) => alloc_public_compat(
+                            &mut self.server,
+                            caller,
+                            &mut request,
+                            params,
+                            &mut bound,
+                            layout,
+                        ),
+                        (Ok(None), Ok(None)) => self.server.alloc(
                             caller,
                             &mut request,
                             quad(top, 16) != 0,
                             params,
                             &mut bound,
                         ),
-                        Err(st) => st,
+                        (Err(st), _) | (_, Err(st)) => st,
                     }
                 } else {
                     fixed
@@ -3249,6 +3290,41 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 }
 
+/// Normalize the new public allocation shapes through the existing resource
+/// server, retaining its ownership, parent and access checks. Firmware adapters
+/// later receive the original caller shape, independently of the native table.
+#[inline(never)]
+fn alloc_public_compat<const C: usize, const R: usize, A: RmAlloc, O: server::Objects>(
+    server: &mut Server<C, R, A>,
+    caller: &Caller,
+    request: &mut Alloc,
+    params: &mut [u8],
+    objects: &mut O,
+    input: AllocLayout,
+) -> NvStatus {
+    if params.len() != input.bytes {
+        return status::INVALID_ARGUMENT;
+    }
+    let legacy = AllocLayout::for_abi(input.kind, GspAbiVersion::R580);
+    if input.bytes == legacy.bytes {
+        return server.alloc(caller, request, true, params, objects);
+    }
+    let mut normalized = crate::rmapi::slab::DynVec::<u8, A>::new();
+    for _ in 0..legacy.bytes {
+        if !normalized.try_push(0) {
+            return status::NO_MEMORY;
+        }
+    }
+    if legacy.request(&mut normalized, params).is_err() {
+        return status::INVALID_ARGUMENT;
+    }
+    let st = server.alloc(caller, request, true, &mut normalized, objects);
+    if st == status::OK && input.native_reply(params, &normalized).is_err() {
+        return status::INVALID_STATE;
+    }
+    st
+}
+
 /// Keep Server's legacy resource table and full ownership/parent checks intact.
 /// GSP channel classes use a placeholder constructor; their actual allocation
 /// subsequently receives the original caller-layout buffer in gsp_route.
@@ -3292,6 +3368,7 @@ fn alloc_channel_compat<const C: usize, const R: usize, A: RmAlloc, O: server::O
 
 #[cfg(test)]
 mod version_negotiation_tests {
+    extern crate std;
     use super::*;
     use nv_rs_abi::{RmApiVersion, Wire};
 
@@ -3308,6 +3385,172 @@ mod version_negotiation_tests {
     fn read_cstr(bytes: &[u8]) -> &[u8] {
         let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         &bytes[..len]
+    }
+
+    #[test]
+    fn allocation_copy_plan_uses_each_files_version_and_rejects_unknown_sizes() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"580.178.04");
+        assert_eq!(run_version_ioctl(&mut node, 1, true, 0, b"620.85.02").0, 0);
+        assert_eq!(run_version_ioctl(&mut node, 2, true, 0, b"580.178.04").0, 0);
+        for (class, old, new) in [(0x503b, 72, 88), (0x9067, 12, 16), (0xa06c, 20, 32)] {
+            for size in [32usize, 48] {
+                let mut backing = [0u8; 48];
+                let top = &mut backing[..size];
+                set_word(top, 12, class);
+                set_word(top, 16, 0x12340000);
+                let sz = if size == 32 { 24 } else { 32 };
+                let st = if size == 32 { 28 } else { 40 };
+                for (owner, declared, expected) in [
+                    (1, 0, new),
+                    (2, 0, old),
+                    (3, new as u32, new),
+                    (3, old as u32, old),
+                ] {
+                    set_word(top, sz, declared);
+                    let call = Call {
+                        caller: caller_for(owner),
+                        escape: escape::RM_ALLOC,
+                        control_node: true,
+                    };
+                    assert_eq!(
+                        node.prepare(&call, top),
+                        Step::Copy {
+                            address: 0x12340000,
+                            len: expected
+                        }
+                    );
+                }
+                for (owner, declared) in [(1, old as u32), (1, new as u32 - 1), (3, new as u32 + 1)]
+                {
+                    set_word(top, sz, declared);
+                    let call = Call {
+                        caller: caller_for(owner),
+                        escape: escape::RM_ALLOC,
+                        control_node: true,
+                    };
+                    assert_eq!(node.prepare(&call, top), Step::Finish(0));
+                    assert_eq!(word(top, st), status::INVALID_ARGUMENT.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn allocation_compat_keeps_owner_and_parent_checks_before_constructing() {
+        struct Observed {
+            calls: usize,
+        }
+        impl server::Objects for Observed {
+            fn construct(
+                &mut self,
+                object: &server::ObjectRef,
+                descriptor: &'static resources::ResourceDescriptor,
+                p: &mut [u8],
+                _: &server::Scope,
+            ) -> NvStatus {
+                if AllocKind::for_class(object.class).is_some() {
+                    self.calls += 1;
+                    assert_eq!(p.len(), descriptor.parameter_size as usize);
+                    if object.class == 0x9067 {
+                        set_word(p, 8, 17);
+                    }
+                }
+                status::OK
+            }
+            fn destruct(&mut self, _: &server::ObjectRef) {}
+            fn control(
+                &mut self,
+                _: &server::ObjectRef,
+                _: &ControlMethod,
+                _: &mut [u8],
+            ) -> NvStatus {
+                status::NOT_SUPPORTED
+            }
+        }
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        alloc_root(&mut node, 1, 0xc1000001);
+        let caller = caller_for(1);
+        let mut objects = Observed { calls: 0 };
+        let mut device = Alloc {
+            root: 0xc1000001,
+            parent: 0xc1000001,
+            new: 0x80,
+            class: 0x80,
+            flags: 0,
+        };
+        assert_eq!(
+            node.server
+                .alloc(&caller, &mut device, true, &mut [0; 56], &mut objects),
+            status::OK
+        );
+        for (class, parent, new) in [
+            (0xa06c, 0x80, 0x9001),
+            (0x9067, 0x9001, 0x9002),
+            (0x503b, 0xc1000001, 0x9003),
+        ] {
+            let kind = AllocKind::for_class(class).unwrap();
+            let layout = AllocLayout::for_abi(kind, GspAbiVersion::R620);
+            let mut params = std::vec![0xa5;layout.bytes];
+            let original = params.clone();
+            let mut req = Alloc {
+                root: device.root,
+                parent,
+                new,
+                class,
+                flags: 0,
+            };
+            let before = objects.calls;
+            assert_eq!(
+                alloc_public_compat(
+                    &mut node.server,
+                    &caller_for(2),
+                    &mut req,
+                    &mut params,
+                    &mut objects,
+                    layout
+                ),
+                status::INVALID_CLIENT
+            );
+            assert_eq!(objects.calls, before);
+            assert_eq!(params, original);
+            req.parent = 0xdeadbeef;
+            assert_ne!(
+                alloc_public_compat(
+                    &mut node.server,
+                    &caller,
+                    &mut req,
+                    &mut params,
+                    &mut objects,
+                    layout
+                ),
+                status::OK
+            );
+            assert_eq!(objects.calls, before);
+            assert_eq!(params, original);
+            req.parent = parent;
+            assert_eq!(
+                alloc_public_compat(
+                    &mut node.server,
+                    &caller,
+                    &mut req,
+                    &mut params,
+                    &mut objects,
+                    layout
+                ),
+                status::OK
+            );
+            assert_eq!(objects.calls, before + 1);
+            if class == 0x9067 {
+                assert_eq!(word(&params, 8), 17);
+            }
+            if class == 0xa06c {
+                assert_eq!(word(&params, 28), 0);
+            }
+            if class == 0x503b {
+                assert!(params[72..].iter().all(|&b| b == 0xff));
+            }
+        }
     }
 
     #[test]

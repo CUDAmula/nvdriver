@@ -14,6 +14,7 @@ use crate::ga10x::{self, Ga10xGpu};
 use crate::ga10x_objects as objs;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::gsp_alloc::{AllocKind, AllocLayout};
 use nv_rs_core::gpu::gsp_channel::{is_gsp_channel_class, ChannelLayout};
 use nv_rs_core::gpu::gsp_controls::{self as controls, InfoKind, InfoLayout};
 use nv_rs_core::rmapi::pid_info as pi;
@@ -1793,9 +1794,17 @@ fn post_alloc(
                     .map(|_| ST_INVALID_STATE);
             };
             let g = ga10x::get(par.gpu)?;
-            let len = params.len().min(0x400);
+            let layout =
+                AllocKind::for_class(class).map(|kind| AllocLayout::for_abi(kind, g.gsp_abi()));
+            let len = layout.map_or(params.len().min(0x400), |l| l.bytes);
             let p = scratch(len);
-            fw::copy(p, &params[..len]);
+            if let Some(layout) = layout {
+                if layout.request(p, params).is_err() {
+                    return Some(ST_INVALID_ARGUMENT);
+                }
+            } else {
+                fw::copy(p, &params[..len]);
+            }
             let r = if class == 0xa06c {
                 objs::tsg_alloc(g, client, parent, object, p)
             } else if class == 0x9067 {
