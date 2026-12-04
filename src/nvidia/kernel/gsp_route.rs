@@ -1638,21 +1638,36 @@ fn post_dup_object(
         rd(top, 20),
     );
     let src = find(src_client, src_object)?;
-    let reject = |node: &mut Node, os: &mut dyn nv_rs_core::rmapi::memory::OsMemory, st| {
+    let st = duplicate_mirror(src, dst_client, dst_parent, dst_object, flags, owner);
+    if st != 0 && find(dst_client, dst_object).is_none() {
         node.drop_failed_alloc(os, owner, dst_client, dst_object);
-        Some(st)
-    };
+    }
+    Some(st)
+}
+
+/// Firmware half of duplication. The caller has already reserved its native
+/// alias and a durable failure record. It alone owns native rollback.
+#[inline(never)]
+fn duplicate_mirror(
+    src: Mirror,
+    dst_client: u32,
+    dst_parent: u32,
+    dst_object: u32,
+    flags: u32,
+    owner: u64,
+) -> u32 {
+    let (src_client, src_object) = (src.client, src.object);
     if client_pending(src_client) || client_pending(dst_client) {
-        return reject(node, os, ST_INVALID_STATE);
+        return ST_INVALID_STATE;
     }
     if find(dst_client, dst_parent).is_some_and(|par| src.gpu != par.gpu) {
-        return reject(node, os, ST_INVALID_ARGUMENT);
+        return ST_INVALID_ARGUMENT;
     }
     let Some(g) = ga10x::get(src.gpu) else {
-        return reject(node, os, ST_INVALID_STATE);
+        return ST_INVALID_STATE;
     };
     if !ensure_client(g, dst_client, owner) {
-        return reject(node, os, ST_INVALID_STATE);
+        return ST_INVALID_STATE;
     }
     let m = Mirror {
         used: true,
@@ -1665,13 +1680,13 @@ fn post_dup_object(
         class: src.class,
     };
     if !add(m) {
-        return reject(node, os, ST_NO_MEMORY);
+        return ST_NO_MEMORY;
     }
     if src.class == 0x90f1
         && objs::vas_dup(g, src_client, src_object, dst_client, dst_object).is_err()
     {
         finish_reservation(m, false);
-        return reject(node, os, ST_NO_MEMORY);
+        return ST_NO_MEMORY;
     }
     let r = g.rm_dup_object_staged(
         dst_client, dst_parent, dst_object, src_client, src_object, flags,
@@ -1690,13 +1705,179 @@ fn post_dup_object(
         // This exact alias (not its source or unrelated descendants) can go.
         finish_reservation(m, false);
         objs::obj_free(g, dst_client, dst_object);
-        node.drop_failed_alloc(os, owner, dst_client, dst_object);
     }
-    // On uncertainty the native handle, mirror and private alias remain. The
-    // pending admission gate prevents use/reduplication; checked free/close or
-    // verified runtime retirement will release them. No late allocation/free
-    // is needed merely to remember the failed operation.
-    Some(status(r.map_err(|(e, _)| e)))
+    // On uncertainty the mirror and private-root alias remain. The caller must
+    // retain the native alias until checked free or matching verified stop.
+    status(r.map_err(|(e, _)| e))
+}
+
+/// Firmware bridge used by the private UVM session. A positive epoch and exact
+/// ready root/device prevent a private duplicate from silently taking the public
+/// native-only fallback when the original handle is not firmware-backed.
+pub(crate) fn private_uvm_source_ready(gpu: u32, epoch: u64, client: u32, object: u32) -> bool {
+    epoch != 0
+        && ga10x::mapping_epoch(gpu) == Some(epoch)
+        && !client_pending(client)
+        && find(client, object).is_some_and(|m| {
+            m.gpu == gpu
+                && m.class == 0x90f1
+                && !m.pending
+                && find(client, m.parent).is_some_and(|p| {
+                    p.gpu == gpu && p.class == 0x80 && p.parent == client && !p.pending
+                })
+                && find_root(gpu, client).is_some_and(|r| !r.pending)
+        })
+}
+
+/// Reserve root and device firmware ownership after the native private device
+/// and its epoch record exist. Failure can still own a pending root/device.
+pub(crate) fn private_uvm_alloc_device(gpu: u32, epoch: u64, client: u32, device: u32) -> u32 {
+    if epoch == 0 || device == 0 || device == client || ga10x::mapping_epoch(gpu) != Some(epoch) {
+        return ST_INVALID_STATE;
+    }
+    let Some(g) = ga10x::get(gpu) else {
+        return ST_INVALID_STATE;
+    };
+    let mut params = [0u8; 56];
+    wr(&mut params, 4, client);
+    alloc_device_mirror(g, client, client, device, &params, 0)
+}
+
+/// Source permission and private native identity must already be validated by
+/// the native adapter. The same publication transaction serves public and UVM
+/// duplication, but UVM always uses REJECT_KERNEL_DUP_PRIVILEGE (NVOS55 flag 1).
+pub(crate) fn private_uvm_duplicate(
+    gpu: u32,
+    epoch: u64,
+    client: u32,
+    device: u32,
+    object: u32,
+    src_client: u32,
+    src_object: u32,
+) -> u32 {
+    if object == 0
+        || object == client
+        || object == device
+        || !private_uvm_source_ready(gpu, epoch, src_client, src_object)
+        || find(client, object).is_some()
+        || !find_root(gpu, client).is_some_and(|r| r.owner == 0 && !r.pending)
+        || !find(client, device).is_some_and(|m| {
+            m.gpu == gpu && m.parent == client && m.class == 0x80 && m.owner == 0 && !m.pending
+        })
+    {
+        return ST_INVALID_STATE;
+    }
+    let Some(src) = find(src_client, src_object) else {
+        return ST_INVALID_STATE;
+    };
+    duplicate_mirror(src, client, device, object, 1, 0)
+}
+
+/// Query only this private object. A pending sibling closes new admission but
+/// must not erase the cleanup record for an already retained alias.
+pub(crate) fn private_uvm_object_pending(
+    gpu: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+) -> Option<bool> {
+    find(client, object)
+        .filter(|m| m.gpu == gpu && m.owner == 0 && m.parent == parent && m.class == class)
+        .map(|m| m.pending)
+}
+
+/// Release one private leaf before its native counterpart. Active cleanup needs
+/// the matching runtime and an actual mirror, even after an uncertain creation.
+/// Only exact verified stop permits an absent mirror. The caller records this
+/// success before attempting native cleanup, so native failure can retry without
+/// interpreting an absent mirror as proof of firmware retirement.
+pub(crate) fn private_uvm_free_leaf(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    gpu: u32,
+    epoch: u64,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+    stopped: bool,
+) -> u32 {
+    if epoch == 0
+        || object == 0
+        || object == client
+        || !matches!(class, 0x80 | 0x90f1)
+        || (class == 0x80 && parent != client)
+        || (class == 0x90f1 && (parent == client || parent == object || parent == 0))
+    {
+        return ST_INVALID_STATE;
+    }
+    if stopped {
+        if !ga10x::stopped_epoch_matches(gpu, epoch) {
+            return ST_INVALID_STATE;
+        }
+    } else if ga10x::flush_epoch(gpu) != Some(epoch) {
+        return ST_INVALID_STATE;
+    }
+    if find_root(gpu, client).is_some_and(|r| r.owner != 0) {
+        return ST_INVALID_STATE;
+    }
+    let mirror = find(client, object);
+    if mirror.is_some() && private_uvm_object_pending(gpu, client, parent, object, class).is_none()
+    {
+        return ST_INVALID_STATE;
+    }
+    // Freeing a cached device must never also release live VA aliases. Their
+    // separate native/page-tree records own retirement, including pending ones.
+    if table()
+        .iter()
+        .any(|m| m.used && m.client == client && m.parent == object)
+    {
+        return ST_INVALID_STATE;
+    }
+    if stopped {
+        drop_subtree(gpu_nice, None, gpu, client, object);
+        return 0;
+    }
+    let Some(mirror) = mirror else {
+        return ST_INVALID_STATE;
+    };
+    free_mirrored_object(gpu_nice, mirror).err().unwrap_or(0)
+}
+
+/// Release this GPU's private firmware root only after every leaf record is
+/// retired. Other GPUs can retain their roots under the same native session.
+pub(crate) fn private_uvm_free_root(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    gpu: u32,
+    epoch: u64,
+    client: u32,
+    stopped: bool,
+) -> u32 {
+    if epoch == 0
+        || (if stopped {
+            !ga10x::stopped_epoch_matches(gpu, epoch)
+        } else {
+            ga10x::flush_epoch(gpu) != Some(epoch)
+        })
+    {
+        return ST_INVALID_STATE;
+    }
+    let root = find_root(gpu, client);
+    if root.is_some_and(|r| r.owner != 0)
+        || table()
+            .iter()
+            .any(|m| m.used && m.gpu == gpu && m.client == client && m.class != CLASS_ROOT)
+    {
+        return ST_INVALID_STATE;
+    }
+    if stopped {
+        drop_client(gpu, client);
+        return 0;
+    }
+    if root.is_none() {
+        return ST_INVALID_STATE;
+    }
+    free_client_on_gpu(gpu_nice, client, gpu).err().unwrap_or(0)
 }
 
 /// An uncertain firmware allocation owns the native handle until checked free

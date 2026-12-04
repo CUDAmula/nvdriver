@@ -51,6 +51,10 @@ struct Ga10xGpu {
     dup_calls: usize,
     freed_roots: Vec<u64>,
     available: bool,
+    retiring: bool,
+    stopped: bool,
+    epoch: u64,
+    dup_flags: Vec<u32>,
     result: ResultStatus,
     calls: Vec<u32>,
     freed_backing: Vec<u32>,
@@ -95,8 +99,9 @@ impl Ga10xGpu {
         o: u32,
         sc: u32,
         so: u32,
-        _: u32,
+        flags: u32,
     ) -> Result<u32, (i32, bool)> {
+        self.dup_flags.push(flags);
         assert!(find(c, o).unwrap().pending);
         if let Some(src) = self
             .objs
@@ -128,6 +133,18 @@ fn gpu(index: usize) -> &'static mut Ga10xGpu {
     unsafe { &mut (*GPUS.0.get()).as_mut().unwrap()[index] }
 }
 mod ga10x {
+    pub(super) fn mapping_epoch(id: u32) -> Option<u64> {
+        let g = super::gpu(id as usize);
+        (g.available && !g.retiring && !g.stopped).then_some(g.epoch)
+    }
+    pub(super) fn flush_epoch(id: u32) -> Option<u64> {
+        let g = super::gpu(id as usize);
+        (g.available && !g.stopped).then_some(g.epoch)
+    }
+    pub(super) fn stopped_epoch_matches(id: u32, epoch: u64) -> bool {
+        let g = super::gpu(id as usize);
+        g.stopped && g.epoch == epoch
+    }
     pub(super) fn any_active() -> bool {
         (0..2).any(|i| super::gpu(i).available)
     }
@@ -403,6 +420,7 @@ fn object_free_cases() {
     assert!(gpu(0).calls.is_empty());
 }
 fn main() {
+    private_uvm_bridge_cases();
     for failure in [Err(-5), Ok(0x65), Ok(0x40)] {
         let mut nice = reset();
         fixture_client(100, 0, 7);
@@ -740,4 +758,242 @@ fn duplicate_cases() {
     assert!(!ensure_client(gpu(0), 200, 7));
     assert_eq!(gpu(0).alloc_calls, 0);
     println!("Duplicate/client production ownership: reservation before publication, exact success/rejection/uncertainty, mirror/private capacity, cross-client source-close VA retention, external-VA boundary, GPU parent isolation, pending admission, absent runtime and failed-free retry passed");
+}
+
+fn private_uvm_bridge_cases() {
+    fn prepare() -> Node {
+        let n = duplicate_node();
+        gpu(0).epoch = 10;
+        gpu(1).epoch = 11;
+        reserve_room(5);
+        assert_eq!(private_uvm_alloc_device(0, 10, 200, 201), 0);
+        assert_eq!(
+            private_uvm_object_pending(0, 200, 200, 201, 0x80),
+            Some(false)
+        );
+        assert_eq!(gpu(0).device_params.last().map(|p| rd(p, 4)), Some(200));
+        n
+    }
+    // Every publication outcome shares the exact public duplicate transaction.
+    for outcome in [Ok(0), Ok(0x1f), Err((-5, false)), Err((-5, true)), Ok(0x65)] {
+        let mut n = prepare();
+        gpu(0).dup_result = Some(outcome);
+        assert_eq!(
+            private_uvm_duplicate(0, 10, 200, 201, 202, 100, 102),
+            status(outcome.map_err(|(e, _)| e))
+        );
+        assert_eq!(gpu(0).dup_flags, vec![1]);
+        let held = outcome == Ok(0) || is_ga10x_ambiguous_staged(outcome);
+        assert_eq!(
+            private_uvm_object_pending(0, 200, 201, 202, 0x90f1),
+            held.then_some(outcome != Ok(0))
+        );
+        if !held {
+            continue;
+        }
+        // Source close must leave the private firmware alias and shared root.
+        assert_eq!(free_client(&mut n.gpu_nice, 100), Ok(()));
+        assert!(find(200, 202).is_some() && gpu(0).freed_roots.is_empty());
+        // Children, including pending duplicates, block device/session release.
+        let before = gpu(0).object_calls.len();
+        assert_eq!(
+            private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 200, 201, 0x80, false),
+            ST_INVALID_STATE
+        );
+        assert_eq!(
+            private_uvm_free_root(&mut n.gpu_nice, 0, 10, 200, false),
+            ST_INVALID_STATE
+        );
+        assert_eq!(gpu(0).object_calls.len(), before);
+        for (id, epoch, parent, class, stopped) in [
+            (1, 11, 201, 0x90f1, false),
+            (0, 11, 201, 0x90f1, false),
+            (0, 10, 299, 0x90f1, false),
+            (0, 10, 201, 0x80, false),
+            (0, 10, 201, 0x90f1, true),
+        ] {
+            assert_eq!(
+                private_uvm_free_leaf(&mut n.gpu_nice, id, epoch, 200, parent, 202, class, stopped),
+                ST_INVALID_STATE
+            );
+        }
+        assert_eq!(gpu(0).object_calls.len(), before);
+        gpu(0).retiring = true; // New imports refused; cleanup remains legal.
+        assert!(!private_uvm_source_ready(0, 10, 200, 202));
+        gpu(0).result.0 = Some(Err(-5));
+        assert_eq!(
+            private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 201, 202, 0x90f1, false),
+            ST_INVALID_STATE
+        );
+        assert!(find(200, 202).is_some() && gpu(0).freed_roots.is_empty());
+        gpu(0).result.0 = Some(Ok(0));
+        assert_eq!(
+            private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 201, 202, 0x90f1, false),
+            0
+        );
+        assert_eq!(gpu(0).freed_roots, vec![0x10000]);
+        // An absent mirror cannot certify a second native retirement.
+        assert_eq!(
+            private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 201, 202, 0x90f1, false),
+            ST_INVALID_STATE
+        );
+        assert_eq!(
+            private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 200, 201, 0x80, false),
+            0
+        );
+        gpu(0).result.0 = Some(Err(-5));
+        assert_eq!(
+            private_uvm_free_root(&mut n.gpu_nice, 0, 10, 200, false),
+            ST_INVALID_STATE
+        );
+        assert!(find_root(0, 200).is_some());
+        gpu(0).result.0 = Some(Ok(0));
+        assert_eq!(private_uvm_free_root(&mut n.gpu_nice, 0, 10, 200, false), 0);
+        assert_eq!(
+            private_uvm_free_root(&mut n.gpu_nice, 0, 10, 200, false),
+            ST_INVALID_STATE
+        );
+    }
+    // Missing source mirror, device/root mismatch and stale epochs cannot be
+    // interpreted as the public native-only duplicate path's success.
+    for scenario in 0..13 {
+        let _n = prepare();
+        match scenario {
+            0 => {
+                gpu(0).epoch = 12;
+            }
+            1 => {
+                gpu(0).available = false;
+            }
+            2 => {
+                gpu(0).retiring = true;
+            }
+            3 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 100 && m.object == 102)
+                    .unwrap()
+                    .used = false;
+            }
+            4 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 100 && m.object == 102)
+                    .unwrap()
+                    .class = 0x40;
+            }
+            5 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 100 && m.object == 101)
+                    .unwrap()
+                    .gpu = 1;
+            }
+            6 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 100 && m.object == 100)
+                    .unwrap()
+                    .pending = true;
+            }
+            7 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 200 && m.object == 201)
+                    .unwrap()
+                    .owner = 7;
+            }
+            8 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 200 && m.object == 200)
+                    .unwrap()
+                    .owner = 7;
+            }
+            9 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 200 && m.object == 201)
+                    .unwrap()
+                    .pending = true;
+            }
+            10 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 200 && m.object == 201)
+                    .unwrap()
+                    .gpu = 1;
+            }
+            11 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 100 && m.object == 101)
+                    .unwrap()
+                    .class = 0x2080;
+            }
+            12 => {
+                table()
+                    .iter_mut()
+                    .find(|m| m.client == 100 && m.object == 100)
+                    .unwrap()
+                    .used = false;
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            private_uvm_duplicate(0, 10, 200, 201, 202, 100, 102),
+            ST_INVALID_STATE,
+            "scenario {scenario}"
+        );
+        assert_eq!(gpu(0).dup_calls, 0);
+    }
+    let mut n = prepare();
+    for handle in [0, 200, 201] {
+        assert_eq!(
+            private_uvm_duplicate(0, 10, 200, 201, handle, 100, 102),
+            ST_INVALID_STATE
+        );
+        assert_eq!(
+            private_uvm_alloc_device(0, 10, 200, if handle == 201 { 200 } else { handle }),
+            ST_INVALID_STATE
+        );
+    }
+    assert_eq!(private_uvm_alloc_device(0, 0, 300, 301), ST_INVALID_STATE);
+    assert_eq!(private_uvm_duplicate(0, 10, 200, 201, 202, 100, 102), 0);
+    // Post-stop cleanup issues no RPC and never reuses pre-stop private roots.
+    let before = gpu(0).object_calls.len();
+    gpu(0).stopped = true;
+    gpu(0).available = false;
+    gpu(0).objs.vas.clear(); // Runtime stop owns private-root teardown.
+    assert_eq!(
+        private_uvm_free_leaf(&mut n.gpu_nice, 0, 11, 200, 201, 202, 0x90f1, true),
+        ST_INVALID_STATE
+    );
+    assert_eq!(
+        private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 201, 202, 0x90f1, true),
+        0
+    );
+    assert_eq!(
+        private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 200, 201, 0x80, true),
+        0
+    );
+    fixture_client(200, 1, 0); // Same session's other GPU remains untouched.
+    assert_eq!(private_uvm_free_root(&mut n.gpu_nice, 0, 10, 200, true), 0);
+    assert!(find_root(1, 200).is_some() && find(200, 201).is_some());
+    assert_eq!(gpu(0).object_calls.len(), before);
+    // An absent mirror after verified stop is safe, but a foreign same-number
+    // handle on another GPU must still be rejected instead of dropping it.
+    assert_eq!(
+        private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 200, 201, 0x80, true),
+        ST_INVALID_STATE
+    );
+    assert_eq!(
+        private_uvm_free_leaf(&mut n.gpu_nice, 0, 10, 200, 201, 202, 0x90f1, true),
+        0
+    );
+    assert_eq!(
+        private_uvm_free_root(&mut n.gpu_nice, 0, 11, 200, true),
+        ST_INVALID_STATE
+    );
+    println!("Private UVM firmware bridge: exact runtime/source/device/root, flag1, staged outcomes, original-client close, retained failed free, child guards, absent-mirror refusal, verified-stop cleanup and multi-GPU root isolation passed");
 }
