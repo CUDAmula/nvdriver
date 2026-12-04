@@ -493,6 +493,9 @@ pub(crate) struct Ga10xGsp {
     libos: DmaBuf,
     logs: [DmaBuf; 3],
     rmargs: DmaBuf,
+    // Same DMA context/retirement boundary as RMARGS. Never free while firmware
+    // can still write its monitor response, including failed-boot quarantine.
+    rm_state_monitor: DmaBuf,
     shm: DmaBuf,
     /// Persistent 4 KiB coherent DMA page programmed into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR(_HI)`
     /// (`0x100c10`/`0x100c40`) before GSP launch to prevent strict-IOMMU `IO_PAGE_FAULT`.
@@ -1485,12 +1488,22 @@ impl Ga10xGsp {
         let rm = &mut elem[..GSP_PAGE as usize];
         fw::zero(rm);
         if self.release.abi() == GspAbiVersion::R620 {
+            // Exact R620 kgspAllocRmStateMonitorBuffer: one zeroed, contiguous
+            // 4 KiB system-memory page. Finish initialization before publishing
+            // its DMA address. fini() retains the entire context until firmware
+            // stop and PCI DMA drain are both confirmed.
+            self.rm_state_monitor.alloc_into(&mut self.dma, GSP_PAGE)?;
+            self.rm_state_monitor.write(&mut self.dma, 0, rm)?;
+            self.dma
+                .flush_backing(&self.rm_state_monitor.backing)
+                .map_err(|e| e.0)?;
             q.write_rm_args_620(
                 rm,
                 shm_dma,
                 self.bindata_radix3.addr(),
                 self.bindata_len,
                 self.runtime_instance,
+                self.rm_state_monitor.addr(),
             )
             .map_err(fw_errno)?;
         } else {

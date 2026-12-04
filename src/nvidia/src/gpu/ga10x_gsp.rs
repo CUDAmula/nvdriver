@@ -1172,8 +1172,10 @@ impl Queues {
         wr8(page, 0x30, 1)
     }
 
-    /// R620.85.02 GSP_ARGUMENTS_CACHED (200 bytes), including the required
-    /// external ucodes radix tree. gsp_init_args.h and kgspPopulateGspRmInitArgs.
+    /// R620.85.02 GSP_ARGUMENTS_CACHED (200 bytes), including the external
+    /// ucodes and the zeroed 4 KiB RM state-monitor allocation. The latter is
+    /// mapped unconditionally by GA10x INIT; zero address/size aborts startup.
+    /// gsp_init_args.h, kgspAllocRmStateMonitorBuffer/PopulateGspRmInitArgs.
     pub fn write_rm_args_620(
         &self,
         page: &mut [u8],
@@ -1181,8 +1183,14 @@ impl Queues {
         bindata_radix3: u64,
         bindata_bytes: u64,
         gpu_instance: u32,
+        rm_state_monitor_dma: u64,
     ) -> Result<()> {
-        if bindata_radix3 == 0 || bindata_bytes == 0 {
+        if bindata_radix3 == 0
+            || bindata_bytes == 0
+            || rm_state_monitor_dma == 0
+            || rm_state_monitor_dma & (GSP_PAGE - 1) != 0
+            || rm_state_monitor_dma.checked_add(GSP_PAGE).is_none()
+        {
             return Err(Error::BadLayout);
         }
         zero(span_mut(page, 0, 200)?);
@@ -1199,6 +1207,8 @@ impl Queues {
         wr32(page, 0x40, 12)?; // log2 element alignment
         wr32(page, 0x44, self.ptes as u32)?;
         wr32(page, 0x64, gpu_instance)?;
+        wr64(page, 0x88, rm_state_monitor_dma)?;
+        wr64(page, 0x90, GSP_PAGE)?;
         wr64(page, 0x98, bindata_radix3)?;
         wr64(page, 0xa0, bindata_bytes)
     }
@@ -1908,7 +1918,7 @@ mod tests {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x50, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x78, 0x56, 0x34, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1937,15 +1947,38 @@ mod tests {
     fn rmargs_620_matches_nvidia_layout_and_requires_bindata() {
         let q = Queues::new(0x40000);
         let mut out = [0xa5; 208];
-        q.write_rm_args_620(&mut out, 0x1122334455667000, 0x123456780000, 0x3000000, 7)
-            .unwrap();
+        q.write_rm_args_620(
+            &mut out,
+            0x1122334455667000,
+            0x123456780000,
+            0x3000000,
+            7,
+            0x12345000,
+        )
+        .unwrap();
         assert_eq!(&out[..200], &NVIDIA_RMARGS_620);
         assert_eq!(&out[200..], &[0xa5; 8]);
         assert!(q
-            .write_rm_args_620(&mut out[..199], 0x1000, 0x2000, 4096, 0)
+            .write_rm_args_620(&mut out[..199], 0x1000, 0x2000, 4096, 0, 0x3000)
             .is_err());
-        assert!(q.write_rm_args_620(&mut out, 0x1000, 0, 4096, 0).is_err());
-        assert!(q.write_rm_args_620(&mut out, 0x1000, 0x2000, 0, 0).is_err());
+        assert!(q
+            .write_rm_args_620(&mut out, 0x1000, 0, 4096, 0, 0x3000)
+            .is_err());
+        assert!(q
+            .write_rm_args_620(&mut out, 0x1000, 0x2000, 0, 0, 0x3000)
+            .is_err());
+    }
+
+    #[test]
+    fn rmargs_620_rejects_missing_unaligned_or_overflowing_monitor_before_write() {
+        let q = Queues::for_abi(GspAbiVersion::R620);
+        for dma in [0, 1, 4095, 4097, u64::MAX & !(GSP_PAGE - 1)] {
+            let mut out = [0xa5; 208];
+            assert!(q
+                .write_rm_args_620(&mut out, 0x1000, 0x2000, 4096, 0, dma)
+                .is_err());
+            assert_eq!(out, [0xa5; 208]);
+        }
     }
 
     #[test]
@@ -2221,7 +2254,7 @@ mod tests {
         assert_eq!(rd64(&memory, 8 * 192).unwrap(), 0x100c_0000);
         assert_eq!(q.msgq_entry(126) + GSP_PAGE, q.total_bytes());
         let mut args = [0u8; 200];
-        q.write_rm_args_620(&mut args, 0x1000_0000, 0x2000, 4096, 0)
+        q.write_rm_args_620(&mut args, 0x1000_0000, 0x2000, 4096, 0, 0x3000)
             .unwrap();
         assert_eq!(rd32(&args, 0x44).unwrap(), 193);
         assert_eq!(rd64(&args, 0x20).unwrap(), q.cmdq);

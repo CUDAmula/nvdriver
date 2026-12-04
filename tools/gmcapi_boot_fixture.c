@@ -29,6 +29,8 @@ _Static_assert(offsetof(LibosMemoryRegionInitArgument, pa) == 8, "LibOS address"
 _Static_assert(offsetof(LibosMemoryRegionInitArgument, size) == 16, "LibOS bytes");
 _Static_assert(offsetof(LibosMemoryRegionInitArgument, kind) == 24, "LibOS kind");
 _Static_assert(offsetof(LibosMemoryRegionInitArgument, loc) == 25, "LibOS location");
+_Static_assert(offsetof(GSP_ARGUMENTS_CACHED, rmStateMonitorBufferArgs.pa) == 0x88, "RM monitor address");
+_Static_assert(offsetof(GSP_ARGUMENTS_CACHED, rmStateMonitorBufferArgs.size) == 0x90, "RM monitor size");
 
 #define NVKV_PREFIX NVGMC_SC
 int main(void)
@@ -47,6 +49,8 @@ int main(void)
     a.messageQueueInitArguments.queueElementAlign = 12;
     a.messageQueueInitArguments.pageTableEntryCount = 129;
     a.gpuInstance = 7;
+    a.rmStateMonitorBufferArgs.pa = 0x12345000ULL;
+    a.rmStateMonitorBufferArgs.size = 4096;
     a.bindataArgs.radix3 = 0x123456780000ULL;
     a.bindataArgs.size = 0x3000000;
     printf("{\"rmargs_size\":%zu,\"bindata_offset\":%zu,\"rmargs_hex\":\"",
