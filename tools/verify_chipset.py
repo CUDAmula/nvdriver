@@ -41,10 +41,16 @@ def main():
              'src/common/sdk/nvidia/inc/ctrl/ctrl0000/ctrl0000system.h',
              'src/nvidia/interface/gmcapi/gmcapi_system_info_unstable.h',
              'src/nvidia/src/kernel/platform/chipset/chipset.c',
-             'src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c']
+             'src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c',
+             'src/nvidia/generated/g_chipset_nvoc.c']
     texts = [(n/x).read_text() for x in paths]
     table = re.search(r'VENDORNAME vendorName\[\] =\s*\{.*?\n\};', texts[3], re.S)[0]
     amd = re.search(r'\{PCI_VENDOR_ID_AMD,\s*0x790e,.*?\}', texts[3])[0]
+    assert 'portMemSet(__nvoc_pThis, 0, sizeof(OBJCL));' in texts[9]
+    assignments = re.findall(r'pCl->chipsetIDInfo\.(\w+)\s*=', texts[7])
+    assert set(assignments) == {'vendorID','deviceID','subvendorID','subdeviceID'}, assignments
+    known_copy = '\n'.join(re.findall(r'pCl->chipsetIDInfo\.\w+\s*=\s*pBusTopologyInfo->busInfo\.\w+;', texts[7])[:4])
+    assert known_copy.count(';') == 4
     c = r'''
 #include <assert.h>
 #include <stddef.h>
@@ -63,7 +69,7 @@ static void portMemCopy(void *d, size_t ds, const void *s, size_t n) { assert(n 
     for name in ['portStringLength', 'portStringLengthSafe', 'portStringCopy']:
         c += 'NvLength\n' + block(texts[0], name+'\n(') + '\n'
     c += r'''
-typedef struct { NvU16 vendorID, deviceID, subvendorID, subdeviceID; } PCIINFO;
+typedef struct { NvU16 vendorID, deviceID, subvendorID, subdeviceID; NvU32 revisionID; } PCIINFO;
 typedef struct OBJCL OBJCL;
 struct OBJCL {
     struct { int valid; } chipsetIDBusAddr, FHBAddr;
@@ -83,6 +89,7 @@ static void set(OBJCL *c, unsigned p, int value) { if (value) c->properties |= 1
 typedef struct { NvU16 vendorID, deviceID; NvU32 chipset; const char *name; NV_STATUS (*setup)(OBJCL *); } CHIPSETINFO;
 typedef struct { NvU16 vendorID; const char *name; } VENDORNAME;
 '''
+    c += 'static void copy_known(OBJCL *pCl) { struct { PCIINFO busInfo; } topology={.busInfo={.vendorID=0x1022,.deviceID=0x790e,.subvendorID=0x1043,.subdeviceID=0x8761,.revisionID=0x51}}; __typeof__(topology) *pBusTopologyInfo=&topology;\n'+known_copy+'\nassert(pCl->chipsetIDInfo.revisionID==0); }\n'
     c += 'void\n'+block(texts[1], '_Set_ASPM_L0S_L1\n(')+'\n'
     c += 'static NV_STATUS\n'+block(texts[1], 'AMD_X370_setupFunc\n(')+'\n'
     c += 'CHIPSETINFO chipsetInfo[] = {'+amd+', {0,0,CS_UNKNOWN,"Unknown",NULL}};\n'+table+'\n'
@@ -108,6 +115,7 @@ static OBJSYS sys;
         (unsigned long long)DRF_SHIFTMASK64(NVGMC_SI_CL_FLAGS_WAR_AMD_5107271));
     OBJCL *cl = &sys.cl;
     *cl = (OBJCL){ .getProperty=get, .setProperty=set };
+    copy_known(cl);
     assert(AMD_X370_setupFunc(cl) == NV_OK);
     printf("setup %llu\n", (unsigned long long)cl->properties);
     /* Target, invalid, distinct host/chipset, ReBAR flag, and vendor-name rows. */
@@ -143,7 +151,7 @@ fn main() {
     use gpu::gmcapi::ChipsetInfo;
     let mut c = bus::Chipset::new();
     let known = ChipsetInfo::from_pci(0x1043876110221450,2,0x104387611022790e,3,true);
-    assert_eq!((known.fhb_revision,known.chipset_revision),(2,3));
+    assert_eq!((known.fhb_revision,known.chipset_revision),(2,0));
     println!("flags {} {}",known.chipset,known.flags);
     let vendors: &[u16] = &VENDOR_IDS;
     for i in 0..34 {
@@ -192,7 +200,7 @@ void pci_dev_put(struct pci_dev *);
         subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror',f'-I{t}',f'-I{r}/kernel-open/nvidia',str(r/'tools/chipset_pci_fixture.c'),'-o',str(t/'collector')],check=True)
         pci=subprocess.check_output([str(t/'collector')],text=True).strip()
     sources=[Path(__file__).resolve(),r/'tools/chipset_pci_fixture.c',r/'kernel-open/nvidia/chipset_info.h',r/'src/common/abi/src/lib.rs',r/'src/nvidia/src/rmapi/status.rs',r/'src/nvidia/src/rmapi/providers/kernel_bus.rs',r/'src/nvidia/src/gpu/gmcapi.rs',*[n/x for x in paths]]
-    a.output.write_text(json.dumps(dict(passed=True,abi=abi,abi_fields=len(abi),query_cases=34,vendor_names=len(ids)-1,pci_fixture=pci,reference=original,candidate=candidate,sources=[dict(path=str(f),sha256=hashlib.sha256(f.read_bytes()).hexdigest()) for f in sources],scope='Published AMD setup, string and root-query handler extraction with property/lock shims; actual Rust formatter and C PCI collector. No closed-firmware consumer, actual kernel PCI enumeration or hardware effect tested.'),indent=2)+'\n')
+    a.output.write_text(json.dumps(dict(passed=True,abi=abi,abi_fields=len(abi),query_cases=34,vendor_names=len(ids)-1,pci_fixture=pci,reference=original,candidate=candidate,sources=[dict(path=str(f),sha256=hashlib.sha256(f.read_bytes()).hexdigest()) for f in sources],scope='Published AMD setup, known-chipset ID copy, string and root-query handler extraction with property/lock shims; actual Rust formatter and C PCI collector. No closed-firmware consumer, actual kernel PCI enumeration or hardware effect tested.'),indent=2)+'\n')
     print(f'Matched {len(abi)} chipset ABI values and 34 byte-exact query cases; {pci}')
 
 

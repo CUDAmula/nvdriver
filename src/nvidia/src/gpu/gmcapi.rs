@@ -339,7 +339,7 @@ impl ChipsetInfo {
         host: u64,
         host_revision: u32,
         chipset: u64,
-        chipset_revision: u32,
+        _chipset_revision: u32,
         config_accessible: bool,
     ) -> Self {
         let amd_x370 = chipset as u32 == 0x1022_790e;
@@ -350,7 +350,11 @@ impl ChipsetInfo {
             fhb_businfo: host,
             chipset_businfo: chipset,
             fhb_revision: host_revision,
-            chipset_revision,
+            // The PCI collector retains the actual revision. Published R620
+            // clFindFHBAndGetChipsetInfoIndex copies only the chipset IDs into
+            // the zero-initialized OBJCL; clSyncWithGsp therefore sends zero
+            // here. The first host bridge revision is copied independently.
+            chipset_revision: 0,
             chipset: if amd_x370 { 0x1043 } else { 0x1000 },
         }
     }

@@ -5270,7 +5270,7 @@ fn chipset_workaround_requires_exact_vendor_and_device() {
     assert_eq!(known.flags, 1 | (1 << 7) | (1 << 32) | (1 << 37));
     assert_eq!(
         (known.chipset, known.fhb_revision, known.chipset_revision),
-        (0x1043, 2, 3)
+        (0x1043, 2, 0)
     );
     for ids in [u64::MAX, 0x8086_790e, 0x1022_1450] {
         let other = ChipsetInfo::from_pci(u64::MAX, 0, ids, 0, false);
