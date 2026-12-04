@@ -1,6 +1,6 @@
 //! GMCAPI framing and the NVKV system-info encoder for the R620 boot path.
 //!
-//! NVIDIA 620.73.04 source read directly (not decompiled):
+//! NVIDIA 620.73.04 and 620.85.02 source read directly (not decompiled):
 //! - `interface/gmcapi/gmcapi_base.h`: the 40-byte `GMCAPI_HEADER` — `command` at 0, `size` at 4,
 //!   `sequence` at 8, the request/response union at 16, `reserved[5]` at 20, `data` at 40; the
 //!   `0xFFFFFF` command-id mask and the `0x01000000` response flag.
@@ -8,7 +8,7 @@
 //!   (`command`, `size = inParamSize`, `sequence`, `request.max_response_size`) and sends it as
 //!   `NVDM_TYPE_GMCAPI` (0x26), payload directly after the header.
 //! - `inc/libraries/nvkv/nvkv.h`: the key/value instruction format and its encoding helpers.
-//! - `interface/gmcapi/gmcapi_system_info.h`: the `NVGMC_SI_*` keys.
+//! - `interface/gmcapi/gmcapi_system_info{,_unstable}.h`: the `NVGMC_SI_*` keys.
 //! - `src/kernel/gpu/gsp/kernel_gsp.c` `_kgspEncodeSystemInfo` / `kgspSendInitRpcs_IMPL`: which keys
 //!   in which order, and `GMCAPI_CMD_GSP_INIT` carrying `sizeof(NvU64) * count` bytes of them.
 //!
@@ -68,12 +68,28 @@ pub mod si_key {
     pub const PCI_REVISION_ID: u16 = 0x0003;
     pub const PCI_CONFIG_MIRROR_BASE: u16 = 0x0010;
     pub const PCI_CONFIG_MIRROR_SIZE: u16 = 0x0011;
+    pub const PCIE_ATOMICS_CPL_DEV_CAP_MASK: u16 = 0x0020;
+    pub const CHIPSET: u16 = 0x0030;
+    pub const CHIPSET_L1SS_ENABLE: u16 = 0x0031;
+    pub const HYPERVISOR_TYPE: u16 = 0x0040;
+    pub const PCIE_POWER_CONTROL_VALUE: u16 = 0x0050;
+    pub const GRID_BUILD_CSP: u16 = 0x0060;
     pub const HOST_ARCH: u16 = 0x0070;
     pub const HOST_OS_TYPE: u16 = 0x0071;
     pub const HOST_PAGE_SIZE: u16 = 0x0078;
+    pub const VF_TOTAL_VFS: u16 = 0x0080;
+    pub const FHB_BUSINFO_REVISION_ID: u16 = 0x0090;
     pub const DEFAULT_TIMEOUT_US_VGPU: u16 = 0x00a0;
     pub const DEFAULT_TIMEOUT_US_GRAPHICS_MODE: u16 = 0x00a1;
     pub const DEFAULT_TIMEOUT_US_COMPUTE_MODE: u16 = 0x00a2;
+    pub const ACPI_DOD_STATUS: u16 = 0x0200;
+    pub const ACPI_DOD_ACPI_IDS: u16 = 0x0210;
+    pub const ACPI_JT_STATUS: u16 = 0x0220;
+    pub const ACPI_MUX_TABLE_LEN: u16 = 0x0230;
+    pub const ACPI_MUX_MODE_ACPI_ID: u16 = 0x0240;
+    pub const ACPI_MUX_PART_ACPI_ID: u16 = 0x0250;
+    pub const ACPI_MUX_STATE_ACPI_ID: u16 = 0x0260;
+    pub const ACPI_CAPS_STATUS: u16 = 0x0270;
     pub const PCIE_FLAGS: u16 = 0x1000;
     pub const PLATFORM_FLAGS: u16 = 0x1001;
     pub const FEATURE_FLAGS: u16 = 0x1002;
@@ -83,12 +99,24 @@ pub mod si_key {
     pub const GPU_PHYS_INST_ADDR: u16 = 0x1012;
     pub const GPU_PHYS_IO_ADDR: u16 = 0x1013;
     pub const NV_DOMAIN_BUS_DEVICE_FUNC: u16 = 0x1020;
+    pub const SIM_ACCESS_BUF_PHYS_ADDR: u16 = 0x1021;
+    pub const NOTIFY_OP_SHARED_SURF_PHYS_ADDR: u16 = 0x1022;
+    pub const PCIE_ATOMICS_OP_MASK: u16 = 0x1030;
     pub const CONSOLE_MEM_SIZE: u16 = 0x1031;
     pub const MAX_USER_VA: u16 = 0x1032;
+    // gmcapi_system_info_unstable.h, not the stable system-info header.
+    pub const CL_FLAGS: u16 = 0x1033;
+    pub const SYS_TIMER_OFFSET_NS: u16 = 0x1040;
+    pub const VF_FIRST_BAR0_ADDRESS: u16 = 0x1050;
+    pub const FHB_BUSINFO: u16 = 0x1090;
     pub const KERNEL_DRIVER_NAME: u16 = 0x1100;
     pub const KERNEL_DRIVER_VERSION_STRING: u16 = 0x1101;
     pub const KERNEL_DRIVER_CHANGELIST: u16 = 0x1102;
     pub const UNSTABLE_INTERFACE_SUPPORT: u16 = 0x1110;
+    pub const REGKEY_NAME: u16 = 0x3070;
+    pub const REGKEY_VALUE_U32: u16 = 0x3071;
+    pub const REGKEY_VALUE_STRING: u16 = 0x3072;
+    pub const REGKEY_VALUE_BINARY: u16 = 0x3073;
 }
 
 /// `NVGMC_SI_HOST_ARCH_*`.
@@ -213,7 +241,14 @@ impl<'a> Nvkv<'a> {
 
     /// `nvkvSetSeq32_*`: sequential keys (stride 1) with 32-bit values, packed two per word.
     pub fn seq32(&mut self, key: u16, values: &[u32]) {
-        self.put(instruction(NVKV_OPCODE_SEQ32, key, values.len() as u64));
+        self.seq32_at(key, 0, values);
+    }
+
+    // The caller validates index <= 0xfff before encoding indexed ACPI MUX entries.
+    fn seq32_at(&mut self, key: u16, index: u16, values: &[u32]) {
+        self.put(
+            instruction(NVKV_OPCODE_SEQ32, key, values.len() as u64) | (u64::from(index) << 16),
+        );
         let mut i = 0;
         while i < values.len() {
             let lo = u64::from(values[i]);
@@ -240,6 +275,18 @@ impl<'a> Nvkv<'a> {
             let hi = values.get(i + 1).copied().map_or(0, u64::from);
             self.put(lo | (hi << 32));
             i += 2;
+        }
+    }
+
+    /// `nvkvSetArray8`: exact bytes, including embedded NULs, with zero word padding.
+    pub fn array8(&mut self, key: u16, bytes: &[u8]) {
+        self.put(instruction(NVKV_OPCODE_ARRAY8, key, bytes.len() as u64));
+        for chunk in bytes.chunks(8) {
+            let mut word = 0u64;
+            for (i, byte) in chunk.iter().enumerate() {
+                word |= u64::from(*byte) << (i * 8);
+            }
+            self.put(word);
         }
     }
 
@@ -272,7 +319,53 @@ impl<'a> Nvkv<'a> {
     }
 }
 
-/// Everything `_kgspEncodeSystemInfo` takes from GPU/RM state that this driver knows at boot.
+/// Host chipset values returned by `clSyncWithGsp`; `chipset` is not the GPU chip ID.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChipsetInfo {
+    pub flags: u64,
+    /// device | vendor << 16 | subdevice << 32 | subvendor << 48.
+    pub fhb_businfo: u64,
+    pub chipset_businfo: u64,
+    pub fhb_revision: u32,
+    pub chipset_revision: u32,
+    pub chipset: u32,
+}
+
+/// Each MUX tuple is (ACPI ID, mode, NV_STATUS). Array position is the NVKV index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AcpiMuxEntry {
+    pub mode: [u32; 3],
+    pub part: [u32; 3],
+    pub state: [u32; 3],
+}
+
+/// Present only when the cached ACPI data is valid. GSP treats *any* ACPI key as validity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AcpiInfo<'a> {
+    pub dod_status: u32,
+    pub dod_ids: &'a [u32],
+    /// status, caps, revision, SBIOS caps.
+    pub jt: [u32; 4],
+    pub mux: &'a [AcpiMuxEntry],
+    /// status, Optimus caps.
+    pub caps: [u32; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistryValue<'a> {
+    Dword(u32),
+    String(&'a [u8]),
+    Binary(&'a [u8]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegistryEntry<'a> {
+    pub name: &'a [u8],
+    pub value: RegistryValue<'a>,
+}
+
+/// Inputs to NVIDIA 620.85.02 `_kgspEncodeSystemInfo`. Callers must obtain the actual
+/// platform values; a default/zero-filled value is not evidence of hardware support.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SystemInfo<'a> {
     pub pci_device_id: u32,
@@ -282,19 +375,37 @@ pub struct SystemInfo<'a> {
     pub gpu_phys_fb_addr: u64,
     pub gpu_phys_inst_addr: u64,
     pub gpu_phys_io_addr: u64,
-    /// `domain << 16 | bus << 8 | device << 3 | function`, as `nvDomainBusDeviceFunc`.
+    /// RM's `nvDomainBusDeviceFunc` encoding, passed through without repacking.
     pub domain_bus_device_func: u64,
     pub host_arch: u32,
     pub host_os_type: u32,
     /// `kbifGetPciConfigSpacePriMirror`; absent on Blackwell+ (`NV_ERR_NO_SUCH_DOMAIN`), which is
-    /// why the closed driver still emits the keys with zeros.
+    /// why the closed driver still emits the keys with zeros. This hardware encoder assumes
+    /// KernelBif is present (as on the target Turing/Ampere devices); None means no mirror.
     pub pci_config_mirror: Option<(u32, u32)>,
+    pub chipset_l1ss_enable: u32,
+    pub pcie_power_control_value: u32,
+    pub pf0_device_control2_reg: u32,
+    pub pcie_link_cap: u32,
+    pub pcie_atomics_op_mask: u64,
+    pub pcie_atomics_cpl_dev_cap_mask: u32,
+    pub sim_access_buf_phys_addr: Option<u64>,
+    pub notify_op_shared_surf_phys_addr: Option<u64>,
     pub console_mem_size: u64,
     pub max_user_va: u64,
+    pub chipset: Option<ChipsetInfo>,
     pub host_page_size: u32,
     pub timeout_us_vgpu: u32,
     pub timeout_us_graphics_mode: u32,
     pub timeout_us_compute_mode: u32,
+    pub acpi: Option<AcpiInfo<'a>>,
+    pub hypervisor_type: u32,
+    pub virtual_config_bits: u32,
+    pub vf_total_vfs: u32,
+    pub vf_first_vf_offset: u32,
+    pub vf_first_bar_addresses: [u64; 3],
+    pub sys_timer_offset_ns: u64,
+    pub grid_build_csp: u32,
     pub pcie_flags: u64,
     pub platform_flags: u64,
     pub feature_flags: u64,
@@ -302,13 +413,32 @@ pub struct SystemInfo<'a> {
     pub driver_name: &'a [u8],
     pub driver_version: &'a [u8],
     pub driver_changelist: u32,
+    pub registry: &'a [RegistryEntry<'a>],
 }
 
 /// `_kgspEncodeSystemInfo`: emits the keys in the closed driver's order and returns the word count.
 ///
-/// A count greater than `out.len()` means the caller's buffer was too small
-/// (`NV_ERR_BUFFER_TOO_SMALL` in the original).
-pub fn encode_system_info(si: &SystemInfo<'_>, out: &mut [u64]) -> usize {
+/// Rejects unrepresentable indices, unsupported registry sizes and short buffers.
+/// An error may leave partial bytes in `out`; they must never be sent to firmware.
+pub fn encode_system_info(si: &SystemInfo<'_>, out: &mut [u64]) -> Result<usize> {
+    if si.acpi.is_some_and(|acpi| acpi.mux.len() > 4096) {
+        return Err(Error::BadLayout);
+    }
+    for entry in si.registry {
+        let name_len = entry
+            .name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(entry.name.len());
+        if name_len == 0 || name_len >= 256 {
+            return Err(Error::BadLayout);
+        }
+        // NVIDIA skips >4096-byte binary keys. Refuse instead of silently dropping
+        // caller-requested configuration. Empty binary/string entries are skipped below.
+        if matches!(entry.value, RegistryValue::Binary(value) if value.len() > 4096) {
+            return Err(Error::BadLayout);
+        }
+    }
     let mut kv = Nvkv::new(out);
 
     kv.seq32(
@@ -332,10 +462,42 @@ pub fn encode_system_info(si: &SystemInfo<'_>, out: &mut [u64]) -> usize {
     kv.imm32(si_key::HOST_OS_TYPE, si.host_os_type);
     let (mirror_base, mirror_size) = si.pci_config_mirror.unwrap_or((0, 0));
     kv.seq32(si_key::PCI_CONFIG_MIRROR_BASE, &[mirror_base, mirror_size]);
+    kv.imm32(si_key::CHIPSET_L1SS_ENABLE, si.chipset_l1ss_enable);
+    kv.seq32(
+        si_key::PCIE_POWER_CONTROL_VALUE,
+        &[
+            si.pcie_power_control_value,
+            si.pf0_device_control2_reg,
+            si.pcie_link_cap,
+        ],
+    );
+    kv.seq64(si_key::PCIE_ATOMICS_OP_MASK, &[si.pcie_atomics_op_mask]);
+    kv.imm32(
+        si_key::PCIE_ATOMICS_CPL_DEV_CAP_MASK,
+        si.pcie_atomics_cpl_dev_cap_mask,
+    );
+    if let Some(addr) = si.sim_access_buf_phys_addr {
+        kv.seq64(si_key::SIM_ACCESS_BUF_PHYS_ADDR, &[addr]);
+    }
+    if let Some(addr) = si.notify_op_shared_surf_phys_addr {
+        kv.seq64(si_key::NOTIFY_OP_SHARED_SURF_PHYS_ADDR, &[addr]);
+    }
     kv.seq64(
         si_key::CONSOLE_MEM_SIZE,
         &[si.console_mem_size, si.max_user_va],
     );
+    if let Some(chipset) = si.chipset {
+        kv.seq64(si_key::CL_FLAGS, &[chipset.flags]);
+        kv.seq64(
+            si_key::FHB_BUSINFO,
+            &[chipset.fhb_businfo, chipset.chipset_businfo],
+        );
+        kv.seq32(
+            si_key::FHB_BUSINFO_REVISION_ID,
+            &[chipset.fhb_revision, chipset.chipset_revision],
+        );
+        kv.imm32(si_key::CHIPSET, chipset.chipset);
+    }
     kv.imm32(si_key::HOST_PAGE_SIZE, si.host_page_size);
     kv.seq32(
         si_key::DEFAULT_TIMEOUT_US_VGPU,
@@ -345,6 +507,29 @@ pub fn encode_system_info(si: &SystemInfo<'_>, out: &mut [u64]) -> usize {
             si.timeout_us_compute_mode,
         ],
     );
+    if let Some(acpi) = si.acpi {
+        kv.imm32(si_key::ACPI_DOD_STATUS, acpi.dod_status);
+        kv.array32(si_key::ACPI_DOD_ACPI_IDS, acpi.dod_ids);
+        kv.seq32(si_key::ACPI_JT_STATUS, &acpi.jt);
+        kv.imm32(si_key::ACPI_MUX_TABLE_LEN, acpi.mux.len() as u32);
+        for (index, mux) in acpi.mux.iter().enumerate() {
+            kv.seq32_at(si_key::ACPI_MUX_MODE_ACPI_ID, index as u16, &mux.mode);
+            kv.seq32_at(si_key::ACPI_MUX_PART_ACPI_ID, index as u16, &mux.part);
+            kv.seq32_at(si_key::ACPI_MUX_STATE_ACPI_ID, index as u16, &mux.state);
+        }
+        kv.seq32(si_key::ACPI_CAPS_STATUS, &acpi.caps);
+    }
+    kv.seq32(
+        si_key::HYPERVISOR_TYPE,
+        &[si.hypervisor_type, si.virtual_config_bits],
+    );
+    kv.seq32(
+        si_key::VF_TOTAL_VFS,
+        &[si.vf_total_vfs, si.vf_first_vf_offset],
+    );
+    kv.seq64(si_key::VF_FIRST_BAR0_ADDRESS, &si.vf_first_bar_addresses);
+    kv.seq64(si_key::SYS_TIMER_OFFSET_NS, &[si.sys_timer_offset_ns]);
+    kv.imm32(si_key::GRID_BUILD_CSP, si.grid_build_csp);
     kv.seq64(
         si_key::PCIE_FLAGS,
         &[
@@ -362,7 +547,25 @@ pub fn encode_system_info(si: &SystemInfo<'_>, out: &mut [u64]) -> usize {
         UNSTABLE_INTERFACE_RPC | UNSTABLE_INTERFACE_EVENTS,
     );
 
-    kv.len()
+    for entry in si.registry {
+        if matches!(
+            entry.value,
+            RegistryValue::Binary([]) | RegistryValue::String([])
+        ) {
+            continue;
+        }
+        kv.string8(si_key::REGKEY_NAME, entry.name);
+        match entry.value {
+            RegistryValue::Dword(value) => kv.imm32(si_key::REGKEY_VALUE_U32, value),
+            RegistryValue::String(value) => kv.string8(si_key::REGKEY_VALUE_STRING, value),
+            RegistryValue::Binary(value) => kv.array8(si_key::REGKEY_VALUE_BINARY, value),
+        }
+    }
+    if kv.len() > kv.out.len() {
+        Err(Error::Truncated)
+    } else {
+        Ok(kv.len())
+    }
 }
 
 /// Writes a `GMCAPI_HEADER` followed by `payload` words, returning the byte length written.
@@ -970,9 +1173,248 @@ mod tests {
             feature_flags: 0,
             vf_flags: 0,
             driver_name: b"NVRM",
-            driver_version: b"620.73.04",
+            driver_version: b"620.85.02",
             driver_changelist: 0,
+            ..Default::default()
         }
+    }
+
+    // Generated independently using NVIDIA's C NVKV helpers. The corresponding
+    // tools/verify_gmcapi_system_info.py recompiles the C source and checks this vector.
+    const NVIDIA_SYSTEM_INFO_WORDS: [u64; 105] = [
+        0x0000000310000001,
+        0x0000000000002d83,
+        0x00000000000000a1,
+        0x0000000420001010,
+        0x000000007a000000,
+        0x0000030000000000,
+        0x0000000000020000,
+        0x0000000000001000,
+        0x0000000120001020,
+        0x0000000000007a00,
+        0x0000000100000070,
+        0x0000000100000071,
+        0x0000000210000010,
+        0x0000000000000000,
+        0x0000001100000031,
+        0x0000000310000050,
+        0x0000001300000012,
+        0x0000000000000014,
+        0x0000000120001030,
+        0x1122334455667788,
+        0x0000001500000020,
+        0x0000000120001021,
+        0x0000000012340000,
+        0x0000000120001022,
+        0x0000000056780000,
+        0x0000000220001031,
+        0x0000000000100000,
+        0x00007ffffffff000,
+        0x0000000120001033,
+        0x0000000100000005,
+        0x0000000220001090,
+        0x123456789abcdef0,
+        0xfedcba9876543210,
+        0x0000000210000090,
+        0x0000000800000007,
+        0x0000000900000030,
+        0x0000100000000078,
+        0x00000003100000a0,
+        0x01e84800003d0900,
+        0x0000000001e84800,
+        0x0000005600000200,
+        0x0000000340000210,
+        0x0000020000000100,
+        0x0000000000000300,
+        0x0000000410000220,
+        0x0000000200000001,
+        0x0000000400000003,
+        0x0000000200000230,
+        0x0000000310000240,
+        0x0000000200000001,
+        0x0000000000000003,
+        0x0000000310000250,
+        0x0000000500000004,
+        0x0000000000000006,
+        0x0000000310000260,
+        0x0000000800000007,
+        0x0000000000000009,
+        0x0000000310010240,
+        0x0000000c0000000b,
+        0x000000000000000d,
+        0x0000000310010250,
+        0x0000000f0000000e,
+        0x0000000000000010,
+        0x0000000310010260,
+        0x0000001200000011,
+        0x0000000000000013,
+        0x0000000210000270,
+        0x0000003100000030,
+        0x0000000210000040,
+        0x0000000300000002,
+        0x0000000210000080,
+        0x0000000500000004,
+        0x0000000320001050,
+        0x0000000100000001,
+        0x0000000200000002,
+        0x0000000300000003,
+        0x0000000120001040,
+        0x0000000123456789,
+        0x0000000600000060,
+        0x0000000420001000,
+        0x0000000000000002,
+        0x0000000000000004,
+        0x0000000000000000,
+        0x0000000000000000,
+        0x0000000530001100,
+        0x000000004d52564e,
+        0x0000000a30001101,
+        0x302e35382e303236,
+        0x0000000000000032,
+        0x0000000000001102,
+        0x0000000300001110,
+        0x0000001330003070,
+        0x7261426e79444d52,
+        0x62616e4550325031,
+        0x000000000000656c,
+        0x0000000100003071,
+        0x0000000530003070,
+        0x0000000074786554,
+        0x0000000430003072,
+        0x0000000000636261,
+        0x0000000530003070,
+        0x00000000626f6c42,
+        0x0000000930003073,
+        0x8877665544330011,
+        0x0000000000000099,
+    ];
+
+    #[test]
+    fn complete_system_info_matches_nvidia_c_fixture() {
+        let mux = [
+            AcpiMuxEntry {
+                mode: [1, 2, 3],
+                part: [4, 5, 6],
+                state: [7, 8, 9],
+            },
+            AcpiMuxEntry {
+                mode: [11, 12, 13],
+                part: [14, 15, 16],
+                state: [17, 18, 19],
+            },
+        ];
+        let registry = [
+            RegistryEntry {
+                name: b"RMDynBar1P2PEnable",
+                value: RegistryValue::Dword(1),
+            },
+            RegistryEntry {
+                name: b"Text",
+                value: RegistryValue::String(b"abc\0ignored"),
+            },
+            RegistryEntry {
+                name: b"Blob",
+                value: RegistryValue::Binary(&[0x11, 0, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99]),
+            },
+        ];
+        let si = SystemInfo {
+            chipset_l1ss_enable: 0x11,
+            pcie_power_control_value: 0x12,
+            pf0_device_control2_reg: 0x13,
+            pcie_link_cap: 0x14,
+            pcie_atomics_op_mask: 0x1122_3344_5566_7788,
+            pcie_atomics_cpl_dev_cap_mask: 0x15,
+            sim_access_buf_phys_addr: Some(0x1234_0000),
+            notify_op_shared_surf_phys_addr: Some(0x5678_0000),
+            chipset: Some(ChipsetInfo {
+                flags: 0x1_0000_0005,
+                fhb_businfo: 0x1234_5678_9abc_def0,
+                chipset_businfo: 0xfedc_ba98_7654_3210,
+                fhb_revision: 7,
+                chipset_revision: 8,
+                chipset: 9,
+            }),
+            acpi: Some(AcpiInfo {
+                dod_status: 0x56,
+                dod_ids: &[0x100, 0x200, 0x300],
+                jt: [1, 2, 3, 4],
+                mux: &mux,
+                caps: [0x30, 0x31],
+            }),
+            hypervisor_type: 2,
+            virtual_config_bits: 3,
+            vf_total_vfs: 4,
+            vf_first_vf_offset: 5,
+            vf_first_bar_addresses: [0x1_0000_0001, 0x2_0000_0002, 0x3_0000_0003],
+            sys_timer_offset_ns: 0x1_2345_6789,
+            grid_build_csp: 6,
+            registry: &registry,
+            ..sample_si()
+        };
+        let mut words = [u64::MAX; 256];
+        let n = encode_system_info(&si, &mut words).unwrap();
+        assert_eq!(&words[..n], &NVIDIA_SYSTEM_INFO_WORDS);
+        // A short request must fail, even when only the last registry byte is missing.
+        for limit in 0..n {
+            assert_eq!(
+                encode_system_info(&si, &mut words[..limit]),
+                Err(Error::Truncated)
+            );
+        }
+        assert_eq!(encode_system_info(&si, &mut words[..n]), Ok(n));
+        assert_eq!(&words[..n], &NVIDIA_SYSTEM_INFO_WORDS);
+    }
+
+    #[test]
+    fn system_info_omits_invalid_acpi_and_rejects_unrepresentable_inputs() {
+        let mut words = [0u64; 1024];
+        let mut si = sample_si();
+        let baseline = encode_system_info(&si, &mut words).unwrap();
+        decode(&words[..baseline], |key, _, _| {
+            assert!(!(0x0200..=0x0271).contains(&key));
+            assert_ne!(key, si_key::CL_FLAGS);
+        })
+        .unwrap();
+        let too_many_mux_entries = [AcpiMuxEntry::default(); 4097];
+        si.acpi = Some(AcpiInfo {
+            mux: &too_many_mux_entries,
+            ..Default::default()
+        });
+        assert_eq!(encode_system_info(&si, &mut words), Err(Error::BadLayout));
+        let oversized_binary = [0u8; 4097];
+        let cases = [
+            (
+                b"empty".as_slice(),
+                RegistryValue::Binary(&[]),
+                Ok(baseline),
+            ),
+            (b"empty", RegistryValue::String(&[]), Ok(baseline)),
+            (b"", RegistryValue::Dword(0), Err(Error::BadLayout)),
+            (&[b'x'; 256], RegistryValue::Dword(0), Err(Error::BadLayout)),
+            (
+                b"Blob",
+                RegistryValue::Binary(&oversized_binary),
+                Err(Error::BadLayout),
+            ),
+        ];
+        for (name, value, expected) in cases {
+            let entries = [RegistryEntry { name, value }];
+            let request = SystemInfo {
+                registry: &entries,
+                ..sample_si()
+            };
+            assert_eq!(encode_system_info(&request, &mut words), expected);
+        }
+        // Names include a required terminator in the 256-byte wire limit.
+        let entries = [RegistryEntry {
+            name: &[b'x'; 255],
+            value: RegistryValue::Binary(&oversized_binary[..4096]),
+        }];
+        let request = SystemInfo {
+            registry: &entries,
+            ..sample_si()
+        };
+        assert!(encode_system_info(&request, &mut words).is_ok());
     }
 
     #[test]
@@ -1026,7 +1468,7 @@ mod tests {
     #[test]
     fn a_full_request_is_header_plus_payload() {
         let mut words = [0u64; SYSTEM_INFO_MAX_WORDS];
-        let n = encode_system_info(&sample_si(), &mut words);
+        let n = encode_system_info(&sample_si(), &mut words).unwrap();
         assert!(n < SYSTEM_INFO_MAX_WORDS);
         let mut msg = [0u8; 1024];
         let len = write_message(
@@ -1061,8 +1503,8 @@ mod tests {
     #[test]
     fn system_info_keys_follow_the_closed_driver_order() {
         let mut words = [0u64; SYSTEM_INFO_MAX_WORDS];
-        let n = encode_system_info(&sample_si(), &mut words);
-        assert_eq!(n, 33);
+        let n = encode_system_info(&sample_si(), &mut words).unwrap();
+        assert_eq!(n, 51);
         // PCI ids, then the four GPU physical addresses, then the domain/bus/device/function.
         assert_eq!(
             words[0],
@@ -1285,8 +1727,10 @@ mod tests {
     #[test]
     fn overflow_is_reported_not_hidden() {
         let mut words = [0u64; 2];
-        let n = encode_system_info(&sample_si(), &mut words);
-        assert!(n > words.len(), "count past the limit must be visible");
+        assert_eq!(
+            encode_system_info(&sample_si(), &mut words),
+            Err(Error::Truncated)
+        );
     }
 
     #[test]
