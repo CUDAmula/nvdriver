@@ -129,6 +129,18 @@ pub fn parse_event(message: Received<'_>, turing: bool) -> Result<Event<'_>> {
 pub trait BootIo: RegisterIo {
     fn now_us(&self) -> u64;
     fn delay_us(&mut self, us: u32);
+    /// Optional diagnostic observation. It cannot change the execution result;
+    /// implementors must retain failures as evidence, without device writes.
+    fn checkpoint(&mut self, _point: Checkpoint) {}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checkpoint {
+    FalconReset,
+    FalconHalted,
+    ApertureRestored,
+    RiscvReset,
+    RiscvResumed,
 }
 
 const GSP: u32 = 0x110000;
@@ -234,6 +246,7 @@ impl<T: BootIo> Executor<'_, T> {
     }
     fn resume(&mut self, libos: u64, app_version: u32) -> core::result::Result<(), NvStatus> {
         self.reset(true)?;
+        self.io.checkpoint(Checkpoint::RiscvReset);
         self.write(GSP + 0x40, libos as u32)?;
         self.write(GSP + 0x44, (libos >> 32) as u32)?;
         self.start(SEC2)?;
@@ -250,6 +263,7 @@ impl<T: BootIo> Executor<'_, T> {
         if self.read(GSP + reg)? & mask == 0 {
             return Err(IO_ERROR);
         }
+        self.io.checkpoint(Checkpoint::RiscvResumed);
         Ok(())
     }
 }
@@ -289,6 +303,7 @@ pub fn execute(
     let mut e = Executor { io, turing };
     e.poll(GSP + 0x40, 0x80000000, 0x80000000, WAIT_US)?;
     e.reset(false)?;
+    e.io.checkpoint(Checkpoint::FalconReset);
     e.mask(GSP + 0x624, 0x80, 0x80)?;
     e.write(GSP + 0x10c, 0)?;
     let mut restore = None;
@@ -332,11 +347,13 @@ pub fn execute(
     e.write(GSP + 0x40, 0xfe)?; // FLCN_ERR_BINARY_NOT_STARTED
     e.start(GSP)?;
     e.poll(GSP + 0x100, 0x10, 0x10, WAIT_US)?;
+    e.io.checkpoint(Checkpoint::FalconHalted);
     // Match NVIDIA: the Falcon mailbox is firmware's result, preserved for
     // RISC-V. A host-side failure does not start SEC2 or synthesize success.
     if let Some((cfg, old)) = restore {
         e.write(cfg, old)?;
     }
+    e.io.checkpoint(Checkpoint::ApertureRestored);
     e.resume(libos, app_version)
 }
 
@@ -469,6 +486,7 @@ mod tests {
         fail: usize,
         stall: Option<u32>,
         writes: Vec<(u32, u32)>,
+        checkpoints: Vec<(Checkpoint, usize, usize)>,
     }
     impl RegisterIo for Io {
         fn read32(&mut self, r: u32) -> core::result::Result<u32, NvStatus> {
@@ -508,6 +526,10 @@ mod tests {
         }
         fn delay_us(&mut self, us: u32) {
             self.time += u64::from(us).max(100_000);
+        }
+        fn checkpoint(&mut self, point: Checkpoint) {
+            self.checkpoints
+                .push((point, self.count, self.writes.len()));
         }
     }
     fn run(io: &mut Io, turing: bool) -> core::result::Result<(), NvStatus> {
@@ -593,7 +615,45 @@ mod tests {
                     "turing={turing} call={fail}"
                 );
                 assert_eq!(broken.count, fail);
+                assert!(broken.checkpoints.iter().all(|&(_, count, _)| count < fail));
+                assert!(io.checkpoints.starts_with(&broken.checkpoints));
             }
+        }
+    }
+
+    #[test]
+    fn checkpoints_preserve_reset_loader_restore_resume_order() {
+        for turing in [true, false] {
+            let mut io = Io::default();
+            run(&mut io, turing).unwrap();
+            assert_eq!(
+                io.checkpoints.iter().map(|v| v.0).collect::<Vec<_>>(),
+                [
+                    Checkpoint::FalconReset,
+                    Checkpoint::FalconHalted,
+                    Checkpoint::ApertureRestored,
+                    Checkpoint::RiscvReset,
+                    Checkpoint::RiscvResumed,
+                ]
+            );
+            let end = |i: usize| io.checkpoints[i].2;
+            // First reset has completed, loader has not started yet.
+            assert!(!io.writes[..end(0)].iter().any(|&(r, _)| r == GSP + 0x130));
+            assert!(io.writes[end(0)..end(1)].contains(&(GSP + 0x130, 2)));
+            assert_eq!(
+                &io.writes[end(1)..end(2)],
+                if turing {
+                    &[(GSP + 0x610, 0xdead0003)][..]
+                } else {
+                    &[]
+                }
+            );
+            assert!(io.writes[end(2)..end(3)]
+                .iter()
+                .any(|&(r, _)| r == GSP + 0x3c0));
+            assert!(!io.writes[..end(3)].iter().any(|&(r, _)| r == SEC2 + 0x130));
+            assert!(io.writes[end(3)..end(4)].contains(&(SEC2 + 0x130, 2)));
+            assert_eq!(end(4), io.writes.len());
         }
     }
 

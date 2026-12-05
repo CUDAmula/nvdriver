@@ -2,6 +2,9 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 #[path = "bar_admission_core.rs"]
 mod bar_admission;
+mod gmcapi_boot {
+    pub const GENERIC_BYTES: usize = 112;
+}
 const EBUSY: i32 = -16;
 const ENODEV: i32 = -19;
 const EIO: i32 = -5;
@@ -61,6 +64,8 @@ struct Ga10xGsp {
     bar_before: bar_admission::Snapshot,
     bar_after: bar_admission::Snapshot,
     bar_startup: [BarStartupMark; BAR_STARTUP_PHASES],
+    gmc_init_observing: bool,
+    gmc_boot_request: GmcBootRequest,
     release: GspAbiVersion,
 }
 impl Ga10xGsp {
@@ -244,10 +249,62 @@ fn fresh() -> Ga10xGsp {
             started_ns: 0,
             finished_ns: 0,
         }),
+        gmc_init_observing: false,
+        gmc_boot_request: GmcBootRequest {
+            attempted: false,
+            command: 0,
+            sequence: 0,
+            payload_bytes: 0,
+            saved_bytes: 0,
+            payload: [0; 112],
+            captured_ns: 0,
+        },
         release: GspAbiVersion::R620,
     }
 }
 fn main() {
+    // Actual receipt method: no MMIO; original bytes retained once, including
+    // partial final log words and explicit oversized-payload truncation.
+    for size in [80, 81, 112, 113] {
+        let mut g = fresh();
+        g.bar_guard = true;
+        let payload: Vec<_> = (0..size).map(|i| i as u8).collect();
+        g.record_gmc_boot_request(0x10002, 7, &payload);
+        assert!(!g.gmc_boot_request.attempted);
+        g.gmc_init_observing = true;
+        g.admission_hold = true;
+        g.record_gmc_boot_request(0x10002, 7, &payload);
+        assert!(!g.gmc_boot_request.attempted);
+        g.admission_hold = false;
+        g.record_gmc_boot_request(0x10002, 7, &payload);
+        let m = &g.gmc_boot_request;
+        assert!(m.attempted);
+        assert_eq!(
+            (m.command, m.sequence, m.payload_bytes, m.saved_bytes),
+            (0x10002, 7, size, size.min(112))
+        );
+        assert_eq!(&m.payload[..m.saved_bytes], &payload[..m.saved_bytes]);
+        WORLD.with(|w| {
+            let w = w.borrow();
+            assert_eq!((w.mmio_reads, w.calls), (0, 0));
+            let mut logged = Vec::new();
+            for (label, v) in &w.notes {
+                if label.starts_with(b"GMC boot payload byte offset") {
+                    assert_eq!(v[0] as usize, logged.len());
+                    logged.extend(v[1].to_le_bytes());
+                    logged.extend(v[2].to_le_bytes());
+                    assert_eq!(v[3], 42);
+                }
+            }
+            assert_eq!(&logged[..m.saved_bytes], &payload[..m.saved_bytes]);
+            assert!(logged[m.saved_bytes..].iter().all(|&v| v == 0));
+            assert_eq!(w.notes[1].1[3], u64::from(size <= 112));
+        });
+        let before = WORLD.with(|w| w.borrow().notes.len());
+        g.record_gmc_boot_request(0x10003, 8, &[0; 80]);
+        assert_eq!(g.gmc_boot_request.sequence, 7);
+        assert_eq!(WORLD.with(|w| w.borrow().notes.len()), before);
+    }
     for raw in [0xf700_0000, 0xf600_0001, 0xf600_0004] {
         let mut g = fresh();
         g.bar_admission_before(g.release).unwrap();

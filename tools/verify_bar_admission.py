@@ -22,10 +22,11 @@ def main():
     parts=[]
     for pattern in [r'^struct BarReader[^\n]+;', r'^const BAR_STARTUP_PHASES:[^\n]+;',
                     r'^struct BarStartupMark \{.*?^\}',
+                    r'^struct GmcBootRequest \{.*?^\}',
                     r'^impl bar_admission::Reader for BarReader \{.*?^\}']:
         match=re.search(pattern,code,re.M|re.S); assert match,pattern;parts.append(match[0])
     methods=[]
-    for name in ['log_bar_snapshot','publish_tensor_rate','bar_admission_before','bar_admission_after','bar_startup_mark']:
+    for name in ['log_bar_snapshot','publish_tensor_rate','bar_admission_before','bar_admission_after','bar_startup_mark','record_gmc_boot_request']:
         match=re.search(r'^    fn '+name+r'\([^{}]*\{.*?^    \}',code,re.M|re.S)
         assert match,name;methods.append(match[0])
     parts.append('impl Ga10xGsp {\n'+'\n'.join(methods)+'\n}')
@@ -47,6 +48,14 @@ def main():
     assert [boot.index(x) for x in points] == sorted(boot.index(x) for x in points)
     assert early < public.index('g.bar_startup_mark(0)') < public.index('nv_rs_pci_widen_dma(')
     assert public.index('g.init()') < public.index('g.bar_startup_mark(1)') < public.index('g.boot()')
+    init=re.search(r'^    fn gmc_init\([^{}]*\{.*?^    \}',code,re.M|re.S)[0]
+    points=['self.gmc_system_info(words)?','self.bar_startup_mark(8)',
+            'self.gmc_init_observing = true','self.gmc_command(',
+            'self.gmc_init_observing = false','let received = received?']
+    assert [init.index(x) for x in points] == sorted(init.index(x) for x in points)
+    event=re.search(r'^    fn gmc_event\([^{}]*\{.*?^    \}',code,re.M|re.S)[0]
+    assert event.index('self.record_gmc_boot_request(') < event.index('self.bar_startup_mark(9)') < event.index('gmcapi_boot::execute(')
+    assert '&mut GmcBootIo(self)' in event
     native=root/'src/nvidia/kernel/ga10x.rs'; nc=native.read_text()
     assert nc.index('match ga10x_gsp::boot(pci, runtime_instance as u32, epoch)') < nc.index('if let Err(e) = g.boot_rm()')
     with tempfile.TemporaryDirectory(prefix='bar-admission-') as td:

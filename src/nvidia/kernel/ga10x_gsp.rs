@@ -122,6 +122,38 @@ impl gmcapi_boot::BootIo for PciRegIo {
     }
 }
 
+/// Boot execution keeps the same checked PCI adapter. Diagnostic checkpoints
+/// use the already-admitted mapping and never return an execution status.
+struct GmcBootIo<'a>(&'a mut Ga10xGsp);
+impl nv_rs_core::gpu::registers::RegisterIo for GmcBootIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        nv_rs_core::gpu::registers::RegisterIo::read32(&mut PciRegIo(self.0.pci), offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        nv_rs_core::gpu::registers::RegisterIo::write32(&mut PciRegIo(self.0.pci), offset, value)
+    }
+}
+impl gmcapi_boot::BootIo for GmcBootIo<'_> {
+    fn now_us(&self) -> u64 {
+        now_ns() / 1000
+    }
+    fn delay_us(&mut self, us: u32) {
+        unsafe { nv_rs_os_sleep_us(us) };
+    }
+    fn checkpoint(&mut self, point: gmcapi_boot::Checkpoint) {
+        if self.0.gmc_init_observing {
+            let phase = match point {
+                gmcapi_boot::Checkpoint::FalconReset => 10,
+                gmcapi_boot::Checkpoint::FalconHalted => 11,
+                gmcapi_boot::Checkpoint::ApertureRestored => 12,
+                gmcapi_boot::Checkpoint::RiscvReset => 13,
+                gmcapi_boot::Checkpoint::RiscvResumed => 14,
+            };
+            self.0.bar_startup_mark(phase);
+        }
+    }
+}
+
 pub(crate) const EIO: i32 = -5;
 pub(crate) const E2BIG: i32 = -7;
 pub(crate) const ENOMEM: i32 = -12;
@@ -187,8 +219,10 @@ struct BarReader(*mut c_void);
 // One-shot, heap-owned evidence. These observations never grant admission or
 // change boot/retirement policy. Phase numbers are a stable diagnostic ABI:
 // 0 preflight, 1 init, 2 pre-FWSEC, 3 FRTS, 4 RISC-V reset, 5 Booter Load,
-// 6 MSGQ linked, 7 GMC initialized. Only the prepared TU106/GA104 use them.
-const BAR_STARTUP_PHASES: usize = 8;
+// 6 MSGQ linked, 7 GMC initialized; 8 request encoded, 9 boot event received,
+// 10 Falcon reset, 11 Falcon halted, 12 aperture restored, 13 RISC-V reset,
+// 14 RISC-V resumed. Only the prepared TU106/GA104 use them.
+const BAR_STARTUP_PHASES: usize = 15;
 struct BarStartupMark {
     attempted: bool,
     snapshot: bar_admission::Snapshot,
@@ -199,6 +233,16 @@ struct BarStartupMark {
     config_after: u32,
     started_ns: u64,
     finished_ns: u64,
+}
+
+struct GmcBootRequest {
+    attempted: bool,
+    command: u32,
+    sequence: u64,
+    payload_bytes: usize,
+    saved_bytes: usize,
+    payload: [u8; gmcapi_boot::GENERIC_BYTES],
+    captured_ns: u64,
 }
 
 impl bar_admission::Reader for BarReader {
@@ -514,6 +558,8 @@ pub(crate) struct Ga10xGsp {
     bar_before: bar_admission::Snapshot,
     bar_after: bar_admission::Snapshot,
     bar_startup: [BarStartupMark; BAR_STARTUP_PHASES],
+    gmc_init_observing: bool,
+    gmc_boot_request: GmcBootRequest,
     /// Both firmware shutdown and PCI mastering/readback/drain were confirmed.
     dma_quiesced: bool,
     pub layout: fw::FbLayout,
@@ -2177,6 +2223,14 @@ impl Ga10xGsp {
             );
             match event {
                 gmcapi_boot::Event::Generic(_) | gmcapi_boot::Event::Hs(_) => {
+                    self.record_gmc_boot_request(
+                        message.command,
+                        message.sequence,
+                        message.payload,
+                    );
+                    if self.gmc_init_observing {
+                        self.bar_startup_mark(9);
+                    }
                     // Exact selected-release generic loader and descriptor appVersion.
                     let loader = include_bytes!("../src/gpu/ucode/620.85.02/falcon_bl_tu102.bin");
                     let desc: &[u8] = if self.turing() {
@@ -2185,11 +2239,13 @@ impl Ga10xGsp {
                         include_bytes!("../src/gpu/ucode/620.85.02/gsp_rm_boot_ga102.desc.bin")
                     };
                     let app_version = fw::rd32(desc, 28).map_err(fw_errno)?;
+                    let turing = self.turing();
+                    let libos = self.libos.addr();
                     gmcapi_boot::execute(
-                        &mut PciRegIo(self.pci),
-                        self.turing(),
+                        &mut GmcBootIo(self),
+                        turing,
                         event,
-                        self.libos.addr(),
+                        libos,
                         app_version,
                         &loader[..FALCON_BL_CODE_SIZE as usize],
                         FALCON_BL_START_TAG,
@@ -2910,7 +2966,11 @@ impl Ga10xGsp {
         };
         let n = self.gmc_system_info(words)?;
         let mut reply = Bytes::zeroed(gmcapi::STATIC_INFO_MAX_BYTES as usize)?;
-        let received = self.gmc_command(gmcapi::CMD_GSP_INIT, &words[..n], reply.get())?;
+        self.bar_startup_mark(8);
+        self.gmc_init_observing = true;
+        let received = self.gmc_command(gmcapi::CMD_GSP_INIT, &words[..n], reply.get());
+        self.gmc_init_observing = false;
+        let received = received?;
         if !received.is_multiple_of(8) {
             return Err(EIO);
         }
@@ -3308,6 +3368,62 @@ impl Ga10xGsp {
         result?;
         self.admission_hold = false;
         Ok(())
+    }
+
+    #[inline(never)]
+    fn record_gmc_boot_request(&mut self, command: u32, sequence: u64, payload: &[u8]) {
+        if !self.gmc_init_observing
+            || !self.bar_guard
+            || self.admission_hold
+            || self.gmc_boot_request.attempted
+        {
+            return;
+        }
+        let mark = &mut self.gmc_boot_request;
+        mark.attempted = true;
+        mark.command = command;
+        mark.sequence = sequence;
+        mark.payload_bytes = payload.len();
+        mark.saved_bytes = payload.len().min(mark.payload.len());
+        mark.captured_ns = now_ns();
+        for (to, from) in mark.payload[..mark.saved_bytes].iter_mut().zip(payload) {
+            *to = core::hint::black_box(*from);
+        }
+        note(
+            self.pci,
+            b"GMC boot request command, sequence, payload bytes, saved bytes\0",
+            u64::from(mark.command),
+            mark.sequence,
+            mark.payload_bytes as u64,
+            mark.saved_bytes as u64,
+        );
+        note(
+            self.pci,
+            b"GMC boot request epoch, instance, time, complete\0",
+            self.runtime_epoch,
+            u64::from(self.runtime_instance),
+            mark.captured_ns,
+            u64::from(mark.payload_bytes == mark.saved_bytes),
+        );
+        for offset in (0..mark.saved_bytes).step_by(16) {
+            let mut words = [0u64; 2];
+            for (i, word) in words.iter_mut().enumerate() {
+                for byte in 0..8 {
+                    let at = offset + i * 8 + byte;
+                    if at < mark.saved_bytes {
+                        *word |= u64::from(mark.payload[at]) << (byte * 8);
+                    }
+                }
+            }
+            note(
+                self.pci,
+                b"GMC boot payload byte offset, little-endian qword0, qword1, epoch\0",
+                offset as u64,
+                words[0],
+                words[1],
+                self.runtime_epoch,
+            );
+        }
     }
 
     #[inline(never)]
