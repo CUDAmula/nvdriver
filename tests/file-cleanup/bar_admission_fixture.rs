@@ -101,6 +101,7 @@ struct World {
     unstable_mirror: bool,
     mirror_value: u32,
     mirror_reads: usize,
+    raw_bar0: u32,
     notes: Vec<(&'static [u8], [u64; 4])>,
 }
 unsafe fn nv_rs_ga10x_pci_identity(_pci: *mut c_void, identity: *mut u32) -> i32 {
@@ -132,7 +133,7 @@ unsafe fn nv_rs_ga10x_cfg_read32(_pci: *mut c_void, offset: u32, value: *mut u32
             0 => w.fresh_identity,
             4 => w.command,
             8 => 0x0300_00a1,
-            0x10 => 0xf600_0000,
+            0x10 => w.raw_bar0,
             0x14 | 0x1c => 12,
             0x18 => 0x16,
             0x20 => 0x18,
@@ -217,6 +218,7 @@ fn fresh() -> Ga10xGsp {
             fresh_identity: 0x1f42_10de,
             tensor_rate: 2,
             mirror_value: 0xb80,
+            raw_bar0: 0xf600_0000,
             ..Default::default()
         }
     });
@@ -246,6 +248,19 @@ fn fresh() -> Ga10xGsp {
     }
 }
 fn main() {
+    for raw in [0xf700_0000, 0xf600_0001, 0xf600_0004] {
+        let mut g = fresh();
+        g.bar_admission_before(g.release).unwrap();
+        let reads = WORLD.with(|w| w.borrow().mmio_reads);
+        WORLD.with(|w| w.borrow_mut().raw_bar0 = raw);
+        g.bar_startup_mark(0);
+        assert!(g.bar_startup[0].snapshot.complete);
+        assert_eq!(g.bar_startup[0].status, -22);
+        assert_eq!(g.bar_startup[0].snapshot.resources, g.bar_before.resources);
+        assert_eq!(g.bar_startup[0].mirror_reads, 0);
+        assert_eq!(WORLD.with(|w| w.borrow().mmio_reads), reads);
+        assert!(!g.admission_hold && !g.bar_after.complete);
+    }
     // Trace failures remain evidence and never mutate readiness/retirement.
     for fault in 0..8 {
         let mut g = fresh();

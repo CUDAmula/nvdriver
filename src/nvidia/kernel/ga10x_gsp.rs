@@ -3330,8 +3330,14 @@ impl Ga10xGsp {
         // before touching the MMIO view. A partial capture never suffices.
         mark.mirror_status = EIO;
         if mark.snapshot.complete
+            && self.bar_before.complete
             && mark.snapshot.resources == self.bar_before.resources
-            && mark.snapshot.config[0] == self.bar_before.config[0]
+            // Linux resource metadata can remain unchanged after raw BAR0
+            // address/type drift. Require the admitted raw 32-bit memory BAR
+            // and identity/header fields BEFORE the first PMC/MMIO access.
+            && [0, 2, 3, 4, 9]
+                .iter()
+                .all(|&i| mark.snapshot.config[i] == self.bar_before.config[i])
             && mark.snapshot.config[1] & 2 != 0
         {
             let result = (|| {
