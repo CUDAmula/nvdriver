@@ -555,10 +555,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         Some((method, key))
     }
 
+    /// Stock clients can allocate without first issuing the optional 0xd2
+    /// version handshake. For implicit sizes, use the configured stack's ABI
+    /// when this owner has no negotiation. The mutable auto banner belongs to
+    /// other clients too and must never select how much user memory we copy.
+    fn allocation_caller_version(&self, owner: u64, declared: u32, out: &mut [u8; 64]) -> usize {
+        let n = self.copy_negotiated_version(owner, out);
+        if n == 0 && declared == 0 {
+            self.version_store().copy_configured(out)
+        } else {
+            n
+        }
+    }
+
     fn channel_input_layout(&self, owner: u64, top: &[u8]) -> Result<ChannelLayout, NvStatus> {
         let mut version = [0u8; 64];
-        let n = self.copy_negotiated_version(owner, &mut version);
         let declared = word(top, if top.len() == 32 { 24 } else { 32 });
+        let n = self.allocation_caller_version(owner, declared, &mut version);
         ChannelLayout::for_request(declared, &version[..n]).map_err(|_| status::INVALID_ARGUMENT)
     }
 
@@ -569,8 +582,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         top: &[u8],
     ) -> Result<AllocLayout, NvStatus> {
         let mut version = [0u8; 64];
-        let n = self.copy_negotiated_version(owner, &mut version);
         let declared = word(top, if top.len() == 32 { 24 } else { 32 });
+        let n = self.allocation_caller_version(owner, declared, &mut version);
         AllocLayout::for_request(kind, declared, &version[..n])
             .map_err(|_| status::INVALID_ARGUMENT)
     }
@@ -4008,22 +4021,37 @@ mod version_negotiation_tests {
         // The observed CUDA client never issues 0xd2. Another file may have
         // changed the auto banner; neither absence nor that banner means R580.
         assert_eq!(run_version_ioctl(&mut node, 2, true, 0, b"580.178.04").0, 0);
-        for (class, old, new) in [(0xc46f, 368, 376), (0xa06c, 20, 32),
-                                  (0x9067, 12, 16), (0x503b, 72, 88)] {
+        for (class, old, new) in [
+            (0xc46f, 368, 376),
+            (0xa06c, 20, 32),
+            (0x9067, 12, 16),
+            (0x503b, 72, 88),
+        ] {
             for size in [32usize, 48] {
                 let mut backing = [0u8; 48];
                 let top = &mut backing[..size];
                 set_word(top, 12, class);
                 set_word(top, 16, 0x12340000);
                 let sz = if size == 32 { 24 } else { 32 };
-                for (owner, declared, expected) in [(1, 0, new), (2, 0, old),
-                                                   (1, old as u32, old), (1, new as u32, new)] {
+                for (owner, declared, expected) in [
+                    (1, 0, new),
+                    (2, 0, old),
+                    (1, old as u32, old),
+                    (1, new as u32, new),
+                ] {
                     set_word(top, sz, declared);
-                    let call = Call { caller: caller_for(owner), escape: escape::RM_ALLOC,
-                                      control_node: true };
-                    assert_eq!(node.prepare(&call, top), Step::Copy {
-                        address: 0x12340000, len: expected
-                    });
+                    let call = Call {
+                        caller: caller_for(owner),
+                        escape: escape::RM_ALLOC,
+                        control_node: true,
+                    };
+                    assert_eq!(
+                        node.prepare(&call, top),
+                        Step::Copy {
+                            address: 0x12340000,
+                            len: expected
+                        }
+                    );
                 }
             }
         }
@@ -4035,11 +4063,18 @@ mod version_negotiation_tests {
         set_word(&mut top, 12, 0xc46f);
         set_word(&mut top, 16, 0x12340000);
         for (owner, expected) in [(1, 368), (2, 368), (3, 376)] {
-            let call = Call { caller: caller_for(owner), escape: escape::RM_ALLOC,
-                              control_node: true };
-            assert_eq!(node.prepare(&call, &mut top), Step::Copy {
-                address: 0x12340000, len: expected
-            });
+            let call = Call {
+                caller: caller_for(owner),
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            assert_eq!(
+                node.prepare(&call, &mut top),
+                Step::Copy {
+                    address: 0x12340000,
+                    len: expected
+                }
+            );
         }
     }
 

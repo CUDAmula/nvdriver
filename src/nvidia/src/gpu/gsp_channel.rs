@@ -58,7 +58,8 @@ impl ChannelLayout {
     }
 
     /// An explicit known size selects the caller ABI. A zero size uses the
-    /// exact per-file negotiated release; never the mutable global banner.
+    /// selected caller release (per-file negotiation, or the configured stack
+    /// when absent); never the mutable global banner.
     pub fn for_request(declared: u32, version: &[u8]) -> Result<Self> {
         if version == b"620.85.02" {
             if declared != 0 && declared as usize != R620_BYTES {
