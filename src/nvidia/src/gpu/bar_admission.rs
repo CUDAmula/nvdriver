@@ -127,22 +127,27 @@ pub fn capture(reader: &mut impl Reader, out: &mut Snapshot) -> Result<(), i32> 
         return Err(INVALID);
     }
     // Same exact PCI owner throughout the capture, not just a matching vendor.
-    let mut after = core::mem::MaybeUninit::<Resources>::uninit();
-    // Every field is integer-only repr(C), so fully zeroed bytes are valid.
-    // Keep the stores explicit: a generated memset GOT call is forbidden in
-    // this kernel build. No reference to the value exists before initialization.
-    let after = unsafe {
-        let bytes = core::slice::from_raw_parts_mut(
-            after.as_mut_ptr().cast::<u8>(),
-            core::mem::size_of::<Resources>(),
-        );
-        for byte in bytes {
-            *byte = core::hint::black_box(0);
+    // Each scalar is opaque to the optimizer: preserve explicit initialized
+    // stores without an unsupported memset relocation or unsafe core code.
+    fn blank_range() -> Range {
+        Range {
+            start: core::hint::black_box(0),
+            bus: core::hint::black_box(0),
+            bytes: core::hint::black_box(0),
+            flags: core::hint::black_box(0),
         }
-        after.assume_init_mut()
+    }
+    let mut after = Resources {
+        bars: [blank_range(), blank_range(), blank_range()],
+        parents: [blank_range(), blank_range()],
+        domain: core::hint::black_box(0),
+        bdf: core::hint::black_box(0),
+        identity: core::hint::black_box(0),
+        subsystem: core::hint::black_box(0),
+        mapped_bar0: [core::hint::black_box(0), core::hint::black_box(0)],
     };
-    reader.resources(after)?;
-    if *after != out.resources {
+    reader.resources(&mut after)?;
+    if after != out.resources {
         return Err(IO);
     }
     for (i, off) in OFFSETS.iter().enumerate() {
