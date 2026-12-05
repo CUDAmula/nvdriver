@@ -32,7 +32,11 @@ def main():
  fields={k:str(v).lower() for k,v in s.items() if k not in ['resources','config']}
  fields['config']=repr(s['config']);fields['resources']='bar_admission::Resources{'+','.join(k+':'+(ranges(v) if k in ['bars','parents'] else repr(v)) for k,v in r.items())+'}'
  snapshot='fn before()->bar_admission::Snapshot{bar_admission::Snapshot{'+','.join(k+':'+v for k,v in fields.items())+'}}\n'
- subprocess.run(['cargo','build','--offline','-p','nv-rs-core','--lib'],cwd=root,check=True)
+ proc=subprocess.run(['cargo','build','--offline','-p','nv-rs-core','--lib','--message-format=json'],cwd=root,check=True,capture_output=True,text=True)
+ artifacts=[json.loads(line) for line in proc.stdout.splitlines() if line.startswith('{')]
+ rlibs=[Path(p) for item in artifacts if item.get('target',{}).get('name')=='nv_rs_core' for p in item.get('filenames',[]) if p.endswith('.rlib')]
+ assert len(rlibs)==1
+ search=sorted({str(Path(p).parent) for item in artifacts if item.get('reason')=='compiler-artifact' for p in item.get('filenames',[]) if p.endswith('.rlib')})
  with tempfile.TemporaryDirectory(prefix='bar-script-') as td:
   d=Path(td)
   adapter=(root/'kernel-open/nvidia/clock_store_adapter.c').read_text()
@@ -45,7 +49,7 @@ def main():
   (d/'bar_script_production.inc').write_text('impl Ga10xGsp{\n'+'\n'.join(parts)+'\n}\n')
   (d/'bar_script_snapshot.inc').write_text(snapshot)
   f=root/'tests/file-cleanup/bar_script_fixture.rs';(d/f.name).write_bytes(f.read_bytes())
-  subprocess.run([a.rustc,'--edition=2024','-Dwarnings',str(d/f.name),'--extern','nv_rs_core='+str(root/'target/debug/libnv_rs_core.rlib'),'-L','dependency='+str(root/'target/debug/deps'),'-o',str(d/'fixture')],check=True)
+  subprocess.run([a.rustc,'--edition=2024','-Dwarnings',str(d/f.name),'--extern','nv_rs_core='+str(rlibs[0]),*[arg for directory in search for arg in ('-L','dependency='+directory)],'-o',str(d/'fixture')],check=True)
   output=subprocess.check_output([str(d/'fixture'),str(a.rom.resolve()),str(a.fwimage.resolve())],text=True)
  a.output.write_text(json.dumps(dict(passed=True,output=output,inputs=[dict(path=str(x),sha256=hashlib.sha256(x.read_bytes()).hexdigest()) for x in [a.rom,a.fwimage,a.snapshot,source,f,Path(__file__)]],scope='Actual native methods and core encoder; CPU OpenSSL digest of real private saved inputs. No live firmware/GPU/physical acceptance.'),indent=2)+'\n');print(output,end='')
 if __name__=='__main__':main()
