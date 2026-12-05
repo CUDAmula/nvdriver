@@ -172,7 +172,7 @@ pub fn capture(reader: &mut impl Reader, out: &mut Snapshot) -> Result<(), i32> 
 fn valid_range(r: &Range, prefetch: bool) -> bool {
     r.start != 0
         && r.bytes.is_power_of_two()
-        && r.start % r.bytes == 0
+        && r.start.is_multiple_of(r.bytes)
         && r.start.checked_add(r.bytes).is_some()
         && r.bus.checked_add(r.bytes).is_some()
         && r.flags & 0x300 == 0x200
