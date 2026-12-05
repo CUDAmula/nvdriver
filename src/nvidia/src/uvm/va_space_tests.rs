@@ -59,6 +59,7 @@ struct Mock {
     /// the VA ranges mapped in it (external mappings and managed memory only).
     trees: Vec<MockTree>,
     mapping_peers: Vec<(u64, u32)>,
+    bar1_pairs: Vec<(u8, u8)>,
 }
 
 struct MockTree {
@@ -117,6 +118,9 @@ impl Backend for Mock {
             return Err(Unavailable("scripted GPU release failure"));
         }
         Ok(())
+    }
+    fn registered_bar1_peers(&self, a: u8, b: u8) -> bool {
+        self.bar1_pairs.contains(&(a, b)) || self.bar1_pairs.contains(&(b, a))
     }
     fn disable_peer_access(&mut self, gpu_a: u8, gpu_b: u8) -> Result<(), Unavailable> {
         self.log
@@ -4908,16 +4912,15 @@ fn r620_unregister_uses_short_handles_and_retains_failed_release() {
     let mut bytes = [0xa5u8; 20];
     bytes[..4].copy_from_slice(&client);
     bytes[4..8].copy_from_slice(&handle);
-    assert!(
-        file.ioctl(
+    assert!(file
+        .ioctl(
             &ENV620,
             &mut mock,
             ioctl::UVM_UNREGISTER_CHANNEL,
             &mut bytes[..12],
             MmTarget::NotUvm
         )
-        .is_err()
-    );
+        .is_err());
     assert_eq!(file.va_space().unwrap().registered_channels(), 1);
     assert_eq!(&bytes[12..], &[0xa5; 8]);
     mock.unavailable = None;
@@ -5002,10 +5005,9 @@ fn r620_kernel_file_exact_copyback_flags_and_unsupported_operations() {
     );
     assert_eq!(ioctl::get32(&free, 8), 0);
     assert_eq!(&free[12..], &[0xa5; 12]);
-    assert!(
-        file.ioctl(&env, &mut mock, ioctl::UVM_FREE, &mut free, false, None)
-            .is_err()
-    );
+    assert!(file
+        .ioctl(&env, &mut mock, ioctl::UVM_FREE, &mut free, false, None)
+        .is_err());
     for cmd in [
         0x17, 0x18, 0x1f, 0x28, 0x29, 0x35, 0x36, 0x37, 0x09, 0x0a, 0x12, 0x13,
     ] {
@@ -5027,4 +5029,155 @@ fn r620_kernel_file_exact_copyback_flags_and_unsupported_operations() {
         Ok(0)
     );
     assert_eq!(ioctl::get32(&import, 20), status::NOT_SUPPORTED.0);
+}
+
+#[test]
+fn r620_bar1_registration_uses_qualified_pairs_and_checked_retirement() {
+    for env in [ENV, ENV620] {
+        for qualified in [false, true] {
+            let mut file = TestFile::new();
+            let mut mock = Mock::default();
+            if qualified {
+                mock.bar1_pairs.push((0, 1));
+            }
+            assert_eq!(
+                call_in(&env, &mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0,
+                0
+            );
+            for uuid in [&UUID_A, &UUID_B] {
+                assert_eq!(
+                    call_in(
+                        &env,
+                        &mut file,
+                        &mut mock,
+                        ioctl::UVM_REGISTER_GPU,
+                        &[(0, uuid), (0x18, &(-1i32).to_le_bytes())]
+                    )
+                    .0,
+                    0
+                );
+            }
+            assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+            assert_eq!(
+                range(
+                    &mut file,
+                    &mut mock,
+                    ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                    0x400000,
+                    0x3000
+                ),
+                0
+            );
+            let expected = if qualified && env.ioctl_abi == ioctl::Abi::R620 {
+                2
+            } else {
+                0
+            };
+            assert_eq!(
+                map(
+                    &mut file,
+                    &mut mock,
+                    0x400000,
+                    0x3000,
+                    &[attributes(&UUID_A, [1, 0, 0, 0, 0])],
+                    1
+                ),
+                0
+            );
+            assert_eq!(mock.mapping_peers.last(), Some(&(0x101, expected)));
+            // An automatically admitted BAR1 pair is not disabled by the PCIe
+            // ioctl, nor lost when a duplicate REGISTER balances its own retain.
+            if expected != 0 {
+                assert_eq!(
+                    call_in(
+                        &env,
+                        &mut file,
+                        &mut mock,
+                        ioctl::UVM_DISABLE_PEER_ACCESS,
+                        &[(0, &UUID_A), (16, &UUID_B)]
+                    )
+                    .0,
+                    status::INVALID_DEVICE.0
+                );
+                assert!(!mock
+                    .log
+                    .iter()
+                    .any(|x| x.starts_with("disable_peer_access")));
+                assert_eq!(
+                    call_in(
+                        &env,
+                        &mut file,
+                        &mut mock,
+                        ioctl::UVM_REGISTER_GPU,
+                        &[(0, &UUID_B), (0x18, &(-1i32).to_le_bytes())]
+                    )
+                    .0,
+                    status::INVALID_DEVICE.0
+                );
+            }
+            mock.unavailable = Some("release_gpu");
+            let mut block = [0u8; 20];
+            block[..16].copy_from_slice(&UUID_B);
+            assert!(file
+                .ioctl(
+                    &env,
+                    &mut mock,
+                    ioctl::UVM_UNREGISTER_GPU,
+                    &mut block,
+                    MmTarget::NotUvm
+                )
+                .is_err());
+            mock.unavailable = None;
+            assert_eq!(
+                map(
+                    &mut file,
+                    &mut mock,
+                    0x400000,
+                    0x3000,
+                    &[attributes(&UUID_A, [1, 0, 0, 0, 0])],
+                    1
+                ),
+                0
+            );
+            assert_eq!(mock.mapping_peers.last(), Some(&(0x101, expected)));
+            assert_eq!(
+                call_in(
+                    &env,
+                    &mut file,
+                    &mut mock,
+                    ioctl::UVM_UNREGISTER_GPU,
+                    &[(0, &UUID_B)]
+                )
+                .0,
+                0
+            );
+            // Re-registration must qualify the new pair afresh; the old bit
+            // cannot survive successful retirement or manufacture capabilities.
+            mock.bar1_pairs.clear();
+            assert_eq!(
+                call_in(
+                    &env,
+                    &mut file,
+                    &mut mock,
+                    ioctl::UVM_REGISTER_GPU,
+                    &[(0, &UUID_B), (0x18, &(-1i32).to_le_bytes())]
+                )
+                .0,
+                0
+            );
+            assert_eq!(
+                map(
+                    &mut file,
+                    &mut mock,
+                    0x400000,
+                    0x3000,
+                    &[attributes(&UUID_A, [1, 0, 0, 0, 0])],
+                    1
+                ),
+                0
+            );
+            assert_eq!(mock.mapping_peers.last(), Some(&(0x101, 0)));
+            file.release(&mut mock).unwrap();
+        }
+    }
 }

@@ -1181,6 +1181,32 @@ fn registered_gpu(gpu_id: u32, epoch: u64) -> Option<GpuRegistration> {
     }
 }
 
+/// Pure topology admission under RM-node then UVM locks. Both native opens are
+/// already retained by this file; current epochs exclude retired/replaced or
+/// quarantined runtimes. Pair caps also require both checked full BAR1 windows,
+/// raw DMA addressing and configured peer policy, never just a large BAR size.
+fn registered_bar1_peers(gpu_a: u8, gpu_b: u8) -> bool {
+    if gpu_a == gpu_b {
+        return false;
+    }
+    let lookup = |minor| unsafe {
+        let gpu_id = rmapi_node::gpu_id_of_minor(minor)?;
+        let epoch = rmapi_node::uvm_gpu_epoch(gpu_id).ok()?;
+        if epoch == 0 {
+            return None;
+        }
+        registered_gpu(gpu_id, epoch).filter(|r| r.minor == minor)
+    };
+    let (Some(a), Some(b)) = (lookup(gpu_a), lookup(gpu_b)) else {
+        return false;
+    };
+    if a.gpu_id == b.gpu_id {
+        return false;
+    }
+    let caps = unsafe { rmapi_node::pcie_peer_caps(a.gpu_id, b.gpu_id) };
+    caps & (1 << 13) != 0 && caps & 3 != 0
+}
+
 fn disable_registered_peer_access(gpu_a: u8, gpu_b: u8) -> Result<(), Unavailable> {
     let owner = unsafe { CURRENT_UVM_FILE };
     if owner == 0 || owner == KEPT_OWNER {
@@ -1379,6 +1405,10 @@ impl Backend for KernelUvmBackend {
 
     fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable> {
         release_gpu_registration(gpu)
+    }
+
+    fn registered_bar1_peers(&self, gpu_a: u8, gpu_b: u8) -> bool {
+        registered_bar1_peers(gpu_a, gpu_b)
     }
 
     fn disable_peer_access(&mut self, gpu_a: u8, gpu_b: u8) -> Result<(), Unavailable> {

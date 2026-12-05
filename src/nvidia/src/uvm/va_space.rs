@@ -181,6 +181,13 @@ pub trait Backend {
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable>;
     /// `uvm_gpu_release`.
     fn release_gpu(&mut self, gpu: u8) -> Result<(), Unavailable>;
+    /// R620 `register_gpu_peers`: BAR1 peers are automatic, but only after
+    /// both registrations and the retained pair's transport/caps are established.
+    /// This query must not create a runtime or publish mappings. Default backends
+    /// have no qualified BAR1 topology.
+    fn registered_bar1_peers(&self, _gpu_a: u8, _gpu_b: u8) -> bool {
+        false
+    }
     /// Retire peer VRAM mappings in both directions before disabling access.
     fn disable_peer_access(&mut self, gpu_a: u8, gpu_b: u8) -> Result<(), Unavailable>;
     /// `create_gpu_va_space`: `DupAddressSpace`, the checks of the returned information
@@ -539,6 +546,8 @@ pub struct VaSpace<const R: usize, const C: usize> {
     range_groups: [u64; R],
     range_group_prevent_migration: [bool; R],
     enabled_peers: [u64; 8],
+    /// Automatic BAR1 links are tied to registration, not explicit PCIe ioctls.
+    automatic_peers: [u64; 8],
     gpus: [Option<Gpu>; MAX_GPUS],
     channels: [Option<Channel>; C],
     mps_server_id: u64,
@@ -606,6 +615,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             range_groups: [0; R],
             range_group_prevent_migration: [false; R],
             enabled_peers: [0; 8],
+            automatic_peers: [0; 8],
             gpus: [None; MAX_GPUS],
             channels: [None; C],
             mps_server_id: 0,
@@ -903,7 +913,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             self.enabled_peers[word] |= mask;
         } else {
-            if !already {
+            // R620 uvm_va_space_pcie_peer_enabled excludes BAR1 peers. Their
+            // lifetime ends at GPU unregister, after checked mapping retirement.
+            if !already || self.automatic_peers[word] & mask != 0 {
                 return Ok(status::INVALID_DEVICE);
             }
             backend.disable_peer_access(gpu_a.properties.id, gpu_b.properties.id)?;
@@ -927,6 +939,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// `uvm_api_register_gpu` -> `uvm_va_space_register_gpu`.
     fn register_gpu(
         &mut self,
+        environment: &Environment,
         backend: &mut impl Backend,
         block: &mut [u8],
     ) -> Result<NvStatus, Unavailable> {
@@ -976,6 +989,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 return Ok(result);
             }
         }
+        // R620 registers qualified BAR1 links without an explicit ENABLE_PEER
+        // ioctl. No new fallible publication follows this pure admission query.
+        // Failed semaphore registration above never acquires automatic peers.
+        if environment.ioctl_abi == ioctl::Abi::R620 {
+            for other in self.gpus.iter().flatten() {
+                let id = other.properties.id;
+                if let Some((word, mask)) = Self::peer_pair_bit(properties.id, id)
+                    && backend.registered_bar1_peers(properties.id, id)
+                {
+                    self.enabled_peers[word] |= mask;
+                    self.automatic_peers[word] |= mask;
+                }
+            }
+        }
         // uvm_uuid_copy(&params->gpu_uuid, &gpu_instance_uuid) and the NUMA outputs.
         block[..16].copy_from_slice(&properties.uuid);
         block[0x10] = u8::from(properties.numa_enabled);
@@ -1004,6 +1031,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         for other in 0..MAX_GPUS as u8 {
             if let Some((word, mask)) = Self::peer_pair_bit(id, other) {
                 self.enabled_peers[word] &= !mask;
+                self.automatic_peers[word] &= !mask;
             }
         }
         for range in self.ranges.iter_mut().flatten() {
@@ -1366,6 +1394,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if range.start != base || length.is_some_and(|length| range.end != base + length - 1) {
             return Ok(status::INVALID_ADDRESS);
         }
+        let length = range.end - range.start + 1;
         match range.kind {
             RangeKind::External => {
                 for slot in 0..R {
@@ -2451,6 +2480,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         for word in self.enabled_peers.iter_mut() {
             *word = core::hint::black_box(0);
         }
+        for word in self.automatic_peers.iter_mut() {
+            *word = core::hint::black_box(0);
+        }
         for slot in self.range_groups.iter_mut() {
             *slot = core::hint::black_box(0);
         }
@@ -3037,7 +3069,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_TOOLS_FLUSH_EVENTS
             | ioctl::UVM_CLEAN_UP_ZOMBIE_RESOURCES
             | ioctl::UVM_CLEAR_ALL_ACCESS_COUNTERS => status::OK,
-            ioctl::UVM_REGISTER_GPU => self.register_gpu(backend, block)?,
+            ioctl::UVM_REGISTER_GPU => self.register_gpu(environment, backend, block)?,
             ioctl::UVM_UNREGISTER_GPU => self.unregister_gpu(backend, block)?,
             ioctl::UVM_CREATE_RANGE_GROUP => self.create_range_group(block),
             ioctl::UVM_DESTROY_RANGE_GROUP => self.destroy_range_group(block),

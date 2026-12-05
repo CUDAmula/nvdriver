@@ -57,6 +57,7 @@ struct World {
     pt_fail_after: Option<usize>,
     pt_allocs: usize,
     epoch_delta: u64,
+    peer_caps: u32,
     retiring: Option<u32>,
     spaces: HashMap<(u32, u32), (u32, u64, bool)>,
     next_private: u32,
@@ -330,6 +331,10 @@ mod rmapi_node {
     }
     pub unsafe fn gpu_id_of_minor(minor: u8) -> Option<u32> {
         (minor < 3).then_some(u32::from(minor) + 1)
+    }
+    pub unsafe fn pcie_peer_caps(a: u32, b: u32) -> u32 {
+        assert!(a != b && a != 0 && b != 0);
+        WORLD.with(|w| w.borrow().peer_caps)
     }
     pub unsafe fn set_vaspace_page_directory(
         client: u32,
@@ -1494,6 +1499,7 @@ fn check_external_cache() {
 }
 
 fn main() {
+    check_automatic_bar1_admission();
     check_private_tree_ownership();
     check_native_cache_release();
     check_external_cache();
@@ -1826,4 +1832,60 @@ fn check_private_tree_ownership() {
     }
     assert!(WORLD.with(|w| w.borrow().allocations.is_empty()));
     println!("Private UVM tree integration: rejected/uncertain creation, retained original owner, kept GPU reference, original handle close, alias-free retry without repeated directory retirement and cache-release failure passed");
+}
+
+fn check_automatic_bar1_admission() {
+    with_tree(true, |_tree, _node| {
+        assert!(!registered_bar1_peers(0, 1));
+        for caps in [0, 3, 1 << 13, (1 << 13) | 1, (1 << 13) | 2, (1 << 13) | 3] {
+            WORLD.with(|w| w.borrow_mut().peer_caps = caps);
+            let expected = caps & (1 << 13) != 0 && caps & 3 != 0;
+            assert_eq!(registered_bar1_peers(0, 1), expected);
+            assert_eq!(registered_bar1_peers(1, 0), expected);
+        }
+        assert!(!registered_bar1_peers(0, 0));
+        assert!(!registered_bar1_peers(0, 31));
+        assert!(!registered_bar1_peers(0, 2)); // Valid minor, not retained in this file.
+        WORLD.with(|w| w.borrow_mut().retiring = Some(1));
+        assert!(!registered_bar1_peers(0, 1));
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            w.retiring = None;
+            w.epoch_delta = 1;
+        });
+        assert!(!registered_bar1_peers(0, 1));
+        WORLD.with(|w| w.borrow_mut().epoch_delta = 0);
+        unsafe {
+            let original_owner = CURRENT_UVM_FILE;
+            for owner in [0, KEPT_OWNER, original_owner + 1] {
+                CURRENT_UVM_FILE = owner;
+                assert!(!registered_bar1_peers(0, 1));
+            }
+            CURRENT_UVM_FILE = original_owner;
+            let registrations = ptr::addr_of_mut!(GPU_REGISTRATIONS);
+            let old = (&*registrations).as_slice()[1].unwrap();
+            for replacement in [
+                None,
+                Some(GpuRegistration {
+                    references: 0,
+                    ..old
+                }),
+                Some(GpuRegistration {
+                    epoch: old.epoch + 1,
+                    ..old
+                }),
+                Some(GpuRegistration { minor: 2, ..old }),
+                Some(GpuRegistration {
+                    owner: KEPT_OWNER,
+                    ..old
+                }),
+            ] {
+                (&mut *registrations).as_mut_slice()[1] = replacement;
+                assert!(!registered_bar1_peers(0, 1));
+            }
+            (&mut *registrations).as_mut_slice()[1] = Some(old);
+        }
+        assert!(registered_bar1_peers(0, 1));
+    });
+    println!("Actual native automatic BAR1 admission: exact file/native epoch/registration/caps and refusal cases passed");
 }
