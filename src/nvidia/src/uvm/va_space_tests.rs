@@ -5035,7 +5035,7 @@ fn r620_kernel_file_exact_copyback_flags_and_unsupported_operations() {
 fn r620_bar1_registration_uses_qualified_pairs_and_checked_retirement() {
     for env in [ENV, ENV620] {
         for qualified in [false, true] {
-            let mut file = TestFile::new();
+            let mut file = TestFile::open();
             let mut mock = Mock::default();
             if qualified {
                 mock.bar1_pairs.push((0, 1));
