@@ -17,6 +17,7 @@
 //! memory. Every caller after boot holds the RM API node's lock (rmapi_node.c), which serializes the RPCs.
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
+use nv_rs_core::gpu::chip_arch::BootId;
 
 use crate::dma::LinuxDma;
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
@@ -29,6 +30,7 @@ use nv_rs_core::gpu::gsp_sequencer::Command;
 use nv_rs_core::gpu::{fsp, gmcapi, gmcapi_boot};
 
 unsafe extern "C" {
+    fn nv_rs_ga10x_pci_identity(pci: *mut c_void, identity: *mut u32) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
@@ -490,6 +492,7 @@ pub(crate) struct Ga10xGsp {
     /// automatic unload/reset/drain/free is authorized by this discrepancy.
     pub(crate) admission_hold: bool,
     bar_guard: bool,
+    bar_pmc: [u32; 2],
     bar_before: bar_admission::Snapshot,
     bar_after: bar_admission::Snapshot,
     /// Both firmware shutdown and PCI mastering/readback/drain were confirmed.
@@ -2568,10 +2571,14 @@ impl Ga10xGsp {
     /// Everything up to the boot that needs no change on the card: the VBIOS, FWSEC, the FB layout, the Booters.
     #[inline(never)]
     fn init(&mut self) -> Result<(), i32> {
-        use nv_rs_core::gpu::chip_arch::BootId;
         use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
-        let boot0 = self.rd(0);
-        let boot42 = self.rd(0xa00);
+        // The target profile was read through the admitted original BAR0
+        // mapping before DMA/BME/VBIOS activity; do not replace that identity.
+        let [boot0, boot42] = if self.bar_guard {
+            self.bar_pmc
+        } else {
+            [self.rd(0), self.rd(0xa00)]
+        };
         self.boot_id = BootId::from_pmc_boot(boot0, boot42);
         self.fw_family = GspFirmwareChipFamily::from_boot_id(&self.boot_id);
         let mut ver = [0u8; 64];
@@ -3132,6 +3139,13 @@ impl Ga10xGsp {
             u64::from(s.resources.identity),
             u64::from(s.resources.subsystem),
         );
+        self.note(
+            b"BAR admission mapped BAR0 physical, bytes, phase, epoch\0",
+            s.resources.mapped_bar0[0],
+            s.resources.mapped_bar0[1],
+            u64::from(after),
+            self.runtime_epoch,
+        );
         for (i, r) in s
             .resources
             .bars
@@ -3182,17 +3196,78 @@ impl Ga10xGsp {
     }
 
     #[inline(never)]
-    fn bar_admission_before(&mut self) -> Result<(), i32> {
+    fn publish_tensor_rate(&self, rate: u8) {
+        // Pre-GSP probing remains diagnostic. A target's public cache is only
+        // populated after this exact runtime passed post-GMC admission.
+        if !self.bar_guard || (self.bar_after.complete && !self.admission_hold) {
+            unsafe {
+                nv_rs_rmapi_set_tensor_fp32_rate(nv_rs_pci_gpu_id(self.pci), rate);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn bar_admission_before(&mut self, abi: GspAbiVersion) -> Result<(), i32> {
         if self.admission_hold {
             return Err(EBUSY);
         }
-        // This bounded guard covers the two physically targeted chip profiles.
-        // Do not apply TU106's override encoding to other architectures.
-        if self.abi() != GspAbiVersion::R620 || !matches!(self.boot_id.chip_id, 0x166 | 0x174) {
+        if abi != GspAbiVersion::R620 {
             return Ok(());
         }
+        // Select by the exact retained PCI owner, then check fresh identity.
+        // Neither an unreadable config header nor a mismatched BootId can
+        // silently remove the guard on a known target.
+        let mut id = 0;
+        let status = unsafe { nv_rs_ga10x_pci_identity(self.pci, &mut id) };
+        if status != 0 {
+            return Err(status);
+        }
+        let expected_chip = match id {
+            0x1f42_10de => 0x166,
+            0x2489_10de => 0x174,
+            0 | u32::MAX => return Err(ENODEV),
+            _ => return Ok(()),
+        };
         self.bar_guard = true;
-        let result = bar_admission::capture(&mut BarReader(self.pci), &mut self.bar_before);
+        // Clear the earlier probe's CPU cache before any target failure. This
+        // is not a hardware operation and must not survive as a readiness fact.
+        unsafe {
+            nv_rs_rmapi_set_tensor_fp32_rate(nv_rs_pci_gpu_id(self.pci), 0);
+        }
+        let result = bar_admission::Reader::config(&mut BarReader(self.pci), 0)
+            .and_then(|fresh| if fresh == id { Ok(()) } else { Err(ENODEV) })
+            .and_then(|()| bar_admission::capture(&mut BarReader(self.pci), &mut self.bar_before))
+            .and_then(|()| {
+                if self.bar_before.config[0] != id {
+                    return Err(ENODEV);
+                }
+                if self.bar_before.config[1] & 4 != 0 {
+                    return Err(EBUSY);
+                }
+                // Capture first proves the original mapping still owns BAR0.
+                // No MMIO read is made through an unvalidated stale mapping.
+                let boot0 = self.rd(0);
+                let boot42 = self.rd(0xa00);
+                self.bar_pmc = [boot0, boot42];
+                self.boot_id = BootId::from_pmc_boot(boot0, boot42);
+                self.note(
+                    b"BAR admission PCI, PMC0, PMC42, expected chip\0",
+                    u64::from(id),
+                    u64::from(boot0),
+                    u64::from(boot42),
+                    expected_chip as u64,
+                );
+                if boot0 == u32::MAX
+                    || boot42 == u32::MAX
+                    || self.boot_id.chip_id != expected_chip
+                    || self.rd(0) != boot0
+                    || self.rd(0xa00) != boot42
+                {
+                    Err(ENODEV)
+                } else {
+                    Ok(())
+                }
+            });
         self.log_bar_snapshot(false, result.as_ref().err().copied().unwrap_or(0));
         result
     }
@@ -3218,7 +3293,6 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
-        self.bar_admission_before()?;
         self.program_sysmem_flush()?;
         self.bootloader_load()?;
         self.gsprm_load()?;
@@ -3362,9 +3436,7 @@ impl Ga10xGsp {
                     u64::from(ss1),
                 );
             }
-            unsafe {
-                nv_rs_rmapi_set_tensor_fp32_rate(gpu_id, final_rate as u8);
-            }
+            self.publish_tensor_rate(final_rate as u8);
         }
         // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3/Gen4 for CMP/legacy hosts, #168).
         {
@@ -3520,9 +3592,7 @@ impl Ga10xGsp {
                 u64::from(probe.ss0),
                 u64::from(probe.readout),
             );
-            unsafe {
-                nv_rs_rmapi_set_tensor_fp32_rate(nv_rs_pci_gpu_id(self.pci), probe.rate as u8);
-            }
+            self.publish_tensor_rate(probe.rate as u8);
         }
         // the VBIOS copy is no longer needed (FWSEC-SB is built)
         if !self.vbios.is_null() {
@@ -3893,6 +3963,23 @@ pub(crate) fn boot(
     Ga10xGsp::new_into(g, pci);
     g.runtime_instance = runtime_instance;
     g.runtime_epoch = runtime_epoch;
+    // Read-only admission before DMA masks/contexts, BME, VBIOS config writes
+    // or boot-image allocation. Rejection drops only this CPU heap; it must
+    // never enter fini, even on GA104's pre-FRTS reset-capable unload path.
+    if let Err(e) = g.bar_admission_before(crate::gsp_bringup::gsp_abi()) {
+        error(
+            pci,
+            b"BAR pre-admission refused before native hardware changes\0",
+            e as u64,
+            runtime_epoch,
+            u64::from(runtime_instance),
+            0,
+        );
+        return Err((e, false, 0, ptr::null_mut()));
+    }
+    if !g.bar_guard {
+        g.boot_id = BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
+    }
     // GA10x addresses 47 bits. nvdriver's probe holds the device at 32 bits for its lifetime: widen the streaming
     // mask first, or the system memory of every client (mapped per page with the DMA API) would be bounced through
     // swiotlb. The coherent mask stays at the probe's width, so our own buffers come from below 4 GiB (a 47-bit context
@@ -3920,7 +4007,7 @@ pub(crate) fn boot(
     g.dma_open = true;
     // Turing enables mastering only near FWSEC-FRTS. Retirement independently
     // verifies mastering and transaction drain before returning owned memory.
-    let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
+    let boot_id = g.boot_id;
     if !fw::is_turing(GspFirmwareChipFamily::from_boot_id(&boot_id)) {
         unsafe { nv_rs_pci_bus_master(pci, true) };
         g.bus_master = true;

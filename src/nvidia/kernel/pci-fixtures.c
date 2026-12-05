@@ -33,6 +33,10 @@ int main(void){
  CHECK(!nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent));
  CHECK(mapped==(u64)(unsigned long)mmio&&physical==p.start&&extent==p.length);
  CHECK(mmio_reads==0&&mmio_writes==0);
+ p.start+=0x100000;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-EIO);
+ CHECK(physical==lease->bar0_physical);p.start-=0x100000;
+ p.length+=4096;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-EIO);p.length-=4096;
+ CHECK(!nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent));
  CHECK(nv_rs_pci_bar0_info(lease,NULL,&physical,&extent)==-EINVAL);
  CHECK(nv_rs_pci_bar0_info(NULL,&mapped,&physical,&extent)==-EINVAL);
  p.disconnected=true;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);p.disconnected=false;

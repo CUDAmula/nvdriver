@@ -23,19 +23,26 @@ def main():
     for pattern in [r'^struct BarReader[^\n]+;', r'^impl bar_admission::Reader for BarReader \{.*?^\}']:
         match=re.search(pattern,code,re.M|re.S); assert match,pattern;parts.append(match[0])
     methods=[]
-    for name in ['log_bar_snapshot','bar_admission_before','bar_admission_after']:
+    for name in ['log_bar_snapshot','publish_tensor_rate','bar_admission_before','bar_admission_after']:
         match=re.search(r'^    fn '+name+r'\([^{}]*\{.*?^    \}',code,re.M|re.S)
         assert match,name;methods.append(match[0])
     parts.append('impl Ga10xGsp {\n'+'\n'.join(methods)+'\n}')
     boot=re.search(r'^    fn boot\([^{}]*\{.*?^    \}',code,re.M|re.S)[0]
-    assert boot.index('self.bar_admission_before()?') < boot.index('self.program_sysmem_flush()?')
-    assert boot.index('self.gmc_init()') < boot.index('self.bar_admission_after()?') < boot.index('probe_tensor_speed_select')
+    assert boot.index('self.gmc_init()') < boot.index('self.bar_admission_after()?') < boot.index('post-GSP tensor speed-select')
+    public=re.search(r'^pub\(crate\) fn boot\([^{}]*\{.*?^\}',code,re.M|re.S)[0]
+    early=public.index('g.bar_admission_before(')
+    assert early < public.index('nv_rs_pci_widen_dma(') < public.index('LinuxDma::from_owned_pci(')
+    assert early < public.index('nv_rs_pci_bus_master(') < public.index('g.init()')
+    assert 'return Err((e, false, 0, ptr::null_mut()));' in public[early:public.index('nv_rs_pci_widen_dma(')]
+    assert 'nv_rs_rmapi_set_tensor_fp32_rate' not in boot
+    assert boot.count('self.publish_tensor_rate(')==2
     native=root/'src/nvidia/kernel/ga10x.rs'; nc=native.read_text()
     assert nc.index('match ga10x_gsp::boot(pci, runtime_instance as u32, epoch)') < nc.index('if let Err(e) = g.boot_rm()')
     with tempfile.TemporaryDirectory(prefix='bar-admission-') as td:
         d=Path(td);(d/'bar_admission_core.rs').write_bytes(core.read_bytes())
         cc=csource.read_text();cparts=[]
-        for pattern in [r'^struct nv_rs_bar_range \{[^;]+; \};',
+        for pattern in [r'^int nv_rs_ga10x_pci_identity\([^;{}]*\)\n\{.*?^\}',
+                        r'^struct nv_rs_bar_range \{[^;]+; \};',
                         r'^struct nv_rs_bar_resources \{.*?^\};',
                         r'^int nv_rs_ga10x_bar_resources\([^;{}]*\)\n\{.*?^\}']:
             match=re.search(pattern,cc,re.M|re.S);assert match,pattern;cparts.append(match[0])

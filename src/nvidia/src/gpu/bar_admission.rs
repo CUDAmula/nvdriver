@@ -27,6 +27,8 @@ pub struct Resources {
     pub bdf: u32,
     pub identity: u32,
     pub subsystem: u32,
+    /// Original physical address/extent retained when the BAR0 mapping opened.
+    pub mapped_bar0: [u64; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -125,9 +127,22 @@ pub fn capture(reader: &mut impl Reader, out: &mut Snapshot) -> Result<(), i32> 
         return Err(INVALID);
     }
     // Same exact PCI owner throughout the capture, not just a matching vendor.
-    let mut after = Resources::default();
-    reader.resources(&mut after)?;
-    if after != out.resources {
+    let mut after = core::mem::MaybeUninit::<Resources>::uninit();
+    // Every field is integer-only repr(C), so fully zeroed bytes are valid.
+    // Keep the stores explicit: a generated memset GOT call is forbidden in
+    // this kernel build. No reference to the value exists before initialization.
+    let after = unsafe {
+        let bytes = core::slice::from_raw_parts_mut(
+            after.as_mut_ptr().cast::<u8>(),
+            core::mem::size_of::<Resources>(),
+        );
+        for byte in bytes {
+            *byte = core::hint::black_box(0);
+        }
+        after.assume_init_mut()
+    };
+    reader.resources(after)?;
+    if *after != out.resources {
         return Err(IO);
     }
     for (i, off) in OFFSETS.iter().enumerate() {
@@ -171,6 +186,7 @@ pub fn validate(s: &Snapshot) -> Result<(), i32> {
         || c[2] >> 8 != 0x030000
         || (c[3] >> 16) & 0x7f != 0
         || c[1] & 2 == 0
+        || r.mapped_bar0 != [r.bars[0].start, r.bars[0].bytes]
     {
         return Err(INVALID);
     }
@@ -327,6 +343,7 @@ mod tests {
             bytes: 1 << 34,
             flags: 0x2200,
         }; 2];
+        f.resources.mapped_bar0 = [f.resources.bars[0].start, f.resources.bars[0].bytes];
         for (off, val) in [
             (0, identity),
             (4, 2),
