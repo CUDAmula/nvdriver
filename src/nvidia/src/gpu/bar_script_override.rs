@@ -23,6 +23,20 @@ const PAYLOAD: [u8; 14] = [
     0x90, 0x06, 0x43, 0x00, 0x79, 0x48, 0xd8, 0x00, 0x00, 0x04, 0x81, 0x1b, 0x00, 0x00,
 ];
 
+// Keep the bounded comparison in kernel-safe scalar code. Ordinary array
+// equality lowered to an unsupported GOT-based memcmp in the native build.
+fn digest_matches(actual: &[u8; 32], expected: &[u8; 32]) -> bool {
+    let mut difference = 0u8;
+    for i in 0..32 {
+        difference |= core::hint::black_box(actual[i]) ^ expected[i];
+    }
+    difference == 0
+}
+
+pub fn firmware_matches(digest: &[u8; 32]) -> bool {
+    digest_matches(digest, &FWIMAGE_SHA256)
+}
+
 /// All-zero storage is valid but not serializable. Only prepare creates an
 /// admitted plan. Private bytes prevent caller-selected wildcard/offset/count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,7 +74,7 @@ pub fn prepare(before: &Snapshot, rom: &[u8], digest: &[u8; 32]) -> Result<Plan,
         || before.capability != 0x3fc00
         || before.control != 0xd01
         || rom.len() != ROM_BYTES
-        || digest != &ROM_SHA256
+        || !digest_matches(digest, &ROM_SHA256)
     {
         return Err(INVALID);
     }

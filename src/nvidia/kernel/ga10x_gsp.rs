@@ -2918,7 +2918,7 @@ impl Ga10xGsp {
         if rc != 0 {
             return Err(rc);
         }
-        if digest != bar_script_override::FWIMAGE_SHA256 {
+        if !bar_script_override::firmware_matches(&digest) {
             return Err(EINVAL);
         }
         self.bar_script_firmware_verified = true;
