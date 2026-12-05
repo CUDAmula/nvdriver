@@ -107,6 +107,7 @@ pub fn prepare(before: &Snapshot, rom: &[u8], digest: &[u8; 32]) -> Result<Plan,
 
 #[cfg(test)]
 pub(super) mod tests {
+    extern crate std;
     use super::*;
     use crate::gpu::bar_admission::{Range, Resources};
 
