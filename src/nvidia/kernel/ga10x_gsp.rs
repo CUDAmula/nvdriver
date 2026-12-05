@@ -20,6 +20,7 @@ use core::ptr::{self, NonNull};
 
 use crate::dma::LinuxDma;
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
+use nv_rs_core::gpu::bar_admission;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
@@ -60,6 +61,7 @@ unsafe extern "C" {
     fn nv_rs_ga10x_cfg_read32(pci: *mut c_void, offset: u32, value: *mut u32) -> i32;
     fn nv_rs_ga10x_cfg_write32(pci: *mut c_void, offset: u32, value: u32) -> i32;
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
+    fn nv_rs_ga10x_bar_resources(pci: *mut c_void, out: *mut bar_admission::Resources) -> i32;
     fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
@@ -176,6 +178,27 @@ pub(crate) struct PciInfo {
     pub config_accessible: u32,
     pub chipset_businfo: u64,
     pub chipset_revision: u32,
+}
+
+struct BarReader(*mut c_void);
+impl bar_admission::Reader for BarReader {
+    fn config(&mut self, offset: u16) -> Result<u32, i32> {
+        let mut value = 0;
+        let status = unsafe { nv_rs_ga10x_cfg_read32(self.0, u32::from(offset), &mut value) };
+        if status == 0 {
+            Ok(value)
+        } else {
+            Err(status)
+        }
+    }
+    fn resources(&mut self, out: &mut bar_admission::Resources) -> Result<(), i32> {
+        let status = unsafe { nv_rs_ga10x_bar_resources(self.0, out) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(status)
+        }
+    }
 }
 
 // ---- logging: a static message and up to four values ----
@@ -463,12 +486,19 @@ pub(crate) struct Ga10xGsp {
     /// A failed runtime suspend does not prove that GR/media stopped. Do not
     /// erase that fact merely because a retry finds the falcons reset.
     retire_unload_failed: bool,
+    /// A successful firmware runtime failed read-only BAR admission. No
+    /// automatic unload/reset/drain/free is authorized by this discrepancy.
+    pub(crate) admission_hold: bool,
+    bar_guard: bool,
+    bar_before: bar_admission::Snapshot,
+    bar_after: bar_admission::Snapshot,
     /// Both firmware shutdown and PCI mastering/readback/drain were confirmed.
     dma_quiesced: bool,
     pub layout: fw::FbLayout,
     pub init_static_info: fw::StaticInfo,
     pub init_static_info_valid: bool,
     runtime_instance: u32,
+    runtime_epoch: u64,
     wpr: nv_rs_core::gpu::gsp_boot::GspFwWprMeta,
     queues: fw::Queues,
     vb: fw::VbiosFwsec,
@@ -3082,7 +3112,113 @@ impl Ga10xGsp {
     }
 
     #[inline(never)]
+    fn log_bar_snapshot(&self, after: bool, status: i32) {
+        let s = if after {
+            &self.bar_after
+        } else {
+            &self.bar_before
+        };
+        self.note(
+            b"BAR admission phase, epoch, instance, errno\0",
+            u64::from(after),
+            self.runtime_epoch,
+            u64::from(self.runtime_instance),
+            status as u64,
+        );
+        self.note(
+            b"BAR admission domain, BDF, identity, subsystem\0",
+            u64::from(s.resources.domain),
+            u64::from(s.resources.bdf),
+            u64::from(s.resources.identity),
+            u64::from(s.resources.subsystem),
+        );
+        for (i, r) in s
+            .resources
+            .bars
+            .iter()
+            .chain(s.resources.parents.iter())
+            .enumerate()
+        {
+            self.note(
+                b"BAR admission range index, phase, epoch, flags\0",
+                i as u64,
+                u64::from(after),
+                self.runtime_epoch,
+                r.flags,
+            );
+            self.note(
+                b"BAR admission range index, physical, bus, bytes\0",
+                i as u64,
+                r.start,
+                r.bus,
+                r.bytes,
+            );
+        }
+        for (i, off) in bar_admission::OFFSETS.iter().enumerate() {
+            if s.read_mask & (1 << i) != 0 {
+                self.note(
+                    b"BAR admission config offset, value, phase, epoch\0",
+                    u64::from(*off),
+                    u64::from(s.config[i]),
+                    u64::from(after),
+                    self.runtime_epoch,
+                );
+            }
+        }
+        self.note(
+            b"BAR admission ReBAR offset, header, control offset, read mask\0",
+            u64::from(s.rebar_offset),
+            u64::from(s.rebar_header),
+            u64::from(s.control_offset),
+            u64::from(s.read_mask),
+        );
+        self.note(
+            b"BAR admission capability, control, complete, timestamp\0",
+            u64::from(s.capability),
+            u64::from(s.control),
+            u64::from(s.complete),
+            now_ns(),
+        );
+    }
+
+    #[inline(never)]
+    fn bar_admission_before(&mut self) -> Result<(), i32> {
+        if self.admission_hold {
+            return Err(EBUSY);
+        }
+        // This bounded guard covers the two physically targeted chip profiles.
+        // Do not apply TU106's override encoding to other architectures.
+        if self.abi() != GspAbiVersion::R620 || !matches!(self.boot_id.chip_id, 0x166 | 0x174) {
+            return Ok(());
+        }
+        self.bar_guard = true;
+        let result = bar_admission::capture(&mut BarReader(self.pci), &mut self.bar_before);
+        self.log_bar_snapshot(false, result.as_ref().err().copied().unwrap_or(0));
+        result
+    }
+
+    #[inline(never)]
+    fn bar_admission_after(&mut self) -> Result<(), i32> {
+        if self.admission_hold {
+            return Err(EBUSY);
+        }
+        if !self.bar_guard {
+            return Ok(());
+        }
+        // Establish durable ownership BEFORE any fallible post-GMC read. A
+        // read error is not proof firmware stopped or a reason to reset it.
+        self.admission_hold = true;
+        let result = bar_admission::capture(&mut BarReader(self.pci), &mut self.bar_after)
+            .and_then(|()| bar_admission::retained(&self.bar_before, &self.bar_after));
+        self.log_bar_snapshot(true, result.as_ref().err().copied().unwrap_or(0));
+        result?;
+        self.admission_hold = false;
+        Ok(())
+    }
+
+    #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
+        self.bar_admission_before()?;
         self.program_sysmem_flush()?;
         self.bootloader_load()?;
         self.gsprm_load()?;
@@ -3334,6 +3470,9 @@ impl Ga10xGsp {
                 self.dump(b"GMCAPI initialization failed\0");
                 return Err(e);
             }
+            // Before boot_rm, native memory/identity mappings, ACTIVE and peer
+            // facts. Failure keeps running=true and the complete live owner.
+            self.bar_admission_after()?;
         } else {
             let seq = u32::MAX; // GSP_INIT_DONE is an event; it carries no sequence of ours
             let mut none = [0u8; 0];
@@ -3666,6 +3805,12 @@ impl Ga10xGsp {
     /// than silently dropping an unrestored clock state.
     #[inline(never)]
     pub fn fini(&mut self) -> FiniStatus {
+        if self.admission_hold {
+            return FiniStatus {
+                dma_closed: false,
+                pending_hbm_baseline: self.ga100_hbm_baseline,
+            };
+        }
         if !self.dma_quiesced && self.unload() {
             let status = unsafe { nv_rs_pci_quiesce_dma(self.pci) };
             if status == 0 {
@@ -3740,12 +3885,14 @@ pub(crate) fn retry_ga100_hbm_baseline_restore(pci: *mut c_void, baseline: u32) 
 pub(crate) fn boot(
     pci: *mut c_void,
     runtime_instance: u32,
+    runtime_epoch: u64,
 ) -> Result<Heap<Ga10xGsp>, (i32, bool, u32, *mut Ga10xGsp)> {
     // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context).
     let mut h = unsafe { Heap::<Ga10xGsp>::zeroed() }.ok_or((ENOMEM, false, 0, ptr::null_mut()))?;
     let g = h.get();
     Ga10xGsp::new_into(g, pci);
     g.runtime_instance = runtime_instance;
+    g.runtime_epoch = runtime_epoch;
     // GA10x addresses 47 bits. nvdriver's probe holds the device at 32 bits for its lifetime: widen the streaming
     // mask first, or the system memory of every client (mapped per page with the DMA API) would be bounced through
     // swiotlb. The coherent mask stays at the probe's width, so our own buffers come from below 4 GiB (a 47-bit context

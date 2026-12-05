@@ -1355,6 +1355,9 @@ impl Ga10xGpu {
     /// Returns `(dma_retained, pending_hbm_baseline)`.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        if !self.gsp.is_null() && unsafe { (*self.gsp).admission_hold } {
+            return (true, unsafe { (*self.gsp).fini().pending_hbm_baseline });
+        }
         crate::ga10x_events::stop(self);
         let mut pending_hbm_baseline = 0u32;
         if !self.gsp.is_null() {
@@ -1577,7 +1580,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         }
         // This reserved runtime slot is unique until firmware has stopped. It
         // is the GSP instance, not the PCI ID or a later client-attach index.
-        match ga10x_gsp::boot(pci, runtime_instance as u32) {
+        match ga10x_gsp::boot(pci, runtime_instance as u32, epoch) {
             Ok(gsp) => g.gsp = gsp.into_raw(),
             Err((error, dma_retained, pending_hbm, retained)) => {
                 g.gsp = retained;
@@ -1720,6 +1723,15 @@ pub(crate) fn end(gpu_id: u32) -> Result<(), i32> {
             continue;
         }
         let epoch = s.epoch.load(Ordering::Acquire);
+        let owner = s.gpu.load(Ordering::Acquire);
+        if !owner.is_null() && unsafe { !(*owner).gsp.is_null() && (*(*owner).gsp).admission_hold }
+        {
+            // A live resource-admission refusal has no clients or peer facts.
+            // Keep the exact slot/epoch/PCI owner without UVM or teardown work.
+            s.state.store(state, Ordering::Release);
+            result = Err(EBUSY);
+            continue;
+        }
         s.retiring.store(true, Ordering::Release);
         // Keep BAR1 and native ownership intact until other GPUs confirm their
         // incoming mappings are gone. No stop has occurred on this failure, so

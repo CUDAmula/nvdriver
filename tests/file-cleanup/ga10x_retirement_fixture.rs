@@ -194,6 +194,7 @@ impl Dma {
 }
 struct Ga10xGsp {
     pci: *mut c_void,
+    admission_hold: bool,
     retire_unload_failed: bool,
     dma_quiesced: bool,
     dma_open: bool,
@@ -223,6 +224,7 @@ impl Ga10xGsp {
     fn new(family: Family) -> Self {
         Self {
             pci: ptr::null_mut(),
+            admission_hold: false,
             retire_unload_failed: false,
             dma_quiesced: false,
             dma_open: true,
@@ -530,6 +532,37 @@ fn check_peer_retirement_gate() {
     assert_eq!(reserve_epoch(), None);
     NEXT_EPOCH.store(1000, Ordering::Release);
 }
+
+fn check_bar_admission_hold() {
+    reset_world();
+    let mut gsp = Ga10xGsp::new(Family::Turing);
+    gsp.admission_hold = true;
+    let owner = install_slot(0, 7, 0x1000, gsp);
+    let slot = &SLOTS[0];
+    slot.state.store(QUARANTINED, Ordering::Release);
+    slot.dma_leaked.store(true, Ordering::Release);
+    let epoch = slot.epoch.load(Ordering::Acquire);
+    for _ in 0..3 {
+        assert_eq!(end(7), Err(EBUSY));
+        assert_eq!(
+            unsafe { nv_rs_ga10x_retry_retire(0x1000 as *mut c_void) },
+            EBUSY
+        );
+        assert_eq!(unsafe { (*owner).teardown() }, (true, 0));
+        assert!(!unsafe { (*(*owner).gsp).fini() }.dma_closed);
+        assert!(
+            events().is_empty(),
+            "held admission must not stop/reset/drain/free"
+        );
+        assert_eq!(slot.gpu.load(Ordering::Acquire), owner);
+        assert_eq!(slot.epoch.load(Ordering::Acquire), epoch);
+        assert_eq!(slot.pci_token.load(Ordering::Acquire), 0x1000);
+        assert_eq!(slot.state.load(Ordering::Acquire), QUARANTINED);
+        assert!(!cache_stop_confirmed(7));
+        assert!(!stopped_epoch_matches(7, epoch));
+    }
+    discard_slot(0); // Mock-only disposal, never driver recovery.
+}
 fn check_slot_retirement() {
     reset_world();
     let p = install_slot(0, 7, 0x1000, Ga10xGsp::new(Family::Ampere));
@@ -814,6 +847,7 @@ fn main() {
     assert!(unsafe { pool.close_after_dma_stop() });
     assert!(events().is_empty());
     check_slot_retirement();
+    check_bar_admission_hold();
     check_cache_lifetime_history();
     println!("GA10x production retirement: success ordering, suspend transport/status/ack latches, BAR0 loss, PCI failures/retry, firmware/pool close retry, reset/booter failures, pre-FRTS drain, HBM retention and FSP/FMC branches, slot quarantine/retry, exact PCI identity, partial all-GPU retirement and HBM-only quarantine, peer-retirement veto, post-stop UVM retention, unique boot epochs, durable native cache-stop history, bounded record capacity and admission gating passed");
 }
