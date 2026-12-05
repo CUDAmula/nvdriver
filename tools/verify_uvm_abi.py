@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix='uvm-abi-') as td:
         uvm = ko/'nvidia-uvm'
         table = routes((uvm/'uvm.c').read_text())
         assert len(table) == count and len({x[0] for x in table}) == count
-        sources += [uvm/'uvm.c', uvm/'uvm_ioctl.h', uvm/'uvm_linux_ioctl.h', uvm/'uvm_types.h', uvm/'nv_uvm_user_types.h', ko/'common/inc/nvtypes.h']
+        sources += [uvm/'uvm.c', uvm/'uvm_ioctl.h', uvm/'uvm_linux_ioctl.h', uvm/'uvm_types.h', ko/'common/inc/nv_uvm_user_types.h', ko/'common/inc/nvtypes.h']
         c = ['#include <stddef.h>', '#include <stdio.h>', '#include "uvm_linux_ioctl.h"', 'int main(void) {']
         for name, init, heap in table:
             c.append(f'printf("route %x {name} %zu %zu {int(init)} {int(heap)}\\n", (unsigned){name}, sizeof({name}_PARAMS), offsetof({name}_PARAMS,rmStatus));')
