@@ -15,7 +15,11 @@ def main():
  for name in ['prepare_bar_script','verify_bar_script_firmware']:
   m=re.search(r'^    fn '+name+r'\([^{}]*\{.*?^    \}',code,re.M|re.S);assert m,name;parts.append(m[0])
  init=re.search(r'^    fn init\([^{}]*\{.*?^    \}',code,re.M|re.S)[0]
- assert init.index('self.vbios_load()?')<init.index('self.prepare_bar_script()?')<init.index('self.gsprm_load()?')
+ assert init.index('self.vbios_load()?')<init.index('self.prepare_bar_script()?')
+ boot=re.search(r'^    fn boot\([^{}]*\{.*?^    \}',code,re.M|re.S)[0]
+ assert boot.index('self.gsprm_load()?')<boot.index('self.fwsec_frts()?')
+ public=re.search(r'^pub\(crate\) fn boot\([^{}]*\{.*?^\}',code,re.M|re.S)[0]
+ assert public.index('g.init()')<public.index('g.boot()')
  copy=re.search(r'^    fn gsprm_copy\([^{}]*\{.*?^    \}',code,re.M|re.S)[0]
  assert copy.index('self.verify_bar_script_firmware(image)?')<copy.index('Self::upload_radix3(')
  sysinfo=re.search(r'^    fn gmc_system_info\([^{}]*\{.*?^    \}',code,re.M|re.S)[0]
@@ -30,7 +34,15 @@ def main():
  snapshot='fn before()->bar_admission::Snapshot{bar_admission::Snapshot{'+','.join(k+':'+v for k,v in fields.items())+'}}\n'
  subprocess.run(['cargo','build','--offline','-p','nv-rs-core','--lib'],cwd=root,check=True)
  with tempfile.TemporaryDirectory(prefix='bar-script-') as td:
-  d=Path(td);(d/'bar_script_production.inc').write_text('impl Ga10xGsp{\n'+'\n'.join(parts)+'\n}\n')
+  d=Path(td)
+  adapter=(root/'kernel-open/nvidia/clock_store_adapter.c').read_text()
+  cm=re.search(r'^int nv_rs_clock_store_sha256\([^{}]*\{.*?^\}',adapter,re.M|re.S);assert cm
+  (d/'bar_script_hash_production.inc').write_text(cm[0]+'\n')
+  cf=root/'tests/file-cleanup/bar_script_hash_fixture.c';(d/cf.name).write_bytes(cf.read_bytes())
+  for flag in [0,1]:
+   subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-DHAVE_SHA='+str(flag),str(d/cf.name),'-o',str(d/'hash-fixture')],check=True)
+   subprocess.run([str(d/'hash-fixture')],check=True)
+  (d/'bar_script_production.inc').write_text('impl Ga10xGsp{\n'+'\n'.join(parts)+'\n}\n')
   (d/'bar_script_snapshot.inc').write_text(snapshot)
   f=root/'tests/file-cleanup/bar_script_fixture.rs';(d/f.name).write_bytes(f.read_bytes())
   subprocess.run([a.rustc,'--edition=2024','-Dwarnings',str(d/f.name),'--extern','nv_rs_core='+str(root/'target/debug/libnv_rs_core.rlib'),'-L','dependency='+str(root/'target/debug/deps'),'-o',str(d/'fixture')],check=True)
