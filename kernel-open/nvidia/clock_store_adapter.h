@@ -7,4 +7,5 @@ bool nv_rs_clock_store_process_context(void);
  * aligned. Rust firmware scratch initialization relies on this contract. */
 void *nv_rs_clock_store_alloc(size_t bytes);
 int nv_rs_clock_store_free(void *buffer);
+int nv_rs_clock_store_sha256(const void *buffer, size_t bytes, u8 out[32]);
 #endif

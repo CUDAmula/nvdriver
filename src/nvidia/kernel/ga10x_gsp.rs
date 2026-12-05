@@ -21,12 +21,12 @@ use nv_rs_core::gpu::chip_arch::BootId;
 
 use crate::dma::LinuxDma;
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
-use nv_rs_core::gpu::bar_admission;
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
 use nv_rs_core::gpu::gsp_sequencer::Command;
+use nv_rs_core::gpu::{bar_admission, bar_script_override};
 use nv_rs_core::gpu::{fsp, gmcapi, gmcapi_boot};
 
 unsafe extern "C" {
@@ -41,6 +41,7 @@ unsafe extern "C" {
     fn nv_rs_clock_monotonic_ns() -> u64;
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
+    fn nv_rs_clock_store_sha256(pointer: *const c_void, bytes: usize, out: *mut u8) -> i32;
     fn nv_rs_firmware_request(
         pci: *mut c_void,
         name: *const u8,
@@ -70,6 +71,7 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_rmapi_set_tensor_fp32_rate(gpu_id: u32, rate: u8);
     fn nv_rs_dyn_bar1_p2p() -> bool;
+    fn nv_rs_preserve_tu106_bar1() -> bool;
     fn nv_rs_pci_resizable_bar_enabled() -> bool;
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
@@ -557,6 +559,10 @@ pub(crate) struct Ga10xGsp {
     bar_pmc: [u32; 2],
     bar_before: bar_admission::Snapshot,
     bar_after: bar_admission::Snapshot,
+    // CPU-only checked plan; all-zero is valid storage but never serializable.
+    bar_script: bar_script_override::Plan,
+    bar_script_prepared: bool,
+    bar_script_firmware_verified: bool,
     bar_startup: [BarStartupMark; BAR_STARTUP_PHASES],
     gmc_init_observing: bool,
     gmc_boot_request: GmcBootRequest,
@@ -1427,6 +1433,7 @@ impl Ga10xGsp {
             return Err(EINVAL);
         }
         let image = elf.fwimage().ok_or(EINVAL)?;
+        self.verify_bar_script_firmware(image)?;
         let profile = self.boot_id.profile().ok_or(EOPNOTSUPP)?;
         let sig = elf.signature_for(&profile, false).ok_or(EINVAL)?;
         let runs = (image.len() as u64).div_ceil(IMAGE_RUN) as usize;
@@ -2730,6 +2737,7 @@ impl Ga10xGsp {
         if !self.is_fmc_boot() {
             self.vbios_load()?;
         }
+        self.prepare_bar_script()?;
         // Match `kmemsysReadUsableFbSize_GA102`: `NV_USABLE_FB_SIZE_IN_MB` (`0x1183a4`) reports
         // the exact usable FB size (e.g. 8188 MiB on RTX 4060 AD107 vs 8192 MiB in `0x100ce0`),
         // preventing `FWSEC-FRTS` error `0xbf`. Fall back to `read_vram_bytes_for_family` when
@@ -2856,6 +2864,67 @@ impl Ga10xGsp {
         }
     }
 
+    /// Immutable retained ROM, before any FWSEC/GSP execution. The module
+    /// option is read-only for the lifetime of this owner. No ROM/config write.
+    #[inline(never)]
+    fn prepare_bar_script(&mut self) -> Result<(), i32> {
+        if !bar_script_override::requested(
+            unsafe { nv_rs_preserve_tu106_bar1() },
+            self.boot_id.chip_id,
+            self.bar_before.resources.identity,
+        )? {
+            return Ok(());
+        }
+        if self.release != nv_rs_core::gpu::gsp_image::GspFwRelease::V620_85_02
+            || !self.bar_guard
+            || self.vbios.is_null()
+            || self.bar_script_prepared
+        {
+            return Err(EINVAL);
+        }
+        let rom = rom_slice(self.vbios);
+        let mut digest = [0u8; 32];
+        let rc = unsafe {
+            nv_rs_clock_store_sha256(rom.as_ptr().cast(), rom.len(), digest.as_mut_ptr())
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        let plan = bar_script_override::prepare(&self.bar_before, rom, &digest)?;
+        self.bar_script = plan;
+        self.bar_script_prepared = true;
+        self.note(
+            b"TU106 RAM script plan: profile, ROM offset, admitted610, epoch\0",
+            1,
+            0xd848,
+            u64::from(self.bar_before.config[13]),
+            self.runtime_epoch,
+        );
+        Ok(())
+    }
+
+    /// Pin the consumer and parser whose instructions were reviewed/replayed.
+    /// Called on the actual requested .fwimage before firmware DMA staging.
+    #[inline(never)]
+    fn verify_bar_script_firmware(&mut self, image: &[u8]) -> Result<(), i32> {
+        if !self.bar_script_prepared {
+            return Ok(());
+        }
+        self.bar_script_firmware_verified = false;
+        let mut digest = [0u8; 32];
+        let rc = unsafe {
+            nv_rs_clock_store_sha256(image.as_ptr().cast(), image.len(), digest.as_mut_ptr())
+        };
+        if rc != 0 {
+            return Err(rc);
+        }
+        if digest != bar_script_override::FWIMAGE_SHA256 {
+            return Err(EINVAL);
+        }
+        self.bar_script_firmware_verified = true;
+        Ok(())
+    }
+
     /// Build R620's request from Linux PCI facts and the existing ACPI provider.
     /// This target path is bare-metal x86_64 TU10x/TU11x/GA10x only.
     #[inline(never)]
@@ -2954,7 +3023,16 @@ impl Ga10xGsp {
             driver_version: self.release.fw_version().as_bytes(),
             ..Default::default()
         };
-        gmcapi::encode_boot_system_info(&si, &self.boot_registry_options(), words).map_err(fw_errno)
+        if self.bar_script_prepared && !self.bar_script_firmware_verified {
+            return Err(EINVAL);
+        }
+        gmcapi::encode_boot_system_info_with_bar_script(
+            &si,
+            &self.boot_registry_options(),
+            self.bar_script_prepared.then_some(&self.bar_script),
+            words,
+        )
+        .map_err(fw_errno)
     }
 
     #[inline(never)]

@@ -35,6 +35,7 @@ bool nv_rs_live_pci_irq(void);
 bool nv_rs_unlock_ada_tensor(void);
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
 bool nv_rs_dyn_bar1_p2p(void);
+bool nv_rs_preserve_tu106_bar1(void);
 bool nv_rs_disable_ecc(void);
 bool nv_rs_unpriv_profiling(void);
 u32 nv_rs_v100_hbm_ndiv(void);

@@ -455,6 +455,10 @@ static bool dyn_bar1_p2p = true;
 module_param(dyn_bar1_p2p, bool, 0444);
 MODULE_PARM_DESC(dyn_bar1_p2p, "Enable Dynamic BAR1 P2P (RMDynBar1P2PEnable=1 + RMDisableFeatureDisablement=1) in GSP-RM registry (default: 1)");
 bool nv_rs_dyn_bar1_p2p(void) { return dyn_bar1_p2p; }
+static bool preserve_tu106_bar1;
+module_param(preserve_tu106_bar1, bool, 0444);
+MODULE_PARM_DESC(preserve_tu106_bar1, "Opt-in exact TU106 ROM/R620 RAM script override preserving admitted 8GiB BAR1 (default: 0)");
+bool nv_rs_preserve_tu106_bar1(void) { return preserve_tu106_bar1; }
 static bool disable_ecc;
 module_param(disable_ecc, bool, 0444);
 MODULE_PARM_DESC(disable_ecc, "Zero-reboot dynamic ECC disable toggle for RMAPI/UVM/GSP-RM without flashing InfoROM (default: 0)");

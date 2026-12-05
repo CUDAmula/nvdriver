@@ -604,9 +604,23 @@ pub fn encode_boot_system_info(
     options: &crate::gpu::ga10x_gsp::BootRegistryOptions,
     out: &mut [u64],
 ) -> Result<usize> {
+    encode_boot_system_info_with_bar_script(si, options, None, out)
+}
+
+/// Optional exact-profile RAM ROM override. Ordinary and legacy boot policy is
+/// unchanged; a zero/unprepared plan or caller registry is refused before output.
+pub fn encode_boot_system_info_with_bar_script(
+    si: &SystemInfo<'_>,
+    options: &crate::gpu::ga10x_gsp::BootRegistryOptions,
+    script: Option<&crate::gpu::bar_script_override::Plan>,
+    out: &mut [u64],
+) -> Result<usize> {
     if !si.registry.is_empty() {
         return Err(Error::BadLayout);
     }
+    let script = script
+        .map(|plan| plan.payload().map_err(|_| Error::BadLayout))
+        .transpose()?;
     let used = encode_system_info(si, out)?;
     let available = out.len() - used;
     let mut kv = Nvkv::new(&mut out[used..]);
@@ -614,6 +628,10 @@ pub fn encode_boot_system_info(
         kv.string8(si_key::REGKEY_NAME, name);
         kv.imm32(si_key::REGKEY_VALUE_U32, value);
     });
+    if let Some(payload) = script {
+        kv.string8(si_key::REGKEY_NAME, crate::gpu::bar_script_override::NAME);
+        kv.array8(si_key::REGKEY_VALUE_BINARY, payload);
+    }
     if kv.len() > available {
         return Err(Error::Truncated);
     }
@@ -1703,6 +1721,72 @@ mod tests {
             assert_eq!(count, 1);
             assert!(words[used..].iter().all(|&word| word == u64::MAX));
         }
+    }
+
+    #[test]
+    fn boot_rom_override_has_one_binary_key_and_preserves_existing_words() {
+        use crate::gpu::bar_script_override::{self as profile, Plan};
+        let (before, rom) = profile::tests::fixture();
+        let plan = profile::prepare(&before, &rom, &profile::ROM_SHA256).unwrap();
+        let si = sample_si();
+        let options = crate::gpu::ga10x_gsp::BootRegistryOptions::default();
+        let mut plain = [u64::MAX; 512];
+        let used = encode_boot_system_info(&si, &options, &mut plain).unwrap();
+        let mut patched = [u64::MAX; 512];
+        let n = encode_boot_system_info_with_bar_script(&si, &options, Some(&plan), &mut patched)
+            .unwrap();
+        assert_eq!(&patched[..used], &plain[..used]);
+        assert!(patched[n..].iter().all(|&v| v == u64::MAX));
+        // Independent literal NVKV array8 headers, NUL-terminated key and
+        // exact fourteen payload bytes. Padding must remain zero.
+        assert_eq!(
+            &patched[used..n],
+            &[
+                0x0000000e30003070,
+                0x727265764f6d6f72,
+                0x0000003030656469,
+                0x0000000e30003073,
+                0x00d8487900430690,
+                0x000000001b810400,
+            ]
+        );
+        let mut untouched = [0xabab; 512];
+        assert_eq!(
+            encode_boot_system_info_with_bar_script(
+                &si,
+                &options,
+                Some(&Plan::default()),
+                &mut untouched
+            ),
+            Err(Error::BadLayout)
+        );
+        assert_eq!(untouched, [0xabab; 512]);
+        for cap in used..n {
+            assert_eq!(
+                encode_boot_system_info_with_bar_script(
+                    &si,
+                    &options,
+                    Some(&plan),
+                    &mut patched[..cap]
+                ),
+                Err(Error::Truncated)
+            );
+        }
+        let entries = [RegistryEntry {
+            name: b"romOverride00",
+            value: RegistryValue::Binary(plan.payload().unwrap()),
+        }];
+        let mut duplicate = si;
+        duplicate.registry = &entries;
+        assert_eq!(
+            encode_boot_system_info_with_bar_script(
+                &duplicate,
+                &options,
+                Some(&plan),
+                &mut patched
+            ),
+            Err(Error::BadLayout)
+        );
     }
 
     #[test]
