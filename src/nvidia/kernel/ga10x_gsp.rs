@@ -183,6 +183,24 @@ pub(crate) struct PciInfo {
 }
 
 struct BarReader(*mut c_void);
+
+// One-shot, heap-owned evidence. These observations never grant admission or
+// change boot/retirement policy. Phase numbers are a stable diagnostic ABI:
+// 0 preflight, 1 init, 2 pre-FWSEC, 3 FRTS, 4 RISC-V reset, 5 Booter Load,
+// 6 MSGQ linked, 7 GMC initialized. Only the prepared TU106/GA104 use them.
+const BAR_STARTUP_PHASES: usize = 8;
+struct BarStartupMark {
+    attempted: bool,
+    snapshot: bar_admission::Snapshot,
+    status: i32,
+    mirror_status: i32,
+    mirror: [u32; 2],
+    mirror_reads: u32,
+    config_after: u32,
+    started_ns: u64,
+    finished_ns: u64,
+}
+
 impl bar_admission::Reader for BarReader {
     fn config(&mut self, offset: u16) -> Result<u32, i32> {
         let mut value = 0;
@@ -495,6 +513,7 @@ pub(crate) struct Ga10xGsp {
     bar_pmc: [u32; 2],
     bar_before: bar_admission::Snapshot,
     bar_after: bar_admission::Snapshot,
+    bar_startup: [BarStartupMark; BAR_STARTUP_PHASES],
     /// Both firmware shutdown and PCI mastering/readback/drain were confirmed.
     dma_quiesced: bool,
     pub layout: fw::FbLayout,
@@ -3292,6 +3311,104 @@ impl Ga10xGsp {
     }
 
     #[inline(never)]
+    fn bar_startup_mark(&mut self, phase: usize) {
+        if !self.bar_guard || self.admission_hold || phase >= BAR_STARTUP_PHASES {
+            return;
+        }
+        let mark = &mut self.bar_startup[phase];
+        if mark.attempted {
+            return;
+        }
+        mark.attempted = true;
+        mark.started_ns = now_ns();
+        mark.status = bar_admission::capture(&mut BarReader(self.pci), &mut mark.snapshot)
+            .err()
+            .unwrap_or(0);
+        // capture may be complete but fail advertisement validation: that is
+        // precisely the discrepancy being investigated. Independently require
+        // the original mapping, resources, exact PCI identity and memory decode
+        // before touching the MMIO view. A partial capture never suffices.
+        mark.mirror_status = EIO;
+        if mark.snapshot.complete
+            && mark.snapshot.resources == self.bar_before.resources
+            && mark.snapshot.config[0] == self.bar_before.config[0]
+            && mark.snapshot.config[1] & 2 != 0
+        {
+            let result = (|| {
+                if self.regs.rd_checked(0)? != self.bar_pmc[0]
+                    || self.regs.rd_checked(0xa00)? != self.bar_pmc[1]
+                {
+                    return Err(ENODEV);
+                }
+                // No selector write: the target XVE config mirror is directly
+                // mapped in BAR0. Keep both views and reject unstable evidence.
+                for value in &mut mark.mirror {
+                    *value = self.regs.rd_checked(0x88610)?;
+                    mark.mirror_reads += 1;
+                }
+                mark.config_after = bar_admission::Reader::config(&mut BarReader(self.pci), 0x610)?;
+                if mark.config_after == u32::MAX
+                    || mark.config_after != mark.snapshot.config[13]
+                    || mark.mirror[0] != mark.mirror[1]
+                {
+                    return Err(EIO);
+                }
+                Ok(())
+            })();
+            mark.mirror_status = result.err().unwrap_or(0);
+        }
+        mark.finished_ns = now_ns();
+        note(
+            self.pci,
+            b"BAR startup phase, epoch, instance, capture errno\0",
+            phase as u64,
+            self.runtime_epoch,
+            u64::from(self.runtime_instance),
+            mark.status as u64,
+        );
+        note(
+            self.pci,
+            b"BAR startup domain, BDF, identity, complete\0",
+            u64::from(mark.snapshot.resources.domain),
+            u64::from(mark.snapshot.resources.bdf),
+            u64::from(mark.snapshot.config[0]),
+            u64::from(mark.snapshot.complete),
+        );
+        note(
+            self.pci,
+            b"BAR startup config610, capability, control, read mask\0",
+            u64::from(mark.snapshot.config[13]),
+            u64::from(mark.snapshot.capability),
+            u64::from(mark.snapshot.control),
+            u64::from(mark.snapshot.read_mask),
+        );
+        note(
+            self.pci,
+            b"BAR startup MMIO88610 first, second, reads, errno\0",
+            u64::from(mark.mirror[0]),
+            u64::from(mark.mirror[1]),
+            u64::from(mark.mirror_reads),
+            mark.mirror_status as u64,
+        );
+        note(
+            self.pci,
+            b"BAR startup config610 after, start ns, end ns, phase\0",
+            u64::from(mark.config_after),
+            mark.started_ns,
+            mark.finished_ns,
+            phase as u64,
+        );
+        note(
+            self.pci,
+            b"BAR startup BAR0 mapped, bytes, BAR1 physical, bytes\0",
+            mark.snapshot.resources.mapped_bar0[0],
+            mark.snapshot.resources.mapped_bar0[1],
+            mark.snapshot.resources.bars[1].start,
+            mark.snapshot.resources.bars[1].bytes,
+        );
+    }
+
+    #[inline(never)]
     fn boot(&mut self) -> Result<(), i32> {
         self.program_sysmem_flush()?;
         self.bootloader_load()?;
@@ -3458,6 +3575,7 @@ impl Ga10xGsp {
                 );
             }
         }
+        self.bar_startup_mark(2);
         if fsp::boots_through_fsp(self.fw_family) {
             self.fsp_boot(meta_dma)?;
         } else if self.is_fmc_boot() {
@@ -3505,10 +3623,12 @@ impl Ga10xGsp {
         } else {
             self.run_ad10x_scrubber_if_needed()?;
             self.fwsec_frts()?;
+            self.bar_startup_mark(3);
             self.reset_riscv().map_err(|e| {
                 self.error(b"GSP reset into RISC-V\0", e as u64, 0, 0, 0);
                 e
             })?;
+            self.bar_startup_mark(4);
             self.fwr(GSP, 0x040, self.libos.addr() as u32);
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
             let (m0, m1) = self.run(0, SEC2, meta_dma as u32, Some((meta_dma >> 32) as u32))?;
@@ -3529,6 +3649,7 @@ impl Ga10xGsp {
                 self.dump(b"RISC-V not active after booter-load\0");
                 return Err(EIO);
             }
+            self.bar_startup_mark(5);
         }
         self.running = true;
         if self.release.abi() == GspAbiVersion::R620 {
@@ -3537,11 +3658,13 @@ impl Ga10xGsp {
                 self.dump(b"MSGQ v2 linking failed\0");
                 return Err(e);
             }
+            self.bar_startup_mark(6);
             if let Err(e) = self.gmc_init() {
                 self.running = false;
                 self.dump(b"GMCAPI initialization failed\0");
                 return Err(e);
             }
+            self.bar_startup_mark(7);
             // Before boot_rm, native memory/identity mappings, ACTIVE and peer
             // facts. Failure keeps running=true and the complete live owner.
             self.bar_admission_after()?;
@@ -3980,6 +4103,7 @@ pub(crate) fn boot(
     if !g.bar_guard {
         g.boot_id = BootId::from_pmc_boot(g.regs.rd(0), g.regs.rd(0xa00));
     }
+    g.bar_startup_mark(0);
     // GA10x addresses 47 bits. nvdriver's probe holds the device at 32 bits for its lifetime: widen the streaming
     // mask first, or the system memory of every client (mapped per page with the DMA API) would be bounced through
     // swiotlb. The coherent mask stays at the probe's width, so our own buffers come from below 4 GiB (a 47-bit context
@@ -4012,7 +4136,10 @@ pub(crate) fn boot(
         unsafe { nv_rs_pci_bus_master(pci, true) };
         g.bus_master = true;
     }
-    let r = g.init().and_then(|()| g.boot());
+    let r = g.init().and_then(|()| {
+        g.bar_startup_mark(1);
+        g.boot()
+    });
     if let Err(e) = r {
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         let fini = g.fini();
