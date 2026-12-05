@@ -482,7 +482,12 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
 
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
 #[inline(never)]
-fn validate(cmd: u32, params_len: usize, allow_nice_boost: bool) -> Result<(), u32> {
+fn validate(
+    cmd: u32,
+    params_len: usize,
+    allow_nice_boost: bool,
+    abi: nv_rs_core::gpu::gsp_rpc::GspAbiVersion,
+) -> Result<(), u32> {
     let Some(m) = nv_rs_core::rmapi::server::control_info(cmd) else {
         return Err(ST_NOT_SUPPORTED);
     };
@@ -491,11 +496,12 @@ fn validate(cmd: u32, params_len: usize, allow_nice_boost: bool) -> Result<(), u
     {
         return Err(ST_INVALID_ARGUMENT);
     }
-    if m.flags & RMCTRL_INTERNAL != 0 {
+    let flags = nv_rs_core::gpu::gsp_controls::control_flags(cmd, m.flags, abi);
+    if flags & RMCTRL_INTERNAL != 0 {
         return Err(ST_NOT_SUPPORTED);
     }
     let admin = unsafe { nv_rs_os_capable_admin() };
-    if m.flags & RMCTRL_PRIVILEGED != 0 && !admin {
+    if flags & RMCTRL_PRIVILEGED != 0 && !admin {
         return Err(ST_INSUFFICIENT_PERMISSIONS);
     }
     // Stock RM runs with the resource server's access rights on (`serverConstruct`: bRsAccessEnabled), so the
@@ -507,7 +513,7 @@ fn validate(cmd: u32, params_len: usize, allow_nice_boost: bool) -> Result<(), u
     if m.access_right != 0 && !admin && !allow_nice_boost {
         return Err(ST_INSUFFICIENT_PERMISSIONS);
     }
-    if m.flags & (RMCTRL_NON_PRIVILEGED | RMCTRL_PRIVILEGED | RMCTRL_INTERNAL) == 0 {
+    if flags & (RMCTRL_NON_PRIVILEGED | RMCTRL_PRIVILEGED | RMCTRL_INTERNAL) == 0 {
         return Err(ST_INSUFFICIENT_PERMISSIONS); // kernel-only
     }
     Ok(())
@@ -560,7 +566,7 @@ pub(crate) fn pre(
                 && params.len() >= 4
                 && rd(params, 0) == 2
                 && crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice)));
-    if let Err(st) = validate(cmd, params.len(), allow_nice_boost) {
+    if let Err(st) = validate(cmd, params.len(), allow_nice_boost, g.gsp_abi()) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
             trace(
                 b"control unknown to the tables: nvdriver's (object, command)\0",

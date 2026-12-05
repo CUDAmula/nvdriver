@@ -3,6 +3,17 @@
 use super::ga10x_gsp::{copy, rd32, span, span_mut, wr32, zero, Error, Result};
 use super::gsp_rpc::GspAbiVersion;
 
+/// Public R620 NVOC permission for CE_GET_LCE_SHIM_INFO. Its 12-byte
+/// parameter layout is unchanged, but 620.85.02 replaces PRIVILEGED (4)
+/// with NON_PRIVILEGED (8). Keep the legacy table and all other permissions.
+pub const fn control_flags(cmd: u32, legacy: u32, abi: GspAbiVersion) -> u32 {
+    if matches!(abi, GspAbiVersion::R620) && cmd == 0x2080_2a0c && legacy == 0x145 {
+        0x149
+    } else {
+        legacy
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InfoKind {
     Gpu,

@@ -30,10 +30,17 @@ def main():
         r'/\*flags=\*/\s*(0x[\da-fA-F]+)u,\s*/\*accessRight=\*/\s*(0x[\da-fA-F]+)u,\s*'
         r'/\*methodId=\*/\s*0x2080012fu,', exports.read_text())]
     assert policy == [(0x50158,0)], policy
+    ce_policy = [(int(m[1],16),int(m[2],16)) for m in re.finditer(
+        r'/\*flags=\*/\s*(0x[\da-fA-F]+)u,\s*/\*accessRight=\*/\s*(0x[\da-fA-F]+)u,\s*'
+        r'/\*methodId=\*/\s*0x20802a0cu,', exports.read_text())]
+    assert ce_policy == [(0x149,0)], ce_policy
     c = r'''
 #include <stddef.h>
 #include <stdio.h>
 #include "ctrl/ctrl2080/ctrl2080gpu.h"
+#include "ctrl/ctrl2080/ctrl2080ce.h"
+_Static_assert(NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO == 0x20802a0c, "CE method");
+_Static_assert(sizeof(NV2080_CTRL_CE_GET_LCE_SHIM_INFO_PARAMS) == 12, "CE size");
 int main(void) {
     printf("[%u,%u,%zu,%zu,%zu,%zu,%zu,%zu,%zu]\n",
         NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS, NV2080_CTRL_GPU_ECC_UNIT_COUNT,
@@ -72,17 +79,30 @@ static ADMIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::n
 unsafe fn nv_rs_os_capable_admin() -> bool { ADMIN.load(core::sync::atomic::Ordering::Relaxed) }
 '''+block(native,'fn validate(')+r'''
 fn main() {
+    use nv_rs_core::gpu::gsp_rpc::GspAbiVersion::{R580,R620};
     let m = nv_rs_core::rmapi::server::control_info(0x2080012f).unwrap();
     assert_eq!((m.param_size,m.flags,m.access_right),(1464,0x50158,0));
     assert_eq!(nv_rs_core::rmapi::server::r620_resized_control(0x2080012f),Some(1824));
     for admin in [false,true] {
         ADMIN.store(admin,core::sync::atomic::Ordering::Relaxed);
-        for size in [1464usize,1824] { assert_eq!(validate(0x2080012f,size,false),Ok(())); }
+        for size in [1464usize,1824] { assert_eq!(validate(0x2080012f,size,false,R620),Ok(())); }
         for size in [0usize,1463,1465,1823,1825] {
-            assert_eq!(validate(0x2080012f,size,false),Err(ST_INVALID_ARGUMENT));
+            assert_eq!(validate(0x2080012f,size,false,R620),Err(ST_INVALID_ARGUMENT));
+        }
+        assert_eq!(validate(0x20802a0c,12,false,R620),Ok(()));
+        assert_eq!(validate(0x20802a0c,12,false,R580),
+            if admin {Ok(())} else {Err(ST_INSUFFICIENT_PERMISSIONS)});
+        for size in [0usize,11,13] {
+            assert_eq!(validate(0x20802a0c,size,false,R620),Err(ST_INVALID_ARGUMENT));
         }
     }
-    println!("{{\"legacy_size\":1464,\"r620_size\":1824,\"native_policy_cases\":14}}");
+    for method in nv_rs_core::rmapi::control_table::METHODS {
+        if method.id != 0x20802a0c {
+            assert_eq!(nv_rs_core::gpu::gsp_controls::control_flags(method.id,method.flags,R620),method.flags);
+        }
+        assert_eq!(nv_rs_core::gpu::gsp_controls::control_flags(method.id,method.flags,R580),method.flags);
+    }
+    println!("{{\"legacy_size\":1464,\"r620_size\":1824,\"native_policy_cases\":24,\"other_method_flags_unchanged\":true}}");
 }
 '''
         (tmp/'native.rs').write_text(rust)
@@ -92,7 +112,7 @@ fn main() {
             '-o',str(tmp/'native')],check=True)
         native_result = json.loads(subprocess.check_output([str(tmp/'native')],text=True))
         files = [Path(p) for p in dependencies if Path(p).is_relative_to(ref)]
-        files += [exports,route,root/'src/nvidia/src/rmapi/server.rs',root/'src/nvidia/src/rmapi/control_table.rs',Path(__file__)]
+        files += [exports,route,root/'src/nvidia/src/rmapi/server.rs',root/'src/nvidia/src/rmapi/control_table.rs',root/'src/nvidia/src/gpu/gsp_controls.rs',Path(__file__)]
         files += dependencies_rlib
         report = dict(passed=True,compiled_abi=abi,native_validator=native_result,policy=policy,
             generated_c_sha256=hashlib.sha256(c.encode()).hexdigest(),
