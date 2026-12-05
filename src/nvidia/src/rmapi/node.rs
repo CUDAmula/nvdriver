@@ -426,9 +426,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
-    #[cfg(test)]
     #[inline]
     fn version_store(&self) -> &client::VersionStore {
+        #[cfg(test)]
         if let Some(ref store) = self.test_version_store {
             return store;
         }
