@@ -496,7 +496,7 @@ fn call_in(
     command: u32,
     fill: &[(usize, &[u8])],
 ) -> (u32, Vec<u8>) {
-    let route = ioctl::route_of(command).unwrap();
+    let route = ioctl::route_for_abi(command, environment.ioctl_abi).unwrap();
     let mut block = vec![0u8; route.size];
     // A stale status must be overwritten.
     put32(&mut block, route.status, 0xdead_beef);
@@ -4804,4 +4804,227 @@ fn failed_registration_tracks_mapping_attempts_across_same_channel_aliases() {
         mock.unavailable = None;
         file.release(&mut mock).unwrap();
     }
+}
+
+const ENV620: Environment = Environment {
+    ioctl_abi: ioctl::Abi::R620,
+    ..ENV
+};
+
+#[test]
+fn r620_free_uses_owned_extent_and_preserves_failed_retirement() {
+    let (mut file, mut mock) = ready();
+    let base = 0x40_0000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x3000
+        ),
+        0
+    );
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            base,
+            0x3000,
+            &[attributes(&UUID_A, [1, 0, 0, 0, 0])],
+            1
+        ),
+        0
+    );
+    // The exact 16-byte R620 block has a poisoned output status where R580
+    // expected length. No fabricated length or byte beyond that block is read.
+    mock.fail = Some(("unmap_external", status::INVALID_STATE));
+    assert_eq!(
+        call_in(
+            &ENV620,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &[(0, &base.to_le_bytes())]
+        )
+        .0,
+        status::INVALID_STATE.0
+    );
+    assert!(file.va_space().unwrap().ranges().any(|r| r.start == base));
+    mock.fail = None;
+    assert_eq!(
+        call_in(
+            &ENV620,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &[(0, &(base + 0x1000).to_le_bytes())]
+        )
+        .0,
+        status::INVALID_ADDRESS.0
+    );
+    let (st, block) = call_in(
+        &ENV620,
+        &mut file,
+        &mut mock,
+        ioctl::UVM_FREE,
+        &[(0, &base.to_le_bytes())],
+    );
+    assert_eq!(st, 0);
+    assert_eq!(block.len(), 16);
+    assert_eq!(ioctl::get64(&block, 0), base);
+    assert!(!file.va_space().unwrap().ranges().any(|r| r.start == base));
+    assert_eq!(
+        call_in(
+            &ENV620,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &[(0, &base.to_le_bytes())]
+        )
+        .0,
+        status::INVALID_ADDRESS.0
+    );
+}
+
+#[test]
+fn r620_unregister_uses_short_handles_and_retains_failed_release() {
+    let (mut file, mut mock) = ready();
+    mock.channels = vec![(0x60, None, vec![])];
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_0000,
+            0x10_0000
+        ),
+        0
+    );
+    let client = 0xc1d0_0001u32.to_le_bytes();
+    let handle = 0x60u32.to_le_bytes();
+    mock.unavailable = Some("release_channel");
+    let mut bytes = [0xa5u8; 20];
+    bytes[..4].copy_from_slice(&client);
+    bytes[4..8].copy_from_slice(&handle);
+    assert!(
+        file.ioctl(
+            &ENV620,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_CHANNEL,
+            &mut bytes[..12],
+            MmTarget::NotUvm
+        )
+        .is_err()
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 1);
+    assert_eq!(&bytes[12..], &[0xa5; 8]);
+    mock.unavailable = None;
+    assert_eq!(
+        file.ioctl(
+            &ENV620,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_CHANNEL,
+            &mut bytes[..12],
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&bytes, 8), 0);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    assert_eq!(&bytes[..4], &client);
+    assert_eq!(&bytes[4..8], &handle);
+    assert_eq!(&bytes[12..], &[0xa5; 8]);
+}
+
+#[test]
+fn r620_kernel_file_exact_copyback_flags_and_unsupported_operations() {
+    let mut file = KernelFile::<64, 40>::new();
+    let mut mock = Mock::default();
+    let env = Environment {
+        ioctl_abi: ioctl::Abi::R620,
+        ..MM_ENV
+    };
+    let mut init = [0u8; 16];
+    put64(&mut init, 0, 4);
+    assert_eq!(
+        file.ioctl(
+            &env,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &mut init,
+            false,
+            None
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&init, 8), 0);
+    let mut access = [0xffu8; 8];
+    assert_eq!(
+        file.ioctl(
+            &env,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS,
+            &mut access,
+            false,
+            None
+        ),
+        Ok(0)
+    );
+    assert_eq!(access[0], 0);
+    let mut range = [0u8; 24];
+    put64(&mut range, 0, 0x400000);
+    put64(&mut range, 8, 0x3000);
+    assert_eq!(
+        file.ioctl(
+            &env,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None
+        ),
+        Ok(0)
+    );
+    let mut free = [0xa5u8; 24];
+    put64(&mut free, 0, 0x400000);
+    assert_eq!(
+        file.ioctl(
+            &env,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &mut free[..16],
+            false,
+            None
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&free, 8), 0);
+    assert_eq!(&free[12..], &[0xa5; 12]);
+    assert!(
+        file.ioctl(&env, &mut mock, ioctl::UVM_FREE, &mut free, false, None)
+            .is_err()
+    );
+    for cmd in [
+        0x17, 0x18, 0x1f, 0x28, 0x29, 0x35, 0x36, 0x37, 0x09, 0x0a, 0x12, 0x13,
+    ] {
+        assert_eq!(
+            file.ioctl(&env, &mut mock, cmd, &mut [], false, None),
+            Ok(-ioctl::errno::ENOSYS)
+        );
+    }
+    let mut dma = [0xffu8; 8];
+    assert_eq!(
+        file.ioctl(&env, &mut mock, 0x52, &mut dma, false, None),
+        Ok(0)
+    );
+    assert_eq!(dma[0], 0);
+    assert_eq!(ioctl::get32(&dma, 4), 0);
+    let mut import = [0u8; 24];
+    assert_eq!(
+        file.ioctl(&env, &mut mock, 0x53, &mut import, false, None),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&import, 20), status::NOT_SUPPORTED.0);
 }

@@ -61,6 +61,19 @@ pub type UvmFile = KernelFile<MAX_RANGES, MAX_CHANNELS>;
 
 static EMPTY: UvmFile = UvmFile::new();
 
+fn configured_uvm_abi() -> ioctl::Abi {
+    let mut version = [0u8; 64];
+    let length = nv_rs_core::rmapi::client::copy_configured_driver_version(&mut version);
+    ioctl::Abi::from_configured_version(&version[..length])
+}
+
+fn uvm_environment() -> Environment {
+    Environment {
+        ioctl_abi: configured_uvm_abi(),
+        ..Environment::PROPRIETARY_BUILD
+    }
+}
+
 const EINVAL: i32 = -22;
 const ENOSYS: i32 = -38;
 const EOPNOTSUPP: i32 = -95;
@@ -2516,7 +2529,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
             ptr::write(size, 0);
             return 1;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_for_abi(command, configured_uvm_abi()) {
             Some(route) => {
                 ptr::write(size, route.size);
                 0
@@ -2556,7 +2569,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         let mut backend = KernelUvmBackend;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let rc = match (&mut *file).ioctl(
-            &Environment::PROPRIETARY_BUILD,
+            &uvm_environment(),
             &mut backend,
             command,
             slice,
@@ -2579,7 +2592,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mu
         if offset.is_null() {
             return EINVAL;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_for_abi(command, configured_uvm_abi()) {
             Some(route) => {
                 ptr::write(offset, route.status);
                 0
@@ -2615,7 +2628,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let rc = match (&mut *file).mmap(&Environment::PROPRIETARY_BUILD, &mut backend, &desc) {
+        let rc = match (&mut *file).mmap(&uvm_environment(), &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };

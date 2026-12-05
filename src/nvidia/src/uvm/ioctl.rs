@@ -1,4 +1,4 @@
-//! The `/dev/nvidia-uvm` ioctl interface of nvidia-uvm 580.178.04: command numbers,
+//! The `/dev/nvidia-uvm` ioctl interfaces of 580.178.04 and 620.85.02: command numbers,
 //! parameter block sizes and field offsets.
 //!
 //! Evidence: the public source of the module (`uvm_ioctl.h`, `uvm_linux_ioctl.h`, the
@@ -10,6 +10,8 @@
 //! The command number carries no size: the module copies `sizeof(params)` bytes in,
 //! overwrites `rmStatus`, runs the handler and copies the whole block back. The ioctl
 //! system call itself returns 0 whenever that copy succeeded.
+//! R620 main-device differences are selected by `route_for_abi`; FREE owns its
+//! extent and UNREGISTER_CHANNEL has no UUID. The legacy table remains R580.
 
 /// One entry of the routing table of `uvm_ioctl`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +46,72 @@ const fn route(
         needs_va_space,
         heap,
     }
+}
+
+/// UVM has no per-file version handshake: its ABI follows the configured
+/// userspace release, not an RM client's negotiated or mutable banner version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Abi {
+    R580,
+    R620,
+}
+
+impl Abi {
+    pub fn from_configured_version(version: &[u8]) -> Self {
+        if version == b"620.85.02" {
+            Self::R620
+        } else {
+            Self::R580
+        }
+    }
+
+    pub const fn init_flags_mask(self) -> u64 {
+        match self {
+            Self::R580 => 3,
+            Self::R620 => 7,
+        }
+    }
+}
+
+/// Exact R620 main-device copy boundaries. Removed legacy commands are refused;
+/// new DMA-BUF/residency operations retain explicit unsupported results.
+pub fn route_for_abi(command: u32, abi: Abi) -> Option<Route> {
+    if abi == Abi::R580 {
+        return route_of(command).copied();
+    }
+    if matches!(
+        command,
+        0x17 | 0x18 | 0x1f | 0x28 | 0x29 | 0x35 | 0x36 | 0x37
+    ) {
+        return None;
+    }
+    let mut result = match command {
+        0x51 => route(command, "UVM_QUERY_RESIDENCY", 0x50, 0x4c, true, false),
+        0x52 => route(
+            command,
+            "UVM_IS_DMA_BUF_IMPORT_SUPPORTED",
+            0x8,
+            0x4,
+            true,
+            false,
+        ),
+        0x53 => route(command, "UVM_IMPORT_DMA_BUF", 0x18, 0x14, true, false),
+        0x54 => route(command, "UVM_MAP_DMA_BUF", 0x28, 0x20, true, false),
+        0x55 => route(command, "UVM_UNMAP_DMA_BUF", 0x28, 0x20, true, false),
+        _ => *ROUTES.iter().find(|r| r.command == command)?,
+    };
+    match command {
+        UVM_FREE => {
+            result.size = 0x10;
+            result.status = 0x8;
+        }
+        UVM_UNREGISTER_CHANNEL => {
+            result.size = 0xc;
+            result.status = 0x8;
+        }
+        _ => {}
+    }
+    Some(result)
 }
 
 pub const UVM_INITIALIZE: u32 = 0x3000_0001;
