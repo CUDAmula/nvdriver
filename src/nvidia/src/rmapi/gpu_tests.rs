@@ -22783,10 +22783,10 @@ fn private_uvm_space_survives_user_alias_and_client_close() {
     // UVM's native registration owns an open independently of the user's GPU
     // file. That file closing must not detach either private or user devices.
     node.gpu_open(0).unwrap();
-    assert_eq!(node.gpus.last_release_gpu(0), None);
+    assert_eq!(node.gpus.last_open_gpu(0), None);
     assert_eq!(node.gpu_release(0), 0);
     assert_eq!(node.private_space_identity(&held), Ok(identity));
-    assert_eq!(node.gpus.last_release_gpu(0), Some(gpu));
+    assert_eq!(node.gpus.last_open_gpu(0), Some(gpu));
     assert_eq!(node.server.release_private_client(private), status::IN_USE);
     assert_eq!(
         node.release_private_device_after_retirement(private, private_device),
@@ -22932,7 +22932,7 @@ fn private_uvm_space_survives_user_alias_and_client_close() {
     assert_eq!(node.server.release_private_client(private), status::OK);
     assert_eq!((node.classes.len(), node.server.resource_count()), (0, 0));
     assert_eq!(node.gpu_release(0), 0);
-    assert_eq!(node.gpus.last_release_gpu(0), None);
+    assert_eq!(node.gpus.last_open_gpu(0), None);
 }
 
 #[test]
