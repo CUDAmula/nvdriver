@@ -112,6 +112,7 @@ struct Ga10xGsp {
     mq: msgq_gmc::Msgq,
     ucodes_radix3: DmaBuf,
     ucodes_len: u64,
+    #[allow(dead_code)] // Baseline hardcodes zero instead of reading this field.
     runtime_instance: u32,
     pci: *const LinuxDma,
     tearing_down: bool,
