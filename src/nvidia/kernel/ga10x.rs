@@ -3764,3 +3764,58 @@ mod retirement_tests {
     }
 
 }
+
+#[cfg(test)]
+mod control_reply_tests {
+    use super::*;
+
+    fn control_reply_packet(status: u32, declared: u32, flags: u32, body: &[u8]) -> std::vec::Vec<u8> {
+        let mut out = std::vec![0; RM_CONTROL_HEADER_BYTES + body.len()];
+        fw::wr32(&mut out, 8, 0x2080_0a38).unwrap();
+        fw::wr32(&mut out, 12, status).unwrap();
+        fw::wr32(&mut out, 16, declared).unwrap();
+        fw::wr32(&mut out, 20, flags).unwrap();
+        out[RM_CONTROL_HEADER_BYTES..].copy_from_slice(body);
+        out
+    }
+
+    fn staged_control_reply(reply: &[u8], params: &mut [u8], directory: bool) -> Result<u32, (i32, bool)> {
+        crate::ga10x_gsp::with_test_rm_replies(&[(function::GSP_RM_CONTROL, reply)], |gsp| {
+            with_test_control_gpu(0x718, gsp, || {
+                let g = get(0x718).unwrap();
+                if directory {
+                    g.rm_page_directory_control(1, 2, 0x0080_1813, params)
+                } else {
+                    g.rm_control_staged(1, 2, 0x2080_0a38, params)
+                }
+            })
+        })
+    }
+
+    #[test]
+    fn required_control_reply_rejects_success_without_output() {
+        let reply = control_reply_packet(0, 4, 0, &[]);
+        let mut params = [0xa5; 4];
+        let result = staged_control_reply(&reply, &mut params, false);
+        assert_eq!(result, Err((EIO, true)));
+        assert_eq!(params, [0xa5; 4]);
+    }
+
+    #[test]
+    fn required_control_reply_rejects_inconsistent_output_size() {
+        let reply = control_reply_packet(0, 3, 0, &[1, 2, 3, 4]);
+        let mut params = [0xa5; 4];
+        let result = staged_control_reply(&reply, &mut params, false);
+        assert_eq!(result, Err((EIO, true)));
+        assert_eq!(params, [0xa5; 4]);
+    }
+
+    #[test]
+    fn required_control_reply_rejects_serialized_output_for_flat_request() {
+        let reply = control_reply_packet(0, 4, 2, &[1, 2, 3, 4]);
+        let mut params = [0xa5; 4];
+        let result = staged_control_reply(&reply, &mut params, false);
+        assert_eq!(result, Err((EIO, true)));
+        assert_eq!(params, [0xa5; 4]);
+    }
+}
