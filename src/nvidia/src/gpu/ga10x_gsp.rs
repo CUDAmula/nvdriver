@@ -4037,6 +4037,36 @@ mod tests {
     }
 
     #[test]
+    fn boot_registry_encodes_explicit_resize_policy() {
+        for enabled in [false, true] {
+            let options = BootRegistryOptions {
+                enable_resizable_bar: enabled,
+                enable_dyn_bar1_p2p: false,
+                unpriv_profiling: false,
+                disable_ecc: false,
+            };
+            let mut output = [0xa5; 512];
+            let used = write_registry_with_options(&mut output, &options).unwrap();
+            let count = rd32(&output, 4).unwrap() as usize;
+            let mut resize_entries = 0;
+            for i in 0..count {
+                let entry = 8 + i * 16;
+                let name = rd32(&output, entry).unwrap() as usize;
+                let length = output[name..used].iter().position(|&b| b == 0).unwrap();
+                if &output[name..name + length] == b"EnableResizableBar" {
+                    assert_eq!(rd8(&output, entry + 4).unwrap(), 1);
+                    assert_eq!(rd32(&output, entry + 8).unwrap(), u32::from(enabled));
+                    assert_eq!(rd32(&output, entry + 12).unwrap(), 4);
+                    resize_entries += 1;
+                }
+            }
+            assert_eq!(resize_entries, 1, "missing or duplicate explicit resize policy");
+            assert_eq!(count, REGISTRY.len() + 1);
+            assert!(output[used..].iter().all(|&byte| byte == 0xa5));
+        }
+    }
+
+    #[test]
     fn boot_registry_options_encode_unlocks_and_disable_ecc() {
         let mut buf = [0u8; 512];
         let base_len = write_registry(&mut buf).unwrap();
