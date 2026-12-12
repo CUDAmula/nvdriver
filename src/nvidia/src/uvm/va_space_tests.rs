@@ -1969,10 +1969,8 @@ fn channels_follow_uvm_register_channel() {
         register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
         status::INVALID_CHANNEL.0
     );
-    assert_eq!(
-        mock.taken(),
-        ["retain_channel 101 84", "release_channel 9084"]
-    );
+    // A duplicate must not acquire another token whose failed release has no slot.
+    assert!(mock.taken().is_empty());
     mock.fail = Some(("retain_channel", status::INVALID_CHANNEL));
     assert_eq!(
         register_channel(&mut file, &mut mock, &UUID_A, 0x85, 0, 0),
@@ -2177,8 +2175,9 @@ fn channels_follow_uvm_register_channel() {
     );
     mock.fail = None;
     let log = mock.taken();
-    assert_eq!(log.len(), 9);
-    assert_eq!(log[8], "release_channel 9060");
+    assert_eq!(log.len(), 10);
+    assert_eq!(log[5], "stop_channel 9060");
+    assert_eq!(log[9], "release_channel 9060");
     assert_eq!(file.va_space().unwrap().registered_channels(), 3);
     // A transient NO_MEMORY during bind_channel (e.g. global context PT OOM) unwinds cleanly
     // and allows a subsequent bind retry to succeed.
