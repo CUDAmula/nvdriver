@@ -3012,3 +3012,111 @@ pub(crate) fn test_retirement_root(g: &mut Ga10xGpu) {
     g.objs.vas[0].root = 0x12345000;
     assert!(g.objs.unretired_vas.push((0x54321000, 7)).is_some());
 }
+
+#[cfg(test)]
+mod channel_allocation_tests {
+    use super::*;
+
+    const GPU: u32 = 0x719;
+    const CLIENT: u32 = 0x123;
+    const GROUP: u32 = 0x456;
+    const CHANNEL: u32 = 0x789;
+    const USERD: u32 = 0x901;
+    const NOTIFIER: u32 = 0x902;
+    const VAS: u32 = 0x903;
+
+    unsafe extern "C" {
+        fn fixture_channel_vram_open() -> *mut c_void;
+        fn fixture_channel_vram_close(pci: *mut c_void);
+        fn fixture_channel_vram_page_zero(pci: *mut c_void, offset: u64) -> bool;
+    }
+
+    struct Vram(*mut c_void);
+    impl Drop for Vram {
+        fn drop(&mut self) {
+            unsafe { fixture_channel_vram_close(self.0) };
+        }
+    }
+
+    fn with_channel_gpu(gsp: &mut ga10x_gsp::Ga10xGsp, run: impl FnOnce(&mut Ga10xGpu)) {
+        crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+            let vram = Vram(unsafe { fixture_channel_vram_open() });
+            let mut bitmap = [0u64; 1];
+            let g = crate::ga10x::get(GPU).unwrap();
+            g.mem.test_pool(&mut bitmap, vram.0);
+            let t = &mut g.objs.tsg[0];
+            t.client = CLIENT;
+            t.handle = GROUP;
+            t.engine = 1;
+            t.vas = VAS;
+            t.mthd = [0x10_0000, 0x20_0000];
+            t.mthd_size = 4096;
+            run(g);
+        });
+    }
+
+    fn allocate(g: &mut Ga10xGpu, handle: u32) -> Result<u32, i32> {
+        let l = channel_layout(g);
+        let mut user = std::vec![0xa5; l.bytes];
+        fw::wr32(&mut user, 0x14, 0).unwrap();
+        fw::wr32(&mut user, 0x18, 0).unwrap();
+        fw::wr32(&mut user, 0x1c, VAS).unwrap();
+        fw::wr32(&mut user, l.h_userd_memory, USERD).unwrap();
+        let result = channel_alloc(
+            g, CLIENT, GROUP, handle, 0xc56f, &mut user,
+            0x30_0000, 0x40_0000, 0x551, 0x80, 32, false, NOTIFIER, 0,
+        );
+        assert!(unsafe { fixture_channel_vram_page_zero(g.mem.regs.0, 0) });
+        if result != Ok(0) {
+            assert_eq!(fw::rd32(&user, l.cid), Ok(0xa5a5_a5a5));
+        }
+        result
+    }
+
+    fn assert_retained(g: &mut Ga10xGpu) {
+        assert_eq!(g.mem.int_used, 4096, "published instance page was freed");
+        let slot = g.objs.chan(CLIENT, CHANNEL).expect("missing durable channel");
+        let c = g.objs.chan[slot];
+        assert_eq!((c.parent, c.vas, c.inst, c.chid), (GROUP, VAS, 0x1_0000, 8));
+        assert_eq!((c.err, c.err_off, c.err_size), (0x551, 0x80, 32));
+        assert_eq!(g.objs.free_chid(CHID_MIN), Some(9));
+        assert_eq!(channel_using_memory(g, CLIENT, USERD), Some((CHANNEL, GROUP)));
+        assert_eq!(channel_using_memory(g, CLIENT, NOTIFIER), Some((CHANNEL, GROUP)));
+        assert_eq!(allocate(g, CHANNEL), Ok(ST_INSERT_DUPLICATE_NAME));
+        // A subsequent CPU allocation cannot reuse the page firmware may hold.
+        assert_eq!(g.mem.alloc(4096, 4096), Some(0x1_1000));
+        g.mem.free(0x1_1000, 4096);
+    }
+
+    #[test]
+    fn published_channel_transport_failure_keeps_instance_and_dependencies() {
+        ga10x_gsp::with_test_enodev_transport(true, |gsp| with_channel_gpu(gsp, |g| {
+            assert_eq!(allocate(g, CHANNEL), Err(ga10x_gsp::ENODEV));
+            assert_retained(g);
+        }));
+    }
+
+    #[test]
+    fn channel_timeout_status_keeps_instance_and_dependencies() {
+        let mut reply = [0u8; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
+        fw::wr32(&mut reply, 16, 0x65).unwrap();
+        ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_ALLOC, &reply)], |gsp| {
+            with_channel_gpu(gsp, |g| {
+                assert_eq!(allocate(g, CHANNEL), Ok(0x65));
+                assert_retained(g);
+            });
+        });
+    }
+
+    #[test]
+    fn malformed_channel_success_keeps_instance_and_dependencies() {
+        let mut reply = [0u8; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
+        fw::wr32(&mut reply, 20, 0x170).unwrap();
+        ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_ALLOC, &reply)], |gsp| {
+            with_channel_gpu(gsp, |g| {
+                assert_eq!(allocate(g, CHANNEL), Err(ga10x_gsp::EIO));
+                assert_retained(g);
+            });
+        });
+    }
+}
