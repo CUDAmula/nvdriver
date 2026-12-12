@@ -248,8 +248,7 @@ pub(crate) struct PciInfo {
     pub fhb_vendor_id: u16,
     pub fhb_subdevice_id: u16,
     pub fhb_subvendor_id: u16,
-    pub config_accessible: u8,
-    pub pad2: [u8; 5],
+    pub pad2: [u8; 6],
     pub chipset: nv_rs_core::gpu::chipset::PciFacts,
 }
 
@@ -5191,11 +5190,10 @@ impl Ga10xGsp {
                 ..gsp_gmc::Bif::default()
             }),
             max_user_va: info.max_user_va,
-            core_logic: Some(if self
-                .gmc_profile
-                .is_some_and(nv_rs_core::gpu::chipset::supports)
-            {
-                nv_rs_core::gpu::chipset::r620_core_logic(&info.chipset, info.config_accessible != 0)
+            core_logic: Some(if nv_rs_core::gpu::chipset::supports(nv_rs_core::profile::current()) {
+                // Keep upstream's config-access policy. A GPU COMMAND read is
+                // not the published host/root-port extended-config validation.
+                nv_rs_core::gpu::chipset::r620_core_logic(&info.chipset, true)
             } else {
                 // Preserve the existing path for releases whose chipset producer
                 // has not been reviewed by this port.

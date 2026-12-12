@@ -245,8 +245,7 @@ struct nv_rs_ga10x_pci_info {
     u16 fhb_vendor_id;
     u16 fhb_subdevice_id;
     u16 fhb_subvendor_id;
-    u8 config_accessible;
-    u8 pad2[5];
+    u8 pad2[6];
     struct nv_rs_chipset_facts chipset;
 };
 
@@ -293,7 +292,7 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
     if (!pdev || !out)
         return -ENODEV;
     memset(out, 0, sizeof(*out));
-    out->config_accessible = pci_read_config_word(pdev, PCI_COMMAND, &cmd) == 0 && cmd != 0xffff;
+    pci_read_config_word(pdev, PCI_COMMAND, &cmd);
     out->chipset = nv_rs_collect_chipset();
     for (i = 0; i < 6; i++) {
         out->bar[i] = pci_resource_start(pdev, i);
