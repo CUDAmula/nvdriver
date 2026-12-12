@@ -5714,3 +5714,31 @@ fn failed_gpu_release_preserves_file_cleanup_progress() {
     assert!(mock.taken().is_empty());
     assert_eq!(initialize(&mut file, &mut mock, 0), status::OK.0);
 }
+
+
+#[test]
+fn failed_gpu_release_preserves_kernel_file_cleanup_progress() {
+    let mut mock = Mock::default();
+    let mut file = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut file, &mut mock, 0), status::OK.0);
+    let route = ioctl::route_of(ioctl::UVM_REGISTER_GPU).unwrap();
+    for uuid in [&UUID_A, &UUID_B, &UUID_C] {
+        let mut block = vec![0; route.size];
+        block[..16].copy_from_slice(uuid);
+        put32(&mut block, 0x18, u32::MAX);
+        assert_eq!(file.ioctl(&ENV, &mut mock, route.command, &mut block, false, None), Ok(0));
+        assert_eq!(ioctl::get32(&block, route.status), status::OK.0);
+    }
+    mock.taken();
+    mock.gpu_release_failure = Some(1);
+    assert_eq!(file.release(&mut mock), Err(Unavailable("injected GPU release failure")));
+    assert_eq!(mock.taken(), ["release_gpu 0", "release_gpu 1"]);
+    assert_eq!(file.release(&mut mock), Err(Unavailable("injected GPU release failure")));
+    assert_eq!(mock.taken(), ["release_gpu 1"]);
+    mock.gpu_release_failure = None;
+    assert_eq!(file.release(&mut mock), Ok(()));
+    assert_eq!(mock.taken(), ["release_gpu 1", "release_gpu 2"]);
+    assert_eq!(file.release(&mut mock), Ok(()));
+    assert!(mock.taken().is_empty());
+    assert_eq!(kernel_initialize(&mut file, &mut mock, 0), status::OK.0);
+}
