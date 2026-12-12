@@ -9,7 +9,7 @@
 //!   of a captured libcuda run on the original driver, replied byte for byte.
 use super::channel_stop;
 use super::gpu_ops::Unavailable;
-use super::ioctl::{self, put32, put64, MappingAttributes};
+use super::ioctl::{self, MappingAttributes, put32, put64};
 use super::status;
 use super::va_space::*;
 use nv_rs_abi::NvStatus;
@@ -635,10 +635,12 @@ fn file_states_follow_uvm_ioctl_and_uvm_api_initialize() {
     for route in ioctl::ROUTES.iter().filter(|route| route.needs_va_space) {
         let (result, block) = call(&mut file, &mut mock, route.command, &[]);
         assert_eq!(result, status::ILLEGAL_ACTION.0, "{}", route.name);
-        assert!(block
-            .iter()
-            .enumerate()
-            .all(|(at, byte)| { *byte == 0 || (route.status..route.status + 4).contains(&at) }));
+        assert!(
+            block
+                .iter()
+                .enumerate()
+                .all(|(at, byte)| { *byte == 0 || (route.status..route.status + 4).contains(&at) })
+        );
     }
     // uvm_ioctl: UVM_DEINITIALIZE returns 0; an unrouted number reaches uvm_test_ioctl,
     // which returns -ENOSYS when the built-in tests are disabled (uvm_test.c).
@@ -764,15 +766,16 @@ fn file_states_follow_uvm_ioctl_and_uvm_api_initialize() {
     assert_eq!(ioctl::get32(&uuid_tbl, 0x8), status::OK.0);
     // The adapter must pass the routed size.
     let mut block = [0u8; 0x14];
-    assert!(file
-        .ioctl(
+    assert!(
+        file.ioctl(
             &ENV,
             &mut mock,
             ioctl::UVM_FREE,
             &mut block,
             MmTarget::NotUvm
         )
-        .is_err());
+        .is_err()
+    );
     assert!(mock.log.is_empty());
 }
 
@@ -2268,9 +2271,11 @@ fn a_channel_stop_without_any_answer_keeps_the_gpu_va_space() {
     );
     let va_space = file.va_space().unwrap();
     assert_eq!(va_space.registered_channels(), 0);
-    assert!(va_space
-        .ranges()
-        .all(|range| !matches!(range.kind, RangeKind::Channel { .. })));
+    assert!(
+        va_space
+            .ranges()
+            .all(|range| !matches!(range.kind, RangeKind::Channel { .. }))
+    );
     // A GPU VA space registered later is a new one (the external mapping stayed with the kept
     // one) and goes as before.
     mock.stop_replies = None;
@@ -2384,11 +2389,12 @@ fn an_unconfirmed_stop_holds_the_semaphore_pools_right_away() {
         0
     );
     assert_eq!(mock.taken(), ["pool_disown 200000"]);
-    assert!(file
-        .va_space()
-        .unwrap()
-        .ranges()
-        .all(|range| !matches!(range.kind, RangeKind::SemaphorePool { .. })));
+    assert!(
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .all(|range| !matches!(range.kind, RangeKind::SemaphorePool { .. }))
+    );
 }
 
 #[test]
@@ -2657,15 +2663,16 @@ fn mmap_and_release_follow_uvm_mmap_and_uvm_release() {
     assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
     let mut block = [0u8; 0x20];
     block[..16].copy_from_slice(&UUID_A);
-    assert!(file
-        .ioctl(
+    assert!(
+        file.ioctl(
             &ENV,
             &mut mock,
             ioctl::UVM_REGISTER_GPU_VASPACE,
             &mut block,
             MmTarget::NotUvm
         )
-        .is_err());
+        .is_err()
+    );
     file.vma_closed(0x7f00_0000_0000);
     assert_eq!(
         range(
@@ -3803,11 +3810,12 @@ fn managed_policy_tracking_prefetch_and_range_group_migration() {
 
     // 7. vma_closed removes all split managed sub-ranges for that VMA.
     file.vma_closed(0x4000_0000);
-    assert!(file
-        .va_space()
-        .unwrap()
-        .ranges()
-        .all(|r| !matches!(r.kind, RangeKind::Managed { .. })));
+    assert!(
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .all(|r| !matches!(r.kind, RangeKind::Managed { .. }))
+    );
 }
 
 #[test]
@@ -5665,7 +5673,6 @@ fn multi_gpu_unconfirmed_unmap_rollback_quarantines_gpu_and_preserves_map_error(
     assert!(log_free.iter().any(|e| e == "quarantine_va_space 101 true"));
 }
 
-
 #[test]
 fn failed_gpu_release_preserves_unregister_retry() {
     let mut mock = Mock::default();
@@ -5685,10 +5692,16 @@ fn failed_gpu_release_preserves_unregister_retry() {
         assert_eq!(mock.taken(), ["release_gpu 0"]);
     }
     mock.gpu_release_failure = None;
-    assert_eq!(file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm), Ok(0));
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm),
+        Ok(0)
+    );
     assert_eq!(ioctl::get32(&block, route.status), status::OK.0);
     assert_eq!(mock.taken(), ["release_gpu 0"]);
-    assert_eq!(file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm), Ok(0));
+    assert_eq!(
+        file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm),
+        Ok(0)
+    );
     assert_eq!(ioctl::get32(&block, route.status), status::INVALID_DEVICE.0);
     assert!(mock.taken().is_empty());
 }
@@ -5703,9 +5716,15 @@ fn failed_gpu_release_preserves_file_cleanup_progress() {
     }
     mock.taken();
     mock.gpu_release_failure = Some(1);
-    assert_eq!(file.release(&mut mock), Err(Unavailable("injected GPU release failure")));
+    assert_eq!(
+        file.release(&mut mock),
+        Err(Unavailable("injected GPU release failure"))
+    );
     assert_eq!(mock.taken(), ["release_gpu 0", "release_gpu 1"]);
-    assert_eq!(file.release(&mut mock), Err(Unavailable("injected GPU release failure")));
+    assert_eq!(
+        file.release(&mut mock),
+        Err(Unavailable("injected GPU release failure"))
+    );
     assert_eq!(mock.taken(), ["release_gpu 1"]);
     mock.gpu_release_failure = None;
     assert_eq!(file.release(&mut mock), Ok(()));
@@ -5714,7 +5733,6 @@ fn failed_gpu_release_preserves_file_cleanup_progress() {
     assert!(mock.taken().is_empty());
     assert_eq!(initialize(&mut file, &mut mock, 0), status::OK.0);
 }
-
 
 #[test]
 fn failed_gpu_release_preserves_kernel_file_cleanup_progress() {
@@ -5726,14 +5744,23 @@ fn failed_gpu_release_preserves_kernel_file_cleanup_progress() {
         let mut block = vec![0; route.size];
         block[..16].copy_from_slice(uuid);
         put32(&mut block, 0x18, u32::MAX);
-        assert_eq!(file.ioctl(&ENV, &mut mock, route.command, &mut block, false, None), Ok(0));
+        assert_eq!(
+            file.ioctl(&ENV, &mut mock, route.command, &mut block, false, None),
+            Ok(0)
+        );
         assert_eq!(ioctl::get32(&block, route.status), status::OK.0);
     }
     mock.taken();
     mock.gpu_release_failure = Some(1);
-    assert_eq!(file.release(&mut mock), Err(Unavailable("injected GPU release failure")));
+    assert_eq!(
+        file.release(&mut mock),
+        Err(Unavailable("injected GPU release failure"))
+    );
     assert_eq!(mock.taken(), ["release_gpu 0", "release_gpu 1"]);
-    assert_eq!(file.release(&mut mock), Err(Unavailable("injected GPU release failure")));
+    assert_eq!(
+        file.release(&mut mock),
+        Err(Unavailable("injected GPU release failure"))
+    );
     assert_eq!(mock.taken(), ["release_gpu 1"]);
     mock.gpu_release_failure = None;
     assert_eq!(file.release(&mut mock), Ok(()));
