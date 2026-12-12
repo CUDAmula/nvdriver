@@ -11,8 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-import os
-from native_method_fixture import core_libraries
+from native_method_fixture import core_libraries, fixture_compile_command
 
 
 def block(text, marker):
@@ -190,10 +189,13 @@ fn main() {
     with tempfile.TemporaryDirectory(prefix='chipset-oracle-') as d:
         t=Path(d); (t/'vendor.c').write_text(c); (t/'candidate.rs').write_text(rs)
         includes=['src/common/sdk/nvidia/inc','src/common/shared/inc','src/common/inc','src/nvidia/interface']
-        subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Wno-unused-parameter','-Werror',*[f'-I{n/x}' for x in includes],str(t/'vendor.c'),'-o',str(t/'vendor')],check=True)
-        subprocess.run([os.environ.get('RUSTC','rustc'),'--edition=2024','-Dwarnings',str(t/'candidate.rs'),
-            *[x for name,lib in libs.items() for x in ('--extern',name+'='+str(lib))],
-            '-L','dependency='+str(libs['nv_rs_core'].parent),'-o',str(t/'candidate')],check=True)
+        c_command=['cc','-std=c11','-Wall','-Wextra','-Wno-unused-parameter','-Werror',
+            '-MD','-MF',str(t/'vendor.d'),*[f'-I{n/x}' for x in includes],str(t/'vendor.c'),'-o',str(t/'vendor')]
+        subprocess.run(c_command,check=True)
+        dependencies=[Path(p) for p in (t/'vendor.d').read_text().replace('\\\n',' ').split(':',1)[1].split()]
+        dependency_hashes=[dict(path=str(p),sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in sorted(set(dependencies))]
+        rust_command=fixture_compile_command(libs,t/'candidate.rs',t/'candidate')
+        subprocess.run(rust_command,check=True)
         original=subprocess.check_output([str(t/'vendor')],text=True).splitlines()
         candidate=subprocess.check_output([str(t/'candidate')],text=True).splitlines()
         abi=[int(x) for x in original[0].split()[1:]]
@@ -217,7 +219,7 @@ void pci_dev_put(struct pci_dev *);
         subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror',f'-I{t}',f'-I{r}/kernel-open/nvidia',str(r/'tools/chipset_pci_fixture.c'),'-o',str(t/'collector')],check=True)
         pci=subprocess.check_output([str(t/'collector')],text=True).strip()
     sources=[Path(__file__).resolve(),r/'tools/chipset_pci_fixture.c',r/'kernel-open/nvidia/chipset_info.h',r/'src/common/abi/src/lib.rs',r/'src/nvidia/src/rmapi/status.rs',r/'src/nvidia/src/rmapi/providers/kernel_bus.rs',r/'src/nvidia/src/gpu/chipset.rs',r/'src/nvidia/src/gpu/gsp_gmc.rs',r/'src/nvidia/kernel/ga10x_gsp.rs',r/'kernel-open/nvidia/ga10x_adapter.c',r/'tools/native_method_fixture.py',*libs.values(),*[n/x for x in paths]]
-    a.output.write_text(json.dumps(dict(passed=True,abi=abi,abi_fields=len(abi),query_cases=34,ffi=[x for x in original if x.startswith('ffi ')],build_command=build_command,vendor_names=len(ids)-1,pci_fixture=pci,reference=original,candidate=candidate,sources=[dict(path=str(f),sha256=hashlib.sha256(f.read_bytes()).hexdigest()) for f in sources],scope='Published AMD setup, known-chipset ID copy, string and root-query handler extraction with property/lock shims; actual Rust formatter and C PCI collector. No closed-firmware consumer, actual kernel PCI enumeration or hardware effect tested.'),indent=2)+'\n')
+    a.output.write_text(json.dumps(dict(passed=True,abi=abi,abi_fields=len(abi),query_cases=34,ffi=[x for x in original if x.startswith('ffi ')],build_command=build_command,c_command=c_command,rust_command=rust_command,dependencies=dependency_hashes,compiler=subprocess.check_output(["cc","--version"],text=True).splitlines()[0],vendor_names=len(ids)-1,pci_fixture=pci,reference=original,candidate=candidate,sources=[dict(path=str(f),sha256=hashlib.sha256(f.read_bytes()).hexdigest()) for f in sources],scope='Published AMD setup, known-chipset ID copy, string and root-query handler extraction with property/lock shims; actual Rust formatter and C PCI collector. No closed-firmware consumer, actual kernel PCI enumeration or hardware effect tested.'),indent=2)+'\n')
     print(f'Matched {len(abi)} chipset ABI values and 34 byte-exact query cases; {pci}')
 
 
