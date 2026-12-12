@@ -3483,3 +3483,78 @@ mod tests {
         reset_native_quarantine_for_test();
     }
 }
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_fail_context_closes(count: u32);
+        fn fixture_live_dma() -> u32;
+        fn fixture_fault_cpu_live() -> u32;
+        fn fixture_retirement_irq_failures(count: u32);
+    }
+
+    fn retirement_gpu(pci: *mut c_void) -> Heap<Ga10xGpu> {
+        let mut owner = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let gpu = owner.get();
+        gpu.pci = pci;
+        gpu.gsp = ga10x_gsp::test_retirement_state(pci).into_raw();
+        gpu.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
+        assert!(!gpu.scratch.is_null());
+        gpu.sys.open(pci).unwrap();
+        owner
+    }
+
+    #[test]
+    fn retirement_failed_gsp_close_keeps_native_scratch_pool_and_os_owner() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let gsp = g.gsp;
+        let pa = g.sys.alloc(4096).unwrap();
+        g.sys.write(pa, &[1, 2, 3, 4]).unwrap();
+        unsafe { fixture_fail_context_closes(1) };
+        let first = g.teardown();
+        let retained = g.scratch == scratch && g.gsp == gsp
+            && ga10x_gsp::test_retirement_os_live(unsafe { &*gsp })
+            && g.sys.read_u32(pa) == Some(0x04030201);
+        let second = g.teardown();
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+        assert_eq!(first, (true, 0));
+        assert_eq!(second, (false, 0));
+        assert!(retained, "failed close discarded retry ownership before final retirement");
+    }
+
+    #[test]
+    fn retirement_failed_irq_close_keeps_firmware_and_native_owner() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let gsp = g.gsp;
+        let pa = g.sys.alloc(4096).unwrap();
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        unsafe { fixture_retirement_irq_failures(1) };
+        let first = g.teardown();
+        let retained = g.scratch == scratch && g.gsp == gsp
+            && g.sys.read_u32(pa).is_some()
+            && crate::ga10x_events::test_retirement_irq_live(g);
+        let second = g.teardown();
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+        assert_eq!(first, (true, 0), "IRQ callback owner must prevent successful teardown");
+        assert_eq!(second, (false, 0));
+        assert!(retained);
+    }
+}

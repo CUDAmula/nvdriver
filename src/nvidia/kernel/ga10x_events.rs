@@ -1931,3 +1931,14 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
         rc
     }
 }
+
+#[cfg(test)]
+pub(crate) fn test_retirement_irq(g: &mut Ga10xGpu, irq: *mut c_void) {
+    g.ev.irq.store(irq, Ordering::Release);
+    g.ev.armed.store(true, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn test_retirement_irq_live(g: &Ga10xGpu) -> bool {
+    !g.ev.irq.load(Ordering::Acquire).is_null()
+}

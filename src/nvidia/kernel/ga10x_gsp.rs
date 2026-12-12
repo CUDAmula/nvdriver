@@ -5550,6 +5550,24 @@ pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_retirement_state(pci: *mut c_void) -> Heap<Ga10xGsp> {
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.pci = pci;
+    gsp.dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.unwrap();
+    gsp.dma_open = true;
+    gsp.vbios = alloc_zeroed(4096);
+    gsp.elem = alloc_zeroed(fw::MAX_ELEMENT_BYTES);
+    assert!(!gsp.vbios.is_null() && !gsp.elem.is_null());
+    state
+}
+
+#[cfg(test)]
+pub(crate) fn test_retirement_os_live(gsp: &Ga10xGsp) -> bool {
+    !gsp.vbios.is_null() && !gsp.elem.is_null()
+}
+
+#[cfg(test)]
 pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&mut Ga10xGsp) -> T) -> T {
     let queues    = fw::Queues::new(3 * GSP_PAGE);
     let mut shm   = std::vec![0u32; queues.total_bytes() as usize / 4];
