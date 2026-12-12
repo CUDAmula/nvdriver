@@ -5670,8 +5670,8 @@ fn multi_gpu_unconfirmed_unmap_rollback_quarantines_gpu_and_preserves_map_error(
 fn failed_gpu_release_preserves_unregister_retry() {
     let mut mock = Mock::default();
     let mut file = TestFile::open();
-    assert_eq!(initialize(&mut file, &mut mock, 0), status::OK);
-    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, status::OK);
+    assert_eq!(initialize(&mut file, &mut mock, 0), status::OK.0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, status::OK.0);
     mock.taken();
     mock.gpu_release_failure = Some(0);
     let route = ioctl::route_of(ioctl::UVM_UNREGISTER_GPU).unwrap();
@@ -5686,10 +5686,10 @@ fn failed_gpu_release_preserves_unregister_retry() {
     }
     mock.gpu_release_failure = None;
     assert_eq!(file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm), Ok(0));
-    assert_eq!(ioctl::get32(&block, route.status), status::OK);
+    assert_eq!(ioctl::get32(&block, route.status), status::OK.0);
     assert_eq!(mock.taken(), ["release_gpu 0"]);
     assert_eq!(file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm), Ok(0));
-    assert_eq!(ioctl::get32(&block, route.status), status::INVALID_DEVICE);
+    assert_eq!(ioctl::get32(&block, route.status), status::INVALID_DEVICE.0);
     assert!(mock.taken().is_empty());
 }
 
@@ -5697,9 +5697,9 @@ fn failed_gpu_release_preserves_unregister_retry() {
 fn failed_gpu_release_preserves_file_cleanup_progress() {
     let mut mock = Mock::default();
     let mut file = TestFile::open();
-    assert_eq!(initialize(&mut file, &mut mock, 0), status::OK);
+    assert_eq!(initialize(&mut file, &mut mock, 0), status::OK.0);
     for uuid in [&UUID_A, &UUID_B, &UUID_C] {
-        assert_eq!(register_gpu(&mut file, &mut mock, uuid).0, status::OK);
+        assert_eq!(register_gpu(&mut file, &mut mock, uuid).0, status::OK.0);
     }
     mock.taken();
     mock.gpu_release_failure = Some(1);
@@ -5712,5 +5712,5 @@ fn failed_gpu_release_preserves_file_cleanup_progress() {
     assert_eq!(mock.taken(), ["release_gpu 1", "release_gpu 2"]);
     assert_eq!(file.release(&mut mock), Ok(()));
     assert!(mock.taken().is_empty());
-    assert_eq!(initialize(&mut file, &mut mock, 0), status::OK);
+    assert_eq!(initialize(&mut file, &mut mock, 0), status::OK.0);
 }
