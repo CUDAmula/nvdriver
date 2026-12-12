@@ -2286,6 +2286,9 @@ impl Ga10xGpu {
     /// complete remaining owner; confirmed progress is not repeated on retry.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        let Ok(_pci_lease) = self.retirement_pci_lease() else {
+            return (true, self.retirement_hbm_baseline);
+        };
         if !crate::ga10x_events::stop(self, true) {
             return (true, self.retirement_hbm_baseline);
         }
@@ -2336,6 +2339,9 @@ impl Ga10xGpu {
     }
 
     fn abandon_dma(&mut self) -> bool {
+        let Ok(_pci_lease) = self.retirement_pci_lease() else {
+            return false;
+        };
         if !crate::ga10x_events::stop(self, false) {
             return false;
         }
@@ -2350,6 +2356,16 @@ impl Ga10xGpu {
         // can be freed here; this is not successful firmware teardown.
         self.release_retired_host();
         true
+    }
+
+    fn retirement_pci_lease(&self) -> Result<Option<crate::pci::LinuxPci>, i32> {
+        if self.pci.is_null() {
+            return Ok(None); // zeroed, never-attached host-only state
+        }
+        // DMA/IRQ owners (or the caller before boot) still pin this handle.
+        // Keep a separate lease through BAR unmapping and CPU metadata cleanup,
+        // even when closing/abandoning those contexts drops their last leases.
+        unsafe { crate::pci::LinuxPci::lease_from_owned_raw(self.pci) }.map(Some)
     }
 
     fn release_retired_host(&mut self) {
@@ -3507,6 +3523,8 @@ mod retirement_tests {
         fn fixture_quiesce_error(error: i32);
         fn fixture_register_reset();
         fn fixture_register_accesses() -> u32;
+        fn fixture_fail_pci_gets(count: u32);
+        fn fixture_pci_refs(pci: *mut c_void) -> u32;
     }
 
     fn retirement_gpu(pci: *mut c_void) -> Heap<Ga10xGpu> {
@@ -3686,6 +3704,34 @@ mod retirement_tests {
         assert!(g.scratch.is_null());
         assert!(g.abandon_dma());
         drop(owner);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+    #[test]
+    fn retirement_pci_lease_failure_precedes_owner_changes() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let gsp = g.gsp;
+        let refs = unsafe { fixture_pci_refs(pci) };
+        let close_before = unsafe { fixture_context_close_calls() };
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        let irq_before = unsafe { fixture_retirement_irq_calls() };
+        unsafe { fixture_fail_pci_gets(2) };
+        assert_eq!(g.teardown(), (true, 0));
+        assert!(!g.abandon_dma());
+        assert_eq!(g.scratch, scratch);
+        assert_eq!(g.gsp, gsp);
+        assert_eq!(unsafe { fixture_pci_refs(pci) }, refs);
+        assert_eq!(unsafe { fixture_context_close_calls() }, close_before);
+        assert_eq!(unsafe { fixture_retirement_irq_calls() }, irq_before);
+        assert_eq!(g.teardown(), (false, 0));
+        assert_eq!(unsafe { fixture_pci_refs(pci) }, 1);
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
     }
 

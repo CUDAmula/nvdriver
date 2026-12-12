@@ -3,15 +3,26 @@
 #define nv_rs_dma_context_force_close fixture_dma_force_close_inner
 #define nv_rs_dma_context_close fixture_dma_context_close_inner
 #define nv_rs_pci_is_removed fixture_pci_is_removed
+#define nv_rs_pci_get fixture_pci_get
 #define nv_rs_pci_put fixture_pci_put
 #include "../../kernel-open/nvidia/dma_adapter.c"
 #undef nv_rs_dma_context_force_close
 #undef nv_rs_dma_context_close
 #undef nv_rs_pci_is_removed
+#undef nv_rs_pci_get
 #undef nv_rs_pci_put
 
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return !pci || fixture_pci_is_removed(pci); }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { if (pci) fixture_pci_put(pci); }
+static unsigned fixture_pci_get_failures;
+bool nv_rs_pci_get(struct nv_rs_pci *pci)
+{
+    if (fixture_pci_get_failures) { fixture_pci_get_failures--; return false; }
+    return fixture_pci_get(pci);
+}
+void fixture_fail_pci_gets(unsigned n) { fixture_pci_get_failures=n; }
+unsigned fixture_pci_refs(struct nv_rs_pci *pci) { return pci->refs; }
+
 
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enabled)
 {
