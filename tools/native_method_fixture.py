@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 
 
-def run_fixture(root, fixture, includes, inputs, output, scope):
+def core_libraries(root):
+    """Return the exact Cargo artifacts and command for CPU native-method fixtures."""
     build_command = ['cargo', 'build', '--offline', '-p', 'nv-rs-core', '--message-format=json']
     build = subprocess.run(build_command, cwd=root, text=True, capture_output=True)
     print(build.stderr, end='')
@@ -21,6 +22,11 @@ def run_fixture(root, fixture, includes, inputs, output, scope):
         if len(found) != 1:
             raise RuntimeError(f'Expected one exact {name} artifact, got {found}')
         libs[name] = found[0]
+    return libs, build_command
+
+
+def run_fixture(root, fixture, includes, inputs, output, scope):
+    libs, build_command = core_libraries(root)
     search = sorted({str(p.parent) for lib in libs.values() for p in lib.parent.rglob('*.rlib')})
     with tempfile.TemporaryDirectory(prefix='native-method-') as directory:
         temp = Path(directory)

@@ -248,7 +248,9 @@ pub(crate) struct PciInfo {
     pub fhb_vendor_id: u16,
     pub fhb_subdevice_id: u16,
     pub fhb_subvendor_id: u16,
-    pub pad2: [u8; 6],
+    pub config_accessible: u8,
+    pub pad2: [u8; 5],
+    pub chipset: nv_rs_core::gpu::chipset::PciFacts,
 }
 
 // ---- logging: a static message and up to four values ----
@@ -5189,9 +5191,18 @@ impl Ga10xGsp {
                 ..gsp_gmc::Bif::default()
             }),
             max_user_va: info.max_user_va,
-            core_logic: Some(gsp_gmc::CoreLogic {
-                flags: 1, // clPdbProperties bit 0, as on the 580 path
-                ..gsp_gmc::CoreLogic::default()
+            core_logic: Some(if self
+                .gmc_profile
+                .is_some_and(nv_rs_core::gpu::chipset::supports)
+            {
+                nv_rs_core::gpu::chipset::r620_core_logic(&info.chipset, info.config_accessible != 0)
+            } else {
+                // Preserve the existing path for releases whose chipset producer
+                // has not been reviewed by this port.
+                gsp_gmc::CoreLogic {
+                    flags: 1,
+                    ..gsp_gmc::CoreLogic::default()
+                }
             }),
             host_page_size: info.page_size as u32,
             hypervisor_type: OS_HYPERVISOR_UNKNOWN,
