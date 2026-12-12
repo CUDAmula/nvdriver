@@ -1,9 +1,11 @@
 #define NV_RS_DMA_HOST_FIXTURE
 #include <stdatomic.h>
+#define nv_rs_dma_context_force_close fixture_dma_force_close_inner
 #define nv_rs_dma_context_close fixture_dma_context_close_inner
 #define nv_rs_pci_is_removed fixture_pci_is_removed
 #define nv_rs_pci_put fixture_pci_put
 #include "../../kernel-open/nvidia/dma_adapter.c"
+#undef nv_rs_dma_context_force_close
 #undef nv_rs_dma_context_close
 #undef nv_rs_pci_is_removed
 #undef nv_rs_pci_put
@@ -18,13 +20,26 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enabled)
     pci->bus_master = enabled;
     return 0;
 }
-static unsigned fixture_close_failures;
+static unsigned fixture_close_failures, fixture_close_calls;
 int nv_rs_dma_context_close(struct nv_rs_dma_context *context)
 {
+    fixture_close_calls++;
     if (fixture_close_failures) { fixture_close_failures--; return -EBUSY; }
     return fixture_dma_context_close_inner(context);
 }
 void fixture_fail_context_closes(unsigned count){fixture_close_failures=count;}
+unsigned fixture_context_close_calls(void){return fixture_close_calls;}
+static unsigned fixture_force_close_failures, fixture_force_close_calls;
+int nv_rs_dma_context_force_close(struct nv_rs_dma_context *context, unsigned *freed)
+{
+    fixture_force_close_calls++;
+    if(fixture_force_close_failures){fixture_force_close_failures--;return -EBUSY;}
+    return fixture_dma_force_close_inner(context,freed);
+}
+void fixture_fail_force_closes(unsigned count){fixture_force_close_failures=count;}
+unsigned fixture_force_close_count(void){return fixture_force_close_calls;}
+void fixture_quiesce_error(int error){mock_quiesce_error=error;}
+
 void fixture_pci_remove(void *value){((struct nv_rs_pci*)value)->removed=true;}
 static bool fixture_dma_pending;
 void fixture_set_dma_pending(bool pending){fixture_dma_pending=pending;}

@@ -4402,9 +4402,12 @@ impl Ga10xGsp {
                 self.dma_open = false;
             }
         }
-        self.release_os();
+        let dma_closed = quiesced && !self.dma_open;
+        if dma_closed {
+            self.release_os();
+        }
         FiniStatus {
-            dma_closed: quiesced && !self.dma_open,
+            dma_closed,
             pending_hbm_baseline: self.ga100_hbm_baseline,
         }
     }
@@ -4421,6 +4424,7 @@ impl Ga10xGsp {
         }
         self.radix3.abandon_pci();
         self.ucodes_radix3.abandon_pci();
+        self.release_os();
         true
     }
 }
@@ -5560,6 +5564,12 @@ pub(crate) fn test_retirement_state(pci: *mut c_void) -> Heap<Ga10xGsp> {
     gsp.elem = alloc_zeroed(fw::MAX_ELEMENT_BYTES);
     assert!(!gsp.vbios.is_null() && !gsp.elem.is_null());
     state
+}
+
+#[cfg(test)]
+pub(crate) fn test_retirement_dma_enabled(gsp: &mut Ga10xGsp) {
+    unsafe { gsp.bus_master.enable(gsp.pci) }.unwrap();
+    gsp.boot.alloc_into(&mut gsp.dma, 4096).unwrap();
 }
 
 #[cfg(test)]
