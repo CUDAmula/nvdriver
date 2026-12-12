@@ -276,6 +276,10 @@ pub(crate) struct Ga10xGpu {
     pub mem_mapper_next_slot: usize,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
     scratch: *mut u8,
+    /// Confirmed whole-firmware retirement survives private-pool close retries.
+    /// A retry must not issue unload/reset again after that confirmation.
+    firmware_retired: bool,
+    retirement_hbm_baseline: u32,
     pub gr_size: [u32; GR_ENGINE_IDS],
     pub gr_align: [u32; GR_ENGINE_IDS],
     /// `NV2080_CTRL_GR_INFO_INDEX_MAX_SUBCTX_COUNT` (`0x20800a2a` engine 0 offset `0x164`).
@@ -2277,85 +2281,108 @@ impl Ga10xGpu {
         )
     }
 
-    /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
-    /// Returns `(dma_leaked, pending_hbm_baseline)` so callers distinguish unstopped DMA from
-    /// recoverable HBM baseline restore failures.
+    /// Stop callbacks, firmware and PCI DMA before releasing private backing.
+    /// Returns `(owner_retained, pending_hbm_baseline)`. A failed step keeps its
+    /// complete remaining owner; confirmed progress is not repeated on retry.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
-        // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
-        // only logged); the buffer itself is the RM API node's, released when the GPU goes
-        if self.rusd_linked {
-            let mut p = nv_rs_core::rmapi::rusd::init_params(false, 0);
-            let _ =
-                self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
-            self.rusd_linked = false;
+        if !self.firmware_retired && !self.gsp.is_null() {
+            // IRQ/PCI refusal must not lose the existing GA100 clock baseline
+            // when the outer slot subsequently quarantines this owner.
+            self.retirement_hbm_baseline = unsafe { &*self.gsp }.pending_hbm_baseline();
         }
-        crate::ga10x_events::stop(self, true);
-        crate::ga10x_objects::release_all(self);
-        for i in [3usize, 4, 5, 6, 10, 11] {
-            let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
-            self.mem.free(pa, sz);
+        let Ok(_pci_lease) = self.retirement_pci_lease() else {
+            return (true, self.retirement_hbm_baseline);
+        };
+        if !crate::ga10x_events::stop(self, true) {
+            return (true, self.retirement_hbm_baseline);
         }
-        if self.disp_instmem_pa != 0 {
-            self.mem.free(self.disp_instmem_pa, 0x1_0000);
-            self.disp_instmem_pa = 0;
-        }
-        self.mem.fini();
-        let mut dma_leaked = false;
-        let mut pending_hbm_baseline = 0u32;
-        if !self.gsp.is_null() {
-            let gsp = unsafe { &mut *self.gsp };
-            let fini = gsp.fini();
-            if fini.dma_closed {
-                // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
-                dma_leaked = !self.sys.close();
-                drop(unsafe { Heap::from_raw(self.gsp) });
-                self.gsp = ptr::null_mut();
-            } else {
-                dma_leaked = true;
-                ga10x_gsp::error(
-                    self.pci,
-                    b"GSP-RM not confirmed stopped: its system memory is kept and slot quarantined\0",
-                    0,
-                    0,
-                    0,
-                    0,
+        if !self.firmware_retired {
+            // Preserve the upstream RUSD unlink while firmware is still live.
+            if self.rusd_linked {
+                let mut p = nv_rs_core::rmapi::rusd::init_params(false, 0);
+                let _ = self.internal_control(
+                    nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p,
                 );
+                self.rusd_linked = false;
             }
-            if fini.pending_hbm_baseline != 0 {
-                pending_hbm_baseline = fini.pending_hbm_baseline;
-                ga10x_gsp::error(
-                    self.pci,
-                    b"GA100 HBM baseline restore failed: retaining baseline and quarantining slot\0",
-                    u64::from(fini.pending_hbm_baseline),
-                    0,
-                    0,
-                    0,
-                );
+            if !self.gsp.is_null() {
+                let fini = unsafe { &mut *self.gsp }.fini();
+                self.retirement_hbm_baseline = fini.pending_hbm_baseline;
+                if !fini.dma_closed {
+                    ga10x_gsp::error(
+                        self.pci,
+                        b"GSP-RM retirement incomplete: native owner and backing retained\0",
+                        0, 0, 0, 0,
+                    );
+                    return (true, self.retirement_hbm_baseline);
+                }
+                if fini.pending_hbm_baseline != 0 {
+                    ga10x_gsp::error(
+                        self.pci,
+                        b"GA100 HBM baseline restore failed: retaining baseline and quarantining slot\0",
+                        u64::from(fini.pending_hbm_baseline), 0, 0, 0,
+                    );
+                }
             }
+            // No GSP is the pre-boot, never-exposed case. Otherwise fini above
+            // verified the existing generation-bound shutdown and DMA drain.
+            self.firmware_retired = true;
         }
-        ga10x_gsp::free(self.scratch);
-        self.scratch = ptr::null_mut();
-        (dma_leaked, pending_hbm_baseline)
+        if !unsafe { self.sys.close_after_dma_stop() } {
+            return (true, self.retirement_hbm_baseline);
+        }
+        self.release_retired_host();
+        (false, self.retirement_hbm_baseline)
     }
 
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
-        crate::ga10x_events::stop(self, false);
-        self.mem.fini();
-        if !self.gsp.is_null() {
-            unsafe { &mut *self.gsp }.release_os();
-        }
-        ga10x_gsp::free(self.scratch);
-        self.scratch = ptr::null_mut();
+        // No firmware access on a lost/suspend-revoked instance. Keep all host
+        // ownership until abandon_dma confirms both IRQ and DMA retirement.
+        let _ = crate::ga10x_events::stop(self, false);
     }
 
     fn abandon_dma(&mut self) -> bool {
-        if !self.gsp.is_null() && unsafe { &mut *self.gsp }.abandon_dma_pci() {
+        let Ok(_pci_lease) = self.retirement_pci_lease() else {
+            return false;
+        };
+        if !crate::ga10x_events::stop(self, false) {
+            return false;
+        }
+        if !self.gsp.is_null() && !unsafe { &mut *self.gsp }.abandon_dma_pci() {
+            return false;
+        }
+        if !self.sys.abandon_pci() {
+            return false;
+        }
+        // C abandonment verified PCI quiescence, retained all DMA allocations
+        // with its module pin, and released their PCI leases. Only CPU metadata
+        // can be freed here; this is not successful firmware teardown.
+        self.release_retired_host();
+        true
+    }
+
+    fn retirement_pci_lease(&self) -> Result<Option<crate::pci::LinuxPci>, i32> {
+        if self.pci.is_null() {
+            return Ok(None); // zeroed, never-attached host-only state
+        }
+        // DMA/IRQ owners (or the caller before boot) still pin this handle.
+        // Keep a separate lease through BAR unmapping and CPU metadata cleanup,
+        // even when closing/abandoning those contexts drops their last leases.
+        unsafe { crate::pci::LinuxPci::lease_from_owned_raw(self.pci) }.map(Some)
+    }
+
+    fn release_retired_host(&mut self) {
+        crate::ga10x_objects::release_retired_host(self);
+        self.mem.fini();
+        if !self.gsp.is_null() {
+            unsafe { &mut *self.gsp }.release_os();
             drop(unsafe { Heap::from_raw(self.gsp) });
             self.gsp = ptr::null_mut();
         }
-        self.sys.abandon_pci() && self.gsp.is_null()
+        ga10x_gsp::free(self.scratch);
+        self.scratch = ptr::null_mut();
     }
 }
 
@@ -3481,4 +3508,258 @@ mod tests {
         reset_slots_for_test();
         reset_native_quarantine_for_test();
     }
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_fail_context_closes(count: u32);
+        fn fixture_live_dma() -> u32;
+        fn fixture_fault_cpu_live() -> u32;
+        fn fixture_retirement_irq_failures(count: u32);
+        fn fixture_retirement_irq_calls() -> u32;
+        fn fixture_fail_force_closes(count: u32);
+        fn fixture_force_close_count() -> u32;
+        fn fixture_context_close_calls() -> u32;
+        fn fixture_quiesce_error(error: i32);
+        fn fixture_register_reset();
+        fn fixture_register_accesses() -> u32;
+        fn fixture_fail_pci_gets(count: u32);
+        fn fixture_pci_refs(pci: *mut c_void) -> u32;
+    }
+
+    fn retirement_gpu(pci: *mut c_void) -> Heap<Ga10xGpu> {
+        let mut owner = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let gpu = owner.get();
+        gpu.pci = pci;
+        gpu.gsp = ga10x_gsp::test_retirement_state(pci).into_raw();
+        gpu.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
+        assert!(!gpu.scratch.is_null());
+        gpu.sys.open(pci).unwrap();
+        owner
+    }
+
+    #[test]
+    fn retirement_failed_gsp_close_keeps_native_scratch_pool_and_os_owner() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let gsp = g.gsp;
+        let pa = g.sys.alloc(4096).unwrap();
+        g.sys.write(pa, &[1, 2, 3, 4]).unwrap();
+        unsafe { fixture_fail_context_closes(1) };
+        let first = g.teardown();
+        let retained = g.scratch == scratch && g.gsp == gsp
+            && ga10x_gsp::test_retirement_os_live(unsafe { &*gsp })
+            && g.sys.read_u32(pa) == Some(0x04030201);
+        let second = g.teardown();
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_live_dma() }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+        assert_eq!(first, (true, 0));
+        assert_eq!(second, (false, 0));
+        assert!(retained, "failed close discarded retry ownership before final retirement");
+    }
+
+    #[test]
+    fn retirement_failed_irq_close_keeps_firmware_and_native_owner() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let gsp = g.gsp;
+        let pa = g.sys.alloc(4096).unwrap();
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        unsafe { fixture_retirement_irq_failures(1) };
+        let first = g.teardown();
+        let retained = g.scratch == scratch && g.gsp == gsp
+            && g.sys.read_u32(pa).is_some()
+            && crate::ga10x_events::test_retirement_irq_live(g);
+        let second = g.teardown();
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+        assert_eq!(first, (true, 0), "IRQ callback owner must prevent successful teardown");
+        assert_eq!(second, (false, 0));
+        assert!(retained);
+    }
+    #[test]
+    fn retirement_pool_failure_retains_progress_and_never_walks_old_roots() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let pa = g.sys.alloc(4096).unwrap();
+        g.sys.write(pa, &[8, 7, 6, 5]).unwrap();
+        crate::ga10x_objects::test_retirement_root(g);
+        let close_before = unsafe { fixture_context_close_calls() };
+        let force_before = unsafe { fixture_force_close_count() };
+        unsafe { fixture_register_reset(); fixture_fail_force_closes(2) };
+        for _ in 0..2 {
+            assert_eq!(g.teardown(), (true, 0));
+            assert!(g.firmware_retired);
+            assert_eq!(g.scratch, scratch);
+            assert_eq!(g.sys.read_u32(pa), Some(0x05060708));
+            assert_eq!(unsafe { fixture_context_close_calls() }, close_before + 1);
+        }
+        assert_eq!(g.teardown(), (false, 0));
+        assert_eq!(unsafe { fixture_context_close_calls() }, close_before + 1);
+        assert_eq!(unsafe { fixture_force_close_count() }, force_before + 3);
+        assert_eq!(unsafe { fixture_register_accesses() }, 0);
+        assert_eq!(g.sys.read_u32(pa), None);
+        assert_eq!(g.teardown(), (false, 0));
+        assert_eq!(unsafe { fixture_force_close_count() }, force_before + 3);
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+    #[test]
+    fn retirement_dma_drain_failure_keeps_both_arenas_and_retries_checked_stop() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        ga10x_gsp::test_retirement_dma_enabled(unsafe { &mut *g.gsp });
+        let pa = g.sys.alloc(4096).unwrap();
+        let live = unsafe { fixture_live_dma() };
+        let force_before = unsafe { fixture_force_close_count() };
+        unsafe { fixture_quiesce_error(-16) };
+        for _ in 0..2 {
+            assert_eq!(g.teardown(), (true, 0));
+            assert!(!g.firmware_retired);
+            assert_eq!(g.scratch, scratch);
+            assert!(ga10x_gsp::test_retirement_os_live(unsafe { &*g.gsp }));
+            assert!(g.sys.read_u32(pa).is_some());
+            assert_eq!(unsafe { fixture_live_dma() }, live);
+            assert_eq!(unsafe { fixture_force_close_count() }, force_before);
+        }
+        unsafe { fixture_quiesce_error(0) };
+        assert_eq!(g.teardown(), (false, 0));
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+    #[test]
+    fn retirement_lost_path_keeps_owner_on_irq_or_dma_abandon_failure() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let gsp = g.gsp;
+        let pa = g.sys.alloc(4096).unwrap();
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        unsafe { fixture_retirement_irq_failures(3); fixture_register_reset() };
+        let irq_before = unsafe { fixture_retirement_irq_calls() };
+        g.quarantine_skipped_teardown();
+        for _ in 0..2 {
+            assert!(!g.abandon_dma());
+            assert_eq!(g.gsp, gsp);
+            assert_eq!(g.scratch, scratch);
+            assert!(g.sys.read_u32(pa).is_some());
+        }
+        assert_eq!(unsafe { fixture_retirement_irq_calls() }, irq_before + 3);
+        unsafe { fixture_quiesce_error(-16) };
+        assert!(!g.abandon_dma());
+        assert!(!crate::ga10x_events::test_retirement_irq_live(g));
+        assert!(ga10x_gsp::test_retirement_os_live(unsafe { &*gsp }));
+        assert_eq!(g.scratch, scratch);
+        assert_eq!(unsafe { fixture_register_accesses() }, 0);
+        unsafe { fixture_quiesce_error(0) };
+        // Clean this fake device through checked teardown; no intentionally
+        // leaked DMA set is introduced into the shared CPU test process.
+        assert_eq!(g.teardown(), (false, 0));
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+    #[test]
+    fn retirement_lost_irq_must_close_before_host_only_owner_is_released() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let mut owner = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let g = owner.get();
+        g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
+        let scratch = g.scratch;
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        unsafe { fixture_retirement_irq_failures(2) };
+        for _ in 0..2 {
+            assert!(!g.abandon_dma());
+            assert_eq!(g.scratch, scratch);
+        }
+        assert!(g.abandon_dma());
+        assert!(g.scratch.is_null());
+        assert!(g.abandon_dma());
+        drop(owner);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+    #[test]
+    fn retirement_pci_lease_failure_precedes_owner_changes() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let scratch = g.scratch;
+        let gsp = g.gsp;
+        let refs = unsafe { fixture_pci_refs(pci) };
+        let close_before = unsafe { fixture_context_close_calls() };
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        let irq_before = unsafe { fixture_retirement_irq_calls() };
+        unsafe { fixture_fail_pci_gets(2) };
+        assert_eq!(g.teardown(), (true, 0));
+        assert!(!g.abandon_dma());
+        assert_eq!(g.scratch, scratch);
+        assert_eq!(g.gsp, gsp);
+        assert_eq!(unsafe { fixture_pci_refs(pci) }, refs);
+        assert_eq!(unsafe { fixture_context_close_calls() }, close_before);
+        assert_eq!(unsafe { fixture_retirement_irq_calls() }, irq_before);
+        assert_eq!(g.teardown(), (false, 0));
+        assert_eq!(unsafe { fixture_pci_refs(pci) }, 1);
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+    #[test]
+    fn retirement_preserves_hbm_baseline_across_early_refusal_and_pool_retries() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let baseline = 0x12345678;
+        ga10x_gsp::test_retirement_hbm(unsafe { &mut *g.gsp }, baseline);
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        unsafe { fixture_fail_pci_gets(1); fixture_retirement_irq_failures(1) };
+        assert_eq!(g.teardown(), (true, baseline));
+        assert_eq!(g.teardown(), (true, baseline));
+        unsafe { fixture_fail_force_closes(1) };
+        assert_eq!(g.teardown(), (true, baseline));
+        assert!(g.firmware_retired);
+        assert_eq!(g.teardown(), (false, baseline));
+        assert_eq!(g.teardown(), (false, baseline));
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
 }
