@@ -1506,46 +1506,6 @@ pub(crate) fn channel_alloc(
             return Err(ENOMEM);
         }
     };
-    let e = |_| EINVAL;
-    fw::wr32(p, 0x14, flags).map_err(e)?;
-    fw::wr32(p, l.cid, 0).map_err(e)?;
-    put_memdesc(p, l.instance_mem, inst, 0x1000, 2, 1)?;
-    put_memdesc(p, l.userd_mem, userd_pa, 0x200, 2, 1)?;
-    put_memdesc(p, l.ramfc_mem, inst, 0x200, 2, 1)?;
-    put_memdesc(p, l.mthdbuf_mem, mthd_pa, u64::from(mthd_size), 1, 0)?;
-    if phys_tsg != 0 {
-        fw::wr32(p, l.h_phys_channel_group, phys_tsg).map_err(e)?;
-    }
-    if err_pa != 0 {
-        let (ap, cache) = if err_vram { (2, 1) } else { (1, 0) };
-        let desc_sz = if err_size != 0 { err_size } else { 0x1000 };
-        put_memdesc(p, l.error_notifier_mem, err_pa, desc_sz, ap, cache)?;
-    }
-    let notifier = if err_pa != 0 { 3u32 } else { 1 };
-    fw::wr32(
-        p,
-        l.internal_flags,
-        u32::from(admin) | notifier << 2 | 1 << 4,
-    )
-    .map_err(e)?;
-    fw::wr32(p, l.process_id, unsafe { nv_rs_os_tgid() }).map_err(e)?;
-    let st = match g.rm_alloc(client, parent, object, class, p) {
-        Ok(st) => st,
-        Err(err) => {
-            g.mem.free(inst, 0x1000);
-            if own_mthd != 0 {
-                g.sys.free(own_mthd, u64::from(mthd_size));
-            }
-            return Err(err);
-        }
-    };
-    if st != 0 {
-        g.mem.free(inst, 0x1000);
-        if own_mthd != 0 {
-            g.sys.free(own_mthd, u64::from(mthd_size));
-        }
-        return Ok(st);
-    }
     {
         let h_ctxshare = fw::rd32(user, 0x18).unwrap_or(0);
         let share_vas = if h_ctxshare != 0 {
@@ -1597,8 +1557,51 @@ pub(crate) fn channel_alloc(
         c.privileged = admin;
     }
     g.objs.chid_set(chid as usize, true);
+    // The request publishes addresses, so reserve the native owner and ChID
+    // before its first possible publication. A transport error is not a FREE.
+    let result = (|| {
+        let e = |_| (EINVAL, false);
+        fw::wr32(p, 0x14, flags).map_err(e)?;
+        fw::wr32(p, l.cid, 0).map_err(e)?;
+        put_memdesc(p, l.instance_mem, inst, 0x1000, 2, 1).map_err(|e| (e, false))?;
+        put_memdesc(p, l.userd_mem, userd_pa, 0x200, 2, 1).map_err(|e| (e, false))?;
+        put_memdesc(p, l.ramfc_mem, inst, 0x200, 2, 1).map_err(|e| (e, false))?;
+        put_memdesc(p, l.mthdbuf_mem, mthd_pa, u64::from(mthd_size), 1, 0).map_err(|e| (e, false))?;
+        if phys_tsg != 0 {
+            fw::wr32(p, l.h_phys_channel_group, phys_tsg).map_err(e)?;
+        }
+        if err_pa != 0 {
+            let (ap, cache) = if err_vram { (2, 1) } else { (1, 0) };
+            let desc_sz = if err_size != 0 { err_size } else { 0x1000 };
+            put_memdesc(p, l.error_notifier_mem, err_pa, desc_sz, ap, cache).map_err(|e| (e, false))?;
+        }
+        let notifier = if err_pa != 0 { 3u32 } else { 1 };
+        fw::wr32(
+            p,
+            l.internal_flags,
+            u32::from(admin) | notifier << 2 | 1 << 4,
+        )
+        .map_err(e)?;
+        fw::wr32(p, l.process_id, unsafe { nv_rs_os_tgid() }).map_err(e)?;
+        g.rm_alloc_staged(client, parent, object, class, p)
+    })();
+    if result != Ok(0) {
+        if crate::ga10x::is_ga10x_ambiguous_staged(result) {
+            ga10x_gsp::error(
+                g.pci,
+                b"channel allocation uncertain: backing and ChID retained (client, object, chid)\0",
+                u64::from(client),
+                u64::from(object),
+                u64::from(chid),
+                0,
+            );
+        } else {
+            chan_release(g, slot);
+        }
+        return result.map_err(|(err, _)| err);
+    }
     if user.len() >= l.cid + 4 {
-        fw::wr32(user, l.cid, chid).map_err(e)?;
+        fw::wr32(user, l.cid, chid).map_err(|_| EINVAL)?;
     }
     Ok(0)
 }
@@ -3029,6 +3032,8 @@ mod channel_allocation_tests {
         fn fixture_channel_vram_open() -> *mut c_void;
         fn fixture_channel_vram_close(pci: *mut c_void);
         fn fixture_channel_vram_page_zero(pci: *mut c_void, offset: u64) -> bool;
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
     }
 
     struct Vram(*mut c_void);
@@ -3061,6 +3066,7 @@ mod channel_allocation_tests {
         fw::wr32(&mut user, 0x14, 0).unwrap();
         fw::wr32(&mut user, 0x18, 0).unwrap();
         fw::wr32(&mut user, 0x1c, VAS).unwrap();
+        fw::wr32(&mut user, l.engine_type, 1).unwrap();
         fw::wr32(&mut user, l.h_userd_memory, USERD).unwrap();
         let result = channel_alloc(
             g, CLIENT, GROUP, handle, 0xc56f, &mut user,
@@ -3118,5 +3124,120 @@ mod channel_allocation_tests {
                 assert_retained(g);
             });
         });
+    }
+
+    fn assert_released(g: &mut Ga10xGpu) {
+        assert_eq!(g.mem.int_used, 0);
+        assert!(g.objs.chan(CLIENT, CHANNEL).is_none());
+        assert_eq!(g.objs.free_chid(CHID_MIN), Some(8));
+        assert_eq!(channel_using_memory(g, CLIENT, USERD), None);
+        assert_eq!(channel_using_memory(g, CLIENT, NOTIFIER), None);
+        assert_eq!(g.mem.alloc(4096, 4096), Some(0x1_0000));
+        g.mem.free(0x1_0000, 4096);
+    }
+
+    #[test]
+    fn unpublished_channel_transport_failure_releases_reservations() {
+        ga10x_gsp::with_test_enodev_transport(false, |gsp| with_channel_gpu(gsp, |g| {
+            assert_eq!(allocate(g, CHANNEL), Err(ga10x_gsp::ENODEV));
+            assert_released(g);
+        }));
+    }
+
+    #[test]
+    fn definite_channel_rejections_release_reservations() {
+        for status in [0x1f, 0x40, 0x51, 0x56] {
+            let mut reply = [0u8; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
+            fw::wr32(&mut reply, 16, status).unwrap();
+            ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_ALLOC, &reply)], |gsp| {
+                with_channel_gpu(gsp, |g| {
+                    assert_eq!(allocate(g, CHANNEL), Ok(status));
+                    assert_released(g);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn successful_channel_keeps_identity_until_confirmed_free() {
+        let h = nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES;
+        let mut reply = std::vec![0u8; h + 0x170];
+        fw::wr32(&mut reply, 20, 0x170).unwrap();
+        let free = [0u8; 16];
+        ga10x_gsp::with_test_rm_replies(&[
+            (fw::function::GSP_RM_ALLOC, &reply), (fw::function::FREE, &free),
+        ], |gsp| with_channel_gpu(gsp, |g| {
+            assert_eq!(allocate(g, CHANNEL), Ok(0));
+            assert_retained(g);
+            assert_eq!(g.rm_free(CLIENT, GROUP, CHANNEL), Ok(0));
+            obj_free(g, CLIENT, CHANNEL);
+            assert_released(g);
+            assert_eq!(g.objs.tsg[0].mthd, [0x10_0000, 0x20_0000]);
+        }));
+    }
+
+    #[test]
+    fn uncertain_channel_survives_failed_free_and_retires_after_absence() {
+        let mut alloc = [0u8; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
+        fw::wr32(&mut alloc, 16, 0x65).unwrap();
+        let short_free = [0u8; 4];
+        let mut absent = [0u8; 16];
+        fw::wr32(&mut absent, 12, ST_OBJECT_NOT_FOUND).unwrap();
+        ga10x_gsp::with_test_rm_replies(&[
+            (fw::function::GSP_RM_ALLOC, &alloc),
+            (fw::function::FREE, &short_free), (fw::function::FREE, &absent),
+        ], |gsp| with_channel_gpu(gsp, |g| {
+            assert_eq!(allocate(g, CHANNEL), Ok(0x65));
+            assert_retained(g);
+            assert_eq!(g.rm_free(CLIENT, GROUP, CHANNEL), Err(ga10x_gsp::EIO));
+            assert_retained(g);
+            assert_eq!(g.rm_free(CLIENT, GROUP, CHANNEL), Ok(ST_OBJECT_NOT_FOUND));
+            obj_free(g, CLIENT, CHANNEL);
+            assert_released(g);
+        }));
+    }
+
+    #[test]
+    fn standalone_uncertain_channel_keeps_method_buffer_until_client_free() {
+        let mut size = [0u8; 44];
+        fw::wr32(&mut size, 16, 4).unwrap();
+        fw::wr32(&mut size, 40, 4096).unwrap();
+        let mut alloc = [0u8; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
+        fw::wr32(&mut alloc, 16, 0x65).unwrap();
+        let free = [0u8; 16];
+        ga10x_gsp::with_test_rm_replies(&[
+            (fw::function::GSP_RM_CONTROL, &size),
+            (fw::function::GSP_RM_ALLOC, &alloc), (fw::function::FREE, &free),
+        ], |gsp| with_channel_gpu(gsp, |g| {
+            // The existing DMA mock owns ordinary host memory only.
+            let pci = unsafe { fixture_pci_create() };
+            assert!(!pci.is_null());
+            g.sys.open(pci).unwrap();
+            struct Pool(*mut SysPool, *mut c_void);
+            impl Drop for Pool {
+                fn drop(&mut self) {
+                    // No hardware exists in this test; close the fake DMA arena.
+                    assert!(unsafe { (*self.0).close_after_dma_stop() });
+                    assert_eq!(unsafe { fixture_pci_close(self.1) }, 0);
+                }
+            }
+            let _pool = Pool(&mut g.sys, pci);
+            g.objs.tsg[0].handle = 0; // Device-parented, no explicit TSG.
+            assert_eq!(allocate(g, CHANNEL), Ok(0x65));
+            assert_retained(g);
+            let c = g.objs.chan[g.objs.chan(CLIENT, CHANNEL).unwrap()];
+            assert_eq!(c.tsg, 0);
+            assert_ne!(c.own_mthd, 0);
+            assert_eq!(c.own_mthd_size, 4096);
+            assert_eq!(g.sys.read_u32(c.own_mthd), Some(0));
+            let second = g.sys.alloc(4096).unwrap();
+            assert_ne!(second, c.own_mthd);
+            g.sys.free(second, 4096);
+            assert_eq!(g.rm_free(CLIENT, 0, CLIENT), Ok(0));
+            client_free(g, CLIENT);
+            assert_released(g);
+            assert_eq!(g.sys.alloc(4096), Ok(c.own_mthd));
+            g.sys.free(c.own_mthd, 4096);
+        }));
     }
 }
