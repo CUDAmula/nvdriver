@@ -2625,6 +2625,18 @@ pub const REGISTRY: [(&[u8], u32); 3] = [
     (b"RMDevidCheckIgnore\0", 1),
 ];
 
+/// Base native boot keys plus the explicit host resize policy, including zero.
+/// The Linux reference registry producer writes every module parameter; omitting
+/// zero would instead leave the firmware's default in control of a prepared BAR.
+pub const fn boot_registry_with_resize_policy(enabled: bool) -> [(&'static [u8], u32); 4] {
+    [
+        REGISTRY[0],
+        REGISTRY[1],
+        REGISTRY[2],
+        (b"EnableResizableBar\0", enabled as u32),
+    ]
+}
+
 /// Feature-unlock options encoded into the `SET_REGISTRY` boot RPC alongside [`REGISTRY`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootRegistryOptions {
@@ -2656,12 +2668,8 @@ pub fn write_registry(out: &mut [u8]) -> Result<usize> {
 pub fn write_registry_with_options(out: &mut [u8], opts: &BootRegistryOptions) -> Result<usize> {
     let mut entries: [(&[u8], u32); 9] = [(b"\0", 0); 9];
     let mut n = 0usize;
-    for &(name, val) in REGISTRY.iter() {
+    for &(name, val) in boot_registry_with_resize_policy(opts.enable_resizable_bar).iter() {
         entries[n] = (name, val);
-        n += 1;
-    }
-    if opts.enable_resizable_bar {
-        entries[n] = (b"EnableResizableBar\0", 1);
         n += 1;
     }
     if opts.enable_dyn_bar1_p2p {
@@ -4060,7 +4068,10 @@ mod tests {
                     resize_entries += 1;
                 }
             }
-            assert_eq!(resize_entries, 1, "missing or duplicate explicit resize policy");
+            assert_eq!(
+                resize_entries, 1,
+                "missing or duplicate explicit resize policy"
+            );
             assert_eq!(count, REGISTRY.len() + 1);
             assert!(output[used..].iter().all(|&byte| byte == 0xa5));
         }
