@@ -771,16 +771,17 @@ impl Ga10xGpu {
     ) -> Result<(u32, bool), (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
-        let b = self.scratch(h + len).map_err(|e| (e, false))?;
+        let bytes = h.checked_add(len).ok_or((EINVAL, false))?;
+        let b = self.scratch(bytes).map_err(|e| (e, false))?;
         let w = |b: &mut [u8], o, v| fw::wr32(b, o, v).map_err(|_| (EINVAL, false));
         w(b, 0, client)?;
         w(b, 4, object)?;
         w(b, 8, cmd)?;
         w(b, 16, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, bytes)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
+        rm_control_reply(res, b.get(..n).ok_or((EIO, true))?, cmd, params, header)
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
@@ -801,6 +802,8 @@ impl Ga10xGpu {
             .map_err(|(e, _)| e)
     }
 
+    /// Required controls confirm success only with the complete flat response
+    /// shape. Malformed success remains a published, unconfirmed operation.
     #[inline(never)]
     pub fn rm_control_with_copyback_staged(
         &mut self,
@@ -2994,6 +2997,25 @@ fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
     rm_reply_status(res, reply, RM_CONTROL_HEADER_BYTES, 12)
 }
 
+/// A flat successful reply must identify and contain the whole requested shape.
+/// COPYOUT_ON_ERROR is valid control metadata; serialized or unknown flags are
+/// not evidence that a flat request completed with usable output.
+fn flat_reply_output(
+    reply: &[u8],
+    header: usize,
+    expected: usize,
+    size_offset: usize,
+    flags_offset: usize,
+    allowed_flags: u32,
+) -> Result<&[u8], (i32, bool)> {
+    if fw::rd32(reply, size_offset).ok().map(|n| n as usize) != Some(expected)
+        || fw::rd32(reply, flags_offset).ok().is_none_or(|flags| flags & !allowed_flags != 0)
+    {
+        return Err((EIO, true));
+    }
+    reply.get(header..).and_then(|body| body.get(..expected)).ok_or((EIO, true))
+}
+
 /// Flat allocations use exactly the requested parameter shape. A successful
 /// header alone is insufficient: serialized output or missing bytes cannot be
 /// substituted with the original request left in the scratch buffer.
@@ -3002,12 +3024,7 @@ fn rm_alloc_reply(res: u32, reply: &[u8], params: &mut [u8]) -> Result<u32, (i32
     if status != 0 {
         return Ok(status);
     }
-    if fw::rd32(reply, 20).ok().map(|n| n as usize) != Some(params.len())
-        || fw::rd32(reply, 24) != Ok(0)
-    {
-        return Err((EIO, true));
-    }
-    let output = reply[RM_ALLOC_HEADER_BYTES..].get(..params.len()).ok_or((EIO, true))?;
+    let output = flat_reply_output(reply, RM_ALLOC_HEADER_BYTES, params.len(), 20, 24, 0)?;
     fw::copy(params, output);
     Ok(0)
 }
@@ -3030,6 +3047,13 @@ fn rm_control_reply(
         return Err((ga10x_gsp::ETIMEDOUT, true));
     }
     let len = params.len();
+    if status == 0 && matches!(header, ControlHeader::Required | ControlHeader::PageDirectory) {
+        // rpc_gsp_rm_control_v03_00: paramsSize +16, rmapiRpcFlags +20;
+        // RMAPI_RPC_FLAGS_COPYOUT_ON_ERROR is bit 0 in both R580 and R620.
+        let output = flat_reply_output(reply, RM_CONTROL_HEADER_BYTES, len, 16, 20, 1)?;
+        fw::copy(params, output);
+        return Ok((0, len != 0));
+    }
     let has_full_payload = len != 0 && reply.len() >= RM_CONTROL_HEADER_BYTES + len;
     let copied_back = status == 0 && has_full_payload;
     if copied_back || (has_full_payload && fw::control_copies_params_on_error(cmd, status)) {
@@ -3762,4 +3786,181 @@ mod retirement_tests {
         assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
     }
 
+}
+
+#[cfg(test)]
+mod control_reply_tests {
+    use super::*;
+
+    fn control_reply_packet(status: u32, declared: u32, flags: u32, body: &[u8]) -> std::vec::Vec<u8> {
+        let mut out = std::vec![0; RM_CONTROL_HEADER_BYTES + body.len()];
+        fw::wr32(&mut out, 8, 0x2080_0a38).unwrap();
+        fw::wr32(&mut out, 12, status).unwrap();
+        fw::wr32(&mut out, 16, declared).unwrap();
+        fw::wr32(&mut out, 20, flags).unwrap();
+        out[RM_CONTROL_HEADER_BYTES..].copy_from_slice(body);
+        out
+    }
+
+    fn staged_control_reply(reply: &[u8], params: &mut [u8], directory: bool) -> Result<u32, (i32, bool)> {
+        crate::ga10x_gsp::with_test_rm_replies(&[(function::GSP_RM_CONTROL, reply)], |gsp| {
+            with_test_control_gpu(0x718, gsp, || {
+                let g = get(0x718).unwrap();
+                if directory {
+                    g.rm_page_directory_control(1, 2, 0x0080_1813, params)
+                } else {
+                    g.rm_control_staged(1, 2, 0x2080_0a38, params)
+                }
+            })
+        })
+    }
+
+    #[test]
+    fn required_control_reply_rejects_success_without_output() {
+        let reply = control_reply_packet(0, 4, 0, &[]);
+        let mut params = [0xa5; 4];
+        let result = staged_control_reply(&reply, &mut params, false);
+        assert_eq!(result, Err((EIO, true)));
+        assert_eq!(params, [0xa5; 4]);
+    }
+
+    #[test]
+    fn required_control_reply_rejects_inconsistent_output_size() {
+        let reply = control_reply_packet(0, 3, 0, &[1, 2, 3, 4]);
+        let mut params = [0xa5; 4];
+        let result = staged_control_reply(&reply, &mut params, false);
+        assert_eq!(result, Err((EIO, true)));
+        assert_eq!(params, [0xa5; 4]);
+    }
+
+    #[test]
+    fn required_control_reply_rejects_serialized_output_for_flat_request() {
+        let reply = control_reply_packet(0, 4, 2, &[1, 2, 3, 4]);
+        let mut params = [0xa5; 4];
+        let result = staged_control_reply(&reply, &mut params, false);
+        assert_eq!(result, Err((EIO, true)));
+        assert_eq!(params, [0xa5; 4]);
+    }
+
+    #[test]
+    fn required_control_reply_checks_each_header_and_body_boundary() {
+        let packet = control_reply_packet(0, 4, 0, &[1, 2, 3, 4]);
+        for directory in [false, true] {
+            for n in 0..packet.len() {
+                let mut out = [0xa5; 4];
+                let result = staged_control_reply(&packet[..n], &mut out, directory);
+                assert_eq!(result, Err((EIO, true)), "directory={directory} bytes={n}");
+                assert!(is_ga10x_ambiguous_staged(result));
+                assert_eq!(out, [0xa5; 4]);
+                if directory {
+                    assert_eq!(crate::rmapi_node::PageDirectoryUpdate::from_gsp(result),
+                        crate::rmapi_node::PageDirectoryUpdate::Unconfirmed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn required_control_reply_rejects_wrong_shape_before_copyback() {
+        for directory in [false, true] {
+            for (declared, flags) in [(0, 0), (3, 0), (5, 0), (u32::MAX, 0), (4, 2), (4, 3), (4, 4), (4, u32::MAX)] {
+                let packet = control_reply_packet(0, declared, flags, &[1, 2, 3, 4]);
+                let mut out = [0xa5; 4];
+                assert_eq!(staged_control_reply(&packet, &mut out, directory), Err((EIO, true)));
+                assert_eq!(out, [0xa5; 4]);
+            }
+            let packet = control_reply_packet(0, 4, 0, &[]);
+            assert_eq!(staged_control_reply(&packet, &mut [], directory), Err((EIO, true)));
+        }
+    }
+
+    #[test]
+    fn required_control_reply_accepts_complete_flat_copyout_metadata_and_padding() {
+        for directory in [false, true] {
+            for flags in [0, 1] {
+                for padding in [0, 4] {
+                    let mut packet = control_reply_packet(0, 4, flags, &[1, 2, 3, 4]);
+                    packet.resize(packet.len() + padding, 0xcc);
+                    let mut out = [0xa5; 4];
+                    assert_eq!(staged_control_reply(&packet, &mut out, directory), Ok(0));
+                    assert_eq!(out, [1, 2, 3, 4]);
+                }
+                let empty = control_reply_packet(0, 0, flags, &[]);
+                assert_eq!(staged_control_reply(&empty, &mut [], directory), Ok(0));
+            }
+        }
+    }
+
+    #[test]
+    fn required_control_reply_preserves_explicit_rejections_and_timeout_classification() {
+        for directory in [false, true] {
+            for status in [0x1f, 0x40, 0x56, 0x65] {
+                let packet = control_reply_packet(status, u32::MAX, u32::MAX, &[1, 2, 3, 4]);
+                for size in [RM_CONTROL_HEADER_BYTES, packet.len()] {
+                    let mut out = [0xa5; 4];
+                    let expected = if directory && status == 0x65 {
+                        Err((ga10x_gsp::ETIMEDOUT, true))
+                    } else { Ok(status) };
+                    assert_eq!(staged_control_reply(&packet[..size], &mut out, directory), expected);
+                    assert_eq!(out, [0xa5; 4]);
+                }
+            }
+        }
+        for header in [ControlHeader::Required, ControlHeader::PageDirectory] {
+            for status in [0x1f, 0x40, 0x56, 0x65] {
+                let mut out = [0xa5; 4];
+                let expected = if matches!(header, ControlHeader::PageDirectory) && status == 0x65 {
+                    Err((ga10x_gsp::ETIMEDOUT, true))
+                } else { Ok((status, false)) };
+                assert_eq!(rm_control_reply(status, &[], 0x2080_0a38, &mut out, header), expected);
+                assert_eq!(out, [0xa5; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn required_control_reply_keeps_optional_probe_and_aux_retry_contracts() {
+        let short = control_reply_packet(0, 4, 0, &[]);
+        let mut out = [0xa5; 4];
+        assert_eq!(rm_control_reply(0, &short, 0x2080_0a48, &mut out, ControlHeader::Optional), Ok((0, false)));
+        assert_eq!(out, [0xa5; 4]);
+        let complete = control_reply_packet(0, 4, 0, &[1, 2, 3, 4]);
+        assert_eq!(rm_control_reply(0, &complete, 0x2080_0a48, &mut out, ControlHeader::Optional), Ok((0, true)));
+        assert_eq!(out, [1, 2, 3, 4]);
+        for status in [nv_rs_core::rmapi::status::BUSY_RETRY.0, nv_rs_core::rmapi::status::TIMEOUT_RETRY.0] {
+            let packet = control_reply_packet(status, 4, 1, &[5, 6, 7, 8]);
+            for header in [ControlHeader::Optional, ControlHeader::Required, ControlHeader::PageDirectory] {
+                out = [0xa5; 4];
+                assert_eq!(rm_control_reply(0, &packet, 0x0073_1341, &mut out, header), Ok((status, false)));
+                assert_eq!(out, [5, 6, 7, 8]);
+                out = [0xa5; 4];
+                assert_eq!(rm_control_reply(0, &packet[..RM_CONTROL_HEADER_BYTES + 3], 0x0073_1341, &mut out, header), Ok((status, false)));
+                assert_eq!(out, [0xa5; 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn required_control_reply_preserves_transport_publication_and_preflight_failure() {
+        for published in [false, true] {
+            for directory in [false, true] {
+                let mut out = [0xa5; 4];
+                let result = crate::ga10x_gsp::with_test_enodev_transport(published, |gsp| {
+                    with_test_control_gpu(0x718, gsp, || {
+                        let g = get(0x718).unwrap();
+                        if directory { g.rm_page_directory_control(1, 2, 0x0080_1813, &mut out) }
+                        else { g.rm_control_staged(1, 2, 0x2080_0a38, &mut out) }
+                    })
+                });
+                assert_eq!(result, Err((ENODEV, published)));
+                assert_eq!(out, [0xa5; 4]);
+            }
+        }
+        let mut out = std::vec![0xa5; SCRATCH_BYTES];
+        let result = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            with_test_control_gpu(0x718, gsp, || get(0x718).unwrap().rm_control_staged(1, 2, 0x2080_0a38, &mut out))
+        });
+        assert_eq!(result, Err((EINVAL, false)));
+        assert!(out.iter().all(|&byte| byte == 0xa5));
+    }
 }
