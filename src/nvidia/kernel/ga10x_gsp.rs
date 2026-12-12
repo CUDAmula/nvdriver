@@ -4352,6 +4352,10 @@ impl Ga10xGsp {
         }
     }
 
+    pub(crate) fn pending_hbm_baseline(&self) -> u32 {
+        self.ga100_hbm_baseline
+    }
+
     /// Ends GSP-RM and frees what can be freed: system memory only once the falcons are stopped and
     /// PCI bus-master shutdown is verified (otherwise `bus_master` and DMA backing are preserved: a
     /// leak rather than a device writing into reused pages), then the flush register and DMA context.
@@ -5564,6 +5568,11 @@ pub(crate) fn test_retirement_state(pci: *mut c_void) -> Heap<Ga10xGsp> {
     gsp.elem = alloc_zeroed(fw::MAX_ELEMENT_BYTES);
     assert!(!gsp.vbios.is_null() && !gsp.elem.is_null());
     state
+}
+
+#[cfg(test)]
+pub(crate) fn test_retirement_hbm(gsp: &mut Ga10xGsp, baseline: u32) {
+    gsp.ga100_hbm_baseline = baseline;
 }
 
 #[cfg(test)]

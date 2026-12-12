@@ -2286,6 +2286,11 @@ impl Ga10xGpu {
     /// complete remaining owner; confirmed progress is not repeated on retry.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
+        if !self.firmware_retired && !self.gsp.is_null() {
+            // IRQ/PCI refusal must not lose the existing GA100 clock baseline
+            // when the outer slot subsequently quarantines this owner.
+            self.retirement_hbm_baseline = unsafe { &*self.gsp }.pending_hbm_baseline();
+        }
         let Ok(_pci_lease) = self.retirement_pci_lease() else {
             return (true, self.retirement_hbm_baseline);
         };
@@ -3730,6 +3735,29 @@ mod retirement_tests {
         assert_eq!(unsafe { fixture_retirement_irq_calls() }, irq_before);
         assert_eq!(g.teardown(), (false, 0));
         assert_eq!(unsafe { fixture_pci_refs(pci) }, 1);
+        drop(owner);
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
+    }
+
+    #[test]
+    fn retirement_preserves_hbm_baseline_across_early_refusal_and_pool_retries() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        let cpu_before = unsafe { fixture_fault_cpu_live() };
+        let pci = unsafe { fixture_pci_create() };
+        let mut owner = retirement_gpu(pci);
+        let g = owner.get();
+        let baseline = 0x12345678;
+        ga10x_gsp::test_retirement_hbm(unsafe { &mut *g.gsp }, baseline);
+        crate::ga10x_events::test_retirement_irq(g, 1usize as *mut c_void);
+        unsafe { fixture_fail_pci_gets(1); fixture_retirement_irq_failures(1) };
+        assert_eq!(g.teardown(), (true, baseline));
+        assert_eq!(g.teardown(), (true, baseline));
+        unsafe { fixture_fail_force_closes(1) };
+        assert_eq!(g.teardown(), (true, baseline));
+        assert!(g.firmware_retired);
+        assert_eq!(g.teardown(), (false, baseline));
+        assert_eq!(g.teardown(), (false, baseline));
         drop(owner);
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
         assert_eq!(unsafe { fixture_fault_cpu_live() }, cpu_before);
