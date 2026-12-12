@@ -4436,11 +4436,12 @@ const ELEM_GMC_DATA: usize = ELEM_PAYLOAD + nv_rs_core::gpu::gsp_rpc::GMCAPI_HEA
 struct GspHs<'a>(&'a mut Ga10xGsp);
 
 impl gsp_gmc::HsFalconIo for GspHs<'_> {
-    fn rd(&mut self, addr: u32) -> u32 {
-        self.0.rd(addr)
+    fn rd(&mut self, addr: u32) -> Result<u32, u32> {
+        Ok(self.0.rd(addr))
     }
-    fn wr(&mut self, addr: u32, value: u32) {
-        self.0.wr(addr, value)
+    fn wr(&mut self, addr: u32, value: u32) -> Result<(), u32> {
+        self.0.wr(addr, value);
+        Ok(())
     }
     fn poll(&mut self, addr: u32, mask: u32, value: u32) -> Result<(), u32> {
         let g = &*self.0;
@@ -4461,12 +4462,13 @@ impl gsp_gmc::HsFalconIo for GspHs<'_> {
     fn falcon_reset(&mut self) -> Result<(), u32> {
         self.0.flcn_reset(GSP).map_err(|_| NV_ERR_TIMEOUT)
     }
-    fn start_cpu(&mut self) {
+    fn start_cpu(&mut self) -> Result<(), u32> {
         if self.0.frd(GSP, 0x100) & 0x40 != 0 {
             self.0.fwr(GSP, 0x130, 2);
         } else {
             self.0.fwr(GSP, 0x100, 2);
         }
+        Ok(())
     }
     fn wait_for_halt(&mut self) -> Result<(), u32> {
         let g = &*self.0;
