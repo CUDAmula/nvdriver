@@ -51,7 +51,7 @@ checks. Crypto, allocator and process context are modeled endpoints. They do
 not validate hash mathematics, actual kernel crypto availability, kernel
 locking or firmware/hardware behavior.
 
-Focused commands (unrun for this source contribution):
+Focused commands:
 
 ```sh
 python3 tools/test_boot_input_hash.py
@@ -59,6 +59,7 @@ python3 tools/test_bar_resources.py --output-dir target/t20-bar-resources
 ```
 
 The new hash tool is standalone; existing test-group scripts are unchanged.
-Before publication the coordinator must execute exact-head checks, review the
-new parameter inventory, and run required module/codegen and software EDU gates.
-Earlier checks of the accepted implementation are historical evidence only.
+Before publication, run the focused checks and the repository's required
+module/code-generation and software EDU gates. Review the option's default,
+permissions and caller wiring explicitly: the parity ledger is not a complete
+module-option inventory.
