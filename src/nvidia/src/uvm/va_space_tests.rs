@@ -6912,7 +6912,10 @@ fn noncanonical_channel_rejection_retains_failed_release_without_mapping() {
         registration_result(&mut file, &mut mock, 0x60, 1 << 56, 0x1000),
         Err(Unavailable("private channel release failed"))
     );
-    assert_eq!(mock.taken(), ["retain_channel 101 60", "release_channel 9060"]);
+    assert_eq!(
+        mock.taken(),
+        ["retain_channel 101 60", "release_channel 9060"]
+    );
     assert_eq!(file.va_space().unwrap().registered_channels(), 0);
     assert_eq!(file.va_space().unwrap().ranges().count(), 0);
     assert!(mock.channel_map_tokens.is_empty());
@@ -6942,7 +6945,10 @@ fn noncanonical_channel_rejection_retains_failed_release_without_mapping() {
         registration_result(&mut file, &mut mock, 0x60, 1 << 56, 0x1000),
         Ok(status::OUT_OF_RANGE)
     );
-    assert_eq!(mock.taken(), ["retain_channel 102 60", "release_channel 9060"]);
+    assert_eq!(
+        mock.taken(),
+        ["retain_channel 102 60", "release_channel 9060"]
+    );
     assert!(mock.channel_map_tokens.is_empty());
     assert_eq!(
         registration_result(&mut file, &mut mock, 0x60, 0x10000, 0x1000),
@@ -7012,7 +7018,10 @@ fn channel_release_retry_preserves_each_file_unregister_layout() {
             file.ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm),
             Ok(0)
         );
-        assert_eq!(ioctl::get32(&block, route.status), status::INVALID_CHANNEL.0);
+        assert_eq!(
+            ioctl::get32(&block, route.status),
+            status::INVALID_CHANNEL.0
+        );
         assert!(mock.taken().is_empty());
     }
 }
