@@ -16,7 +16,7 @@ import sys
 
 
 def function(text, name):
-    match = re.search(r"^int " + re.escape(name) + r"\([^;]*?\)\n\{", text, re.M)
+    match = re.search(r"^(?:static )?int " + re.escape(name) + r"\([^;]*?\)\n\{", text, re.M)
     if match is None:
         raise ValueError("Missing actual method: " + name)
     depth, at = 1, match.end()
