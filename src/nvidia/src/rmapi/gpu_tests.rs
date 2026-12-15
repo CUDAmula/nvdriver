@@ -25180,13 +25180,7 @@ fn private_va_identity_preserves_resource_instances_and_checked_directory() {
         ..caller(7, false, 1)
     };
     let client = root(&mut node, &who);
-    let (st, device) = alloc(
-        &mut node,
-        &who,
-        client,
-        CLASS_DEVICE,
-        &device_block(client),
-    );
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
     assert_eq!(st, 0);
     let mut params = [0u8; 56];
     params[4..8].copy_from_slice(&super::vaspace::FLAG_EXTERNALLY_OWNED.to_le_bytes());
@@ -25259,7 +25253,10 @@ fn private_va_identity_preserves_resource_instances_and_checked_directory() {
         ),
         Err(status::OBJECT_NOT_FOUND)
     );
-    assert_eq!(node.release_private_space_after_retirement(&held), status::OK);
+    assert_eq!(
+        node.release_private_space_after_retirement(&held),
+        status::OK
+    );
     assert_eq!(node.server.resource_instance_id(private, held.handle), None);
     assert_eq!(
         node.release_private_device_after_retirement(private, private_device),
