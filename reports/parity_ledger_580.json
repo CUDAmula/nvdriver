@@ -50624,19 +50624,19 @@
       "oracle_test": "comment-stripped balanced-brace bus-loss condition+exit audit"
     },
     {
-      "id": "pmu_bringup.rs:L3439",
+      "id": "pmu_bringup.rs:L3440",
       "domain": "mmio_bus_loss_guards",
       "status": "MISSING",
       "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
-      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L3439",
+      "rust_location": "src/nvidia/kernel/pmu_bringup.rs:L3440",
       "verification": null,
       "note": "MMIO poll loop missing verified bus-loss comparison + exit",
-      "op_id": "pmu_bringup.rs:L3439",
-      "name": "L3439",
+      "op_id": "pmu_bringup.rs:L3440",
+      "name": "L3440",
       "subsystem": "mmio_bus_loss_guards",
       "binary_handler": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
       "port_status": "missing",
-      "rust_impl": "src/nvidia/kernel/pmu_bringup.rs:L3439",
+      "rust_impl": "src/nvidia/kernel/pmu_bringup.rs:L3440",
       "oracle_test": null
     },
     {
